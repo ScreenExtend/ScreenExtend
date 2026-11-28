@@ -126,6 +126,7 @@
     "device": {
       "updatedTitle": "Device Settings Updated",
       "updatedDescription": "Your device settings have successfully been updated.",
+      "updatedCappedDescription": "Saved. macOS can't show Retina below {min} points on the short side, so this display runs at {width} × {height} points. Text is slightly smaller than you chose.",
       "removedTitle": "Device Removed",
       "removedDescription": "Your device has been successfully removed.",
       "updateFailedTitle": "Couldn't Update Device Settings",
@@ -288,6 +289,9 @@
     }
   },
   "device": {
+    "hidpiFloor": {
+      "note": "macOS can't show Retina below {min} points on the short side, so this display runs at {width} × {height} points instead of {requestedWidth} × {requestedHeight}. Text is slightly smaller than you chose."
+    },
     "refreshStream": {
       "label": "Refresh stream",
       "tip": "Restarts this device's video stream without disturbing its extended display or making it rejoin."

@@ -773,6 +773,20 @@ pub fn joins_for_token(sessions: &SharedSessions, token: &str) -> Vec<String> {
         .collect()
 }
 
+/// The screen size (`"WIDTHxHEIGHT"`, CSS pixels) a device's live join last asked for. With two
+/// tabs open, the one whose join id sorts first: the same device reports the same screen.
+pub fn screen_size_for_token(sessions: &SharedSessions, token: &str) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    sessions
+        .lock_recover()
+        .iter()
+        .filter(|(_, s)| s.device_token == token && !s.screen_size.is_empty())
+        .min_by(|a, b| a.0.cmp(b.0))
+        .map(|(_, s)| s.screen_size.clone())
+}
+
 /// The device token of whatever is connected from `ip` right now.
 ///
 /// A convenience for the CLI and for a caller that still has only an address: it resolves to a

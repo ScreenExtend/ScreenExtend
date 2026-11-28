@@ -1752,9 +1752,8 @@ async fn start_session(
             .map(|o| o.dpr)
             .unwrap_or(native_dpr),
     );
-    let backing = |css: u32| ((css as f64 * dpr).round() as u32).clamp(2, 16384) & !1;
-    let width = backing(req.width);
-    let height = backing(req.height);
+    let width = display_backing(req.width, dpr);
+    let height = display_backing(req.height, dpr);
     let stream_fps = if cfg.max_fps == 0 {
         60
     } else {
@@ -1851,8 +1850,7 @@ async fn start_session(
     let base_scale = device_settings
         .map(|o| o.scale.clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE))
         .unwrap_or(100);
-    let scale =
-        ((dpr * base_scale as f64).round() as u32).clamp(MIN_DISPLAY_SCALE, MAX_EFFECTIVE_SCALE);
+    let scale = effective_display_scale(dpr, base_scale);
 
     let desired = session::LiveDisplay {
         display_id: 0,
@@ -3521,6 +3519,17 @@ async fn remove_display_async(client: &session::SharedVirtualDisplay, id: u32) {
 async fn remove_display_now(client: &session::SharedVirtualDisplay, id: u32) {
     let client = client.clone();
     let _ = tokio::task::spawn_blocking(move || client.remove_display(id)).await;
+}
+
+/// One side of a display, in backing pixels, for a side of the client's screen (CSS pixels) at an
+/// already-snapped device pixel ratio. Even, as every encoder wants.
+pub(crate) fn display_backing(css: u32, dpr: f64) -> u32 {
+    ((css as f64 * dpr).round() as u32).clamp(2, 16384) & !1
+}
+
+/// The display scale a join writes: the device pixel ratio times the sheet's scale.
+pub(crate) fn effective_display_scale(dpr: f64, base_scale: u32) -> u32 {
+    ((dpr * base_scale as f64).round() as u32).clamp(MIN_DISPLAY_SCALE, MAX_EFFECTIVE_SCALE)
 }
 
 fn dpr_mode_ladder(css_w: u32, css_h: u32) -> Vec<(u32, u32)> {

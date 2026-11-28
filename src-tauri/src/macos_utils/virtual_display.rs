@@ -168,9 +168,11 @@ impl CGVirtualDisplay {
     );
 }
 
-/// What we last handed to `applySettings:`. `width`/`height` are always **backing pixels**; the
-/// registered modes are in **points**, which is the same thing at `hidpi == 0` and half at
-/// `hidpi == 1`.
+/// What we last handed to `applySettings:`. `width`/`height` are the **backing pixels the caller
+/// asked for**; the registered modes are in **points**, which is the same thing at `hidpi == 0`
+/// and half at `hidpi == 1`, grown to [`MIN_HIDPI_POINTS`] when that half is too small (see
+/// [`display_points`]). Keeping the request rather than the grown size is what lets a switch back
+/// to 1x return to the size the client asked for.
 #[derive(Clone, Debug, PartialEq)]
 struct AppliedSettings {
     width: u32,
@@ -183,12 +185,55 @@ struct AppliedSettings {
 }
 
 impl AppliedSettings {
+    /// The size the display runs at, in points: what `CGDisplayPixelsWide`/`High` read once it
+    /// has settled.
     fn logical(&self) -> (u32, u32) {
-        to_logical((self.width, self.height), self.hidpi)
+        display_points((self.width, self.height), self.hidpi)
     }
 }
 
-fn to_logical((width, height): (u32, u32), hidpi: u32) -> (u32, u32) {
+/// The smallest short side, in points, at which macOS will run a virtual display at HiDPI.
+///
+/// Below it the 2x mode is registered but marked unusable for the desktop:
+/// `CGDisplaySetDisplayMode` answers CGError 1001 and the display stays at 1x at the full backing
+/// size. Measured on macOS 26.7.1 (M1-class): a short side of 512 or 520 points was refused, 528,
+/// 536, 540, 576 and 600 were accepted, portrait and landscape alike. Neither the declared
+/// physical size (`setSizeInMillimeters`) nor a fresh display identity changed the outcome.
+pub(crate) const MIN_HIDPI_POINTS: u32 = 528;
+
+/// The size, in points, a display with this backing request runs at.
+///
+/// At 1x that is the backing size. At HiDPI it is half of it, unless the short side would fall
+/// below [`MIN_HIDPI_POINTS`]: then both sides grow by the same factor until the short side is
+/// exactly that, so the display stays Retina and keeps the client's aspect ratio (a phone asking
+/// for 428x926 points gets 528x1142). The capture reads the display's real size, so the client
+/// receives that larger picture and scales it to its screen.
+///
+/// The one place this rule lives: creation, the registered mode list, a reconfigure, the settle
+/// checks and the device sheet's preview all go through it.
+pub(crate) fn display_points(backing: (u32, u32), hidpi: u32) -> (u32, u32) {
+    let (width, height) = to_logical(backing, hidpi);
+    if hidpi != 1 {
+        return (width, height);
+    }
+    let short = width.min(height);
+    if short == 0 || short >= MIN_HIDPI_POINTS {
+        return (width, height);
+    }
+    let floor = MIN_HIDPI_POINTS;
+    // nearest even value, never below the floor
+    let grow = |v: u32| {
+        let scaled = v as f64 * floor as f64 / short as f64;
+        (((scaled / 2.0).round() as u32) * 2).max(floor)
+    };
+    if width <= height {
+        (floor, grow(height))
+    } else {
+        (grow(width), floor)
+    }
+}
+
+pub(crate) fn to_logical((width, height): (u32, u32), hidpi: u32) -> (u32, u32) {
     if hidpi == 1 {
         (width / 2, height / 2)
     } else {
@@ -196,7 +241,27 @@ fn to_logical((width, height): (u32, u32), hidpi: u32) -> (u32, u32) {
     }
 }
 
-/// The mode list to register at `applySettings:` time, in points.
+/// What a log line adds when [`display_points`] grew a HiDPI request to the floor.
+fn floor_note(backing: (u32, u32), hidpi: u32) -> String {
+    let asked = to_logical(backing, hidpi);
+    let runs = display_points(backing, hidpi);
+    if asked == runs {
+        String::new()
+    } else {
+        format!(
+            "; {}x{} points is below macOS's {MIN_HIDPI_POINTS}-point HiDPI floor, so it runs at \
+             {}x{} points ({}x{} backing)",
+            asked.0,
+            asked.1,
+            runs.0,
+            runs.1,
+            runs.0 * 2,
+            runs.1 * 2
+        )
+    }
+}
+
+/// The mode list to register at `applySettings:` time, in points (see [`display_points`]).
 ///
 /// `hiDPI` is one flag over the whole settings object, so unlike the Windows IDD the DPR ladder
 /// cannot be a mode list. What the list buys is every geometry the session can reach without
@@ -210,11 +275,11 @@ fn mode_list(width: u32, height: u32, hidpi: u32, extra_backing: &[(u32, u32)]) 
     }
 
     let mut modes: Vec<(u32, u32)> = Vec::new();
-    let primary = to_logical((width, height), hidpi);
+    let primary = display_points((width, height), hidpi);
     push(&mut modes, primary);
     push(&mut modes, (primary.1, primary.0));
     for &entry in extra_backing {
-        let logical = to_logical(entry, hidpi);
+        let logical = display_points(entry, hidpi);
         push(&mut modes, logical);
         push(&mut modes, (logical.1, logical.0));
     }
@@ -894,7 +959,7 @@ pub fn reconfigure_display(
         )
     };
 
-    let (logical_w, logical_h) = to_logical((width, height), hidpi);
+    let (logical_w, logical_h) = display_points((width, height), hidpi);
     // screens guard: snapshot before our display is touched
     let screens = foreign_screens();
 
@@ -904,7 +969,9 @@ pub fn reconfigure_display(
         && applied.refresh == refresh
         && applied.modes.contains(&(logical_w, logical_h));
     if covered {
-        if applied.logical() != (logical_w, logical_h) {
+        // compared as requests, not as points: two requests below the HiDPI floor run at the same
+        // points, and a later switch to 1x must return to the newer one
+        if (applied.width, applied.height) != (width, height) {
             let mut guard = registry().lock().unwrap();
             if let Some(entry) = guard.displays.get_mut(&id) {
                 entry.applied.width = width;
@@ -918,6 +985,10 @@ pub fn reconfigure_display(
             return Err(format!(
                 "applySettings({width}x{height}@{refresh}) returned NO for display {id}"
             ));
+        }
+        let note = floor_note((width, height), hidpi);
+        if !note.is_empty() {
+            tprintln!("[display] display {id} reconfigured for {width}x{height} backing{note}");
         }
         let mut guard = registry().lock().unwrap();
         if let Some(entry) = guard.displays.get_mut(&id) {
@@ -1733,9 +1804,10 @@ fn attempt_create(
     }
     let (logical_w, logical_h) = applied.logical();
     tprintln!(
-        "[display] virtual display {id} created at {width}x{height} backing \
-         ({logical_w}x{logical_h} points, hiDPI={hidpi}) with {} registered modes",
-        applied.modes.len()
+        "[display] virtual display {id} created for {width}x{height} backing \
+         ({logical_w}x{logical_h} points, hiDPI={hidpi}) with {} registered modes{}",
+        applied.modes.len(),
+        floor_note((width, height), hidpi)
     );
     registry().lock().unwrap().displays.insert(
         id,
@@ -2770,6 +2842,35 @@ mod tests {
         println!("after : orientation flip {rotate:?}");
     }
 
+    /// A phone below the HiDPI floor comes up Retina at the grown size, flips to 1x at the size it
+    /// asked for, and back. Read in points: a refused HiDPI mode leaves the display at 1x at the
+    /// full backing size (1056x2284 here), so 528x1142 points can only be the 2x mode. (The
+    /// display's own mode is not readable from a test process: `CGDisplayCopyDisplayMode` answers
+    /// nil for it.)
+    #[test]
+    #[ignore = "creates a real virtual display"]
+    fn a_phone_below_the_hidpi_floor_comes_up_retina_at_the_floor() {
+        let vd = MacosVirtualDisplay;
+        let name = format!("SE-floor-{}", std::process::id());
+        let id = vd
+            .create_display_with_modes(name, 856, 1852, 60, &[(428, 926), (856, 1852)])
+            .expect("create");
+        let created = size_of(id);
+        let geometry = vd.created_geometry(id);
+        let flat = set_display_hidpi(&id.to_string(), 0).map(|_| size_of(id));
+        let back = set_display_hidpi(&id.to_string(), 1).map(|_| size_of(id));
+        vd.remove_display(id);
+        println!("created {created:?}, 1x {flat:?}, back {back:?}");
+        assert_eq!(created, (528, 1142), "HiDPI at the floor");
+        assert_eq!(
+            geometry,
+            Some((856, 1852)),
+            "reported as the size the join asked for"
+        );
+        assert_eq!(flat, Ok((856, 1852)), "1x at the request");
+        assert_eq!(back, Ok((528, 1142)), "HiDPI again");
+    }
+
     #[test]
     fn the_ladder_decides_hidpi() {
         // a 390x844 phone at dpr 2: backing 780x1688, ladder [(390,844), (780,1688)]
@@ -2783,17 +2884,97 @@ mod tests {
 
     #[test]
     fn modes_carry_the_transpose_and_the_ladder() {
-        let modes = mode_list(780, 1688, 1, &[(390, 844), (780, 1688)]);
-        assert_eq!(modes[0], (390, 844), "the primary mode comes first");
-        assert!(modes.contains(&(844, 390)), "the transpose is registered");
+        // an 11" tablet at dpr 2: backing 1668x2388, 834x1194 points, above the HiDPI floor
+        let modes = mode_list(1668, 2388, 1, &[(834, 1194), (1668, 2388)]);
+        assert_eq!(modes[0], (834, 1194), "the primary mode comes first");
+        assert!(modes.contains(&(1194, 834)), "the transpose is registered");
+        // the 1x ladder entry would be 417x597 points at HiDPI: grown to the floor like any other
         assert!(
-            modes.contains(&(195, 422)),
-            "the 1x ladder entry is registered"
+            modes.contains(&(528, 756)),
+            "the 1x ladder entry is registered at the floor: {modes:?}"
         );
 
         let flat = mode_list(1920, 1080, 0, &[(1920, 1080)]);
         assert_eq!(flat[0], (1920, 1080));
         assert!(flat.contains(&(1080, 1920)));
         assert_eq!(flat.len(), 2, "duplicates are collapsed");
+    }
+
+    #[test]
+    fn a_portrait_phone_below_the_hidpi_floor_grows_to_it() {
+        // 428x926 CSS at dpr 2: macOS refuses 428x926 points at HiDPI
+        assert_eq!(display_points((856, 1852), 1), (528, 1142));
+        // 390x844 CSS at dpr 2
+        assert_eq!(display_points((780, 1688), 1), (528, 1142));
+    }
+
+    #[test]
+    fn a_landscape_display_is_judged_by_its_short_side() {
+        assert_eq!(display_points((1852, 856), 1), (1142, 528));
+        // the transpose of a grown size is the grown transpose
+        let (w, h) = display_points((856, 1852), 1);
+        assert_eq!(display_points((1852, 856), 1), (h, w));
+        // 1108x512 points was refused on hardware; 1300x600 worked and is left alone
+        assert_eq!(display_points((2216, 1024), 1), (1142, 528));
+        assert_eq!(display_points((2600, 1200), 1), (1300, 600));
+    }
+
+    #[test]
+    fn a_hidpi_display_at_or_above_the_floor_is_unchanged() {
+        assert_eq!(display_points((1056, 2284), 1), (528, 1142));
+        assert_eq!(display_points((1668, 2388), 1), (834, 1194));
+        assert_eq!(display_points((3840, 2160), 1), (1920, 1080));
+    }
+
+    #[test]
+    fn a_1x_display_is_never_grown() {
+        assert_eq!(display_points((428, 926), 0), (428, 926));
+        assert_eq!(display_points((856, 1852), 0), (856, 1852));
+        assert_eq!(display_points((300, 200), 0), (300, 200));
+    }
+
+    #[test]
+    fn a_grown_size_stays_even_and_keeps_the_aspect_ratio() {
+        for backing in [
+            (854, 1850),
+            (858, 1858),
+            (700, 1500),
+            (1000, 1000),
+            (600, 1300),
+        ] {
+            let (w, h) = display_points(backing, 1);
+            assert_eq!(w.min(h), MIN_HIDPI_POINTS, "{backing:?} -> {w}x{h}");
+            assert_eq!((w % 2, h % 2), (0, 0), "{backing:?} -> {w}x{h}");
+            let asked = backing.1 as f64 / backing.0 as f64;
+            let runs = h as f64 / w as f64;
+            assert!(
+                (asked - runs).abs() / asked < 0.005,
+                "{backing:?} -> {w}x{h}"
+            );
+        }
+        // a square stays square
+        assert_eq!(display_points((800, 800), 1), (528, 528));
+    }
+
+    #[test]
+    fn going_back_to_1x_returns_to_the_requested_backing() {
+        // what the registry keeps is the request, so the 1x size comes from it, not from the
+        // grown HiDPI size
+        let applied = AppliedSettings {
+            width: 856,
+            height: 1852,
+            refresh: 60.0,
+            hidpi: 1,
+            modes: mode_list(856, 1852, 1, &[(428, 926), (856, 1852)]),
+        };
+        assert_eq!(applied.logical(), (528, 1142));
+        assert_eq!(applied.modes, vec![(528, 1142), (1142, 528)]);
+        let back = AppliedSettings {
+            hidpi: 0,
+            ..applied.clone()
+        };
+        assert_eq!(back.logical(), (856, 1852));
+        assert!(floor_note((856, 1852), 0).is_empty());
+        assert!(floor_note((856, 1852), 1).contains("528x1142 points"));
     }
 }

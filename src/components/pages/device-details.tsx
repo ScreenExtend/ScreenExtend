@@ -46,7 +46,7 @@ import { updateConfig, getConfig, useConfig, saveDeviceSettings, removeSavedDevi
 import { useAudioOutputs, useGlobalSetters } from "@/components/global-provider";
 import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
-import { commands, events } from "@/lib/bindings";
+import { commands, events, type DisplayFloor } from "@/lib/bindings";
 import { cn } from "@/lib/utils";
 import { useFormik } from "formik";
 
@@ -89,6 +89,33 @@ function TipLabel({
 // It outlives the close by this long so the slide-out plays: keep above
 // `data-[state=closed]:duration-300` in ui/sheet.tsx
 const SHEET_EXIT_MS = 500;
+
+/// The display these choices produce on macOS, when it is larger than they ask for (HiDPI has a
+/// minimum size there). `null` when it is not, or when the host could not say.
+async function cappedDisplay(
+  token: string,
+  dpr: number,
+  scale: number,
+  orientation: string,
+): Promise<DisplayFloor | null> {
+  try {
+    const floor = await commands.getDeviceDisplayFloor(token, dpr, scale, orientation === "Portrait");
+    return floor.capped ? floor : null;
+  } catch (e) {
+    console.error("failed to read the display size floor", e);
+    return null;
+  }
+}
+
+function floorVars(floor: DisplayFloor) {
+  return {
+    min: floor.minPoints,
+    width: floor.width,
+    height: floor.height,
+    requestedWidth: floor.requestedWidth,
+    requestedHeight: floor.requestedHeight,
+  };
+}
 
 export function DeviceDetails({
   device,
@@ -364,9 +391,17 @@ function DeviceDetailsBody({
           nativeDpr,
           autoOrientation,
         });
+        const capped = await cappedDisplay(
+          normalized.token,
+          normalized.dpr,
+          normalized.scale,
+          normalized.orientation,
+        );
         toast({
           title: t("toasts.device.updatedTitle"),
-          description: t("toasts.device.updatedDescription"),
+          description: capped
+            ? t("toasts.device.updatedCappedDescription", floorVars(capped))
+            : t("toasts.device.updatedDescription"),
         });
         setOpen(false);
       } catch (e) {
@@ -381,6 +416,20 @@ function DeviceDetailsBody({
       }
     },
   });
+
+  // previewed from the choices on screen, so the note follows the sliders before anything is saved
+  const [floor, setFloor] = useState<DisplayFloor | null>(null);
+  const { dpr: formDpr, scale: formScale, orientation: formOrientation } = deviceDetails.values;
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    void cappedDisplay(device.token, Number(formDpr), Number(formScale), formOrientation).then((f) => {
+      if (current) setFloor(f);
+    });
+    return () => {
+      current = false;
+    };
+  }, [open, device.token, formDpr, formScale, formOrientation]);
 
   const skipUnsavedWarning = async () => {
     try {
@@ -736,6 +785,11 @@ function DeviceDetailsBody({
                 {t("device.setAutomatically")}
               </Label>
             </div>
+            {floor && (
+              <p className="mt-2 text-sm text-muted-foreground">
+                {t("device.hidpiFloor.note", floorVars(floor))}
+              </p>
+            )}
           </div>
           <div className="mt-4">
             <Label className="my-2 flex items-center">

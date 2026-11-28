@@ -3275,14 +3275,19 @@ pub fn set_display_orientation(device_name: &str, portrait: bool) -> Result<()> 
 /// the answer is only ever 100 or 200, which is what `platform::snap_display_dpr` already clamps
 /// a requested ratio to there.
 pub fn set_display_scale(device_name: &str, percent: u32) -> Result<u32> {
-    let hidpi = if percent >= HIDPI_THRESHOLD_PERCENT {
-        1
-    } else {
-        0
-    };
+    let hidpi = hidpi_for_scale(percent);
     crate::macos_utils::virtual_display::set_display_hidpi(device_name, hidpi)
         .map_err(|e| anyhow::anyhow!(e))?;
     Ok(if hidpi == 1 { 200 } else { 100 })
+}
+
+/// The HiDPI flag a display scale (percent) is written as.
+pub fn hidpi_for_scale(percent: u32) -> u32 {
+    if percent >= HIDPI_THRESHOLD_PERCENT {
+        1
+    } else {
+        0
+    }
 }
 
 pub fn set_display_topology_extend() -> bool {
