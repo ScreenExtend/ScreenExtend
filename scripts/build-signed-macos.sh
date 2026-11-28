@@ -60,6 +60,10 @@ if [ -f "${ENV_FILE}" ]; then
   fi
   [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
   unset shell_key shell_key_pass
+  # SE_KEYCHAIN=login: sign from the identities already in the (unlocked) login keychain instead
+  # of importing APPLE_CERTIFICATE into a temporary one. Needed over SSH, where only a keychain
+  # unlocked in the same session can sign.
+  if [ "${SE_KEYCHAIN:-}" = "login" ]; then unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD; fi
 fi
 
 any_set=0
