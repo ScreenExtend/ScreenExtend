@@ -516,10 +516,12 @@ fn watch_liveness(
         let host_ipv4 = ap_iface.as_deref().and_then(|name| {
             // a Mac that serves its own leases (or one already set up) says so within a moment;
             // anything slower is nobody, so ask for DHCP now rather than after the full settle
-            wait_for_ipv4(name, previous_ipv4, OS_DHCP_GRACE).or_else(|| {
-                serve_dhcp(&app, generation, &ssid, name)?;
-                wait_for_ipv4(name, previous_ipv4, DHCP_SETTLE_TIMEOUT)
-            })
+            wait_for_ipv4(name, previous_ipv4, OS_DHCP_GRACE)
+                .filter(|ip| !crate::macos_utils::hosted_dhcp::is_our_host_address(*ip))
+                .or_else(|| {
+                    serve_dhcp(&app, generation, &ssid, name)?;
+                    wait_for_ipv4(name, previous_ipv4, DHCP_SETTLE_TIMEOUT)
+                })
         });
         if WATCH_GENERATION.load(Ordering::Relaxed) != generation {
             return;

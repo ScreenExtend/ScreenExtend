@@ -249,6 +249,12 @@ pub enum DhcpOutcome {
     Failed(String),
 }
 
+/// Whether `ip` is the host address of one of our candidate subnets: one only `serve` puts on
+/// the AP interface, so finding it there before `serve` ran means a stale alias, not DHCP.
+pub fn is_our_host_address(ip: Ipv4Addr) -> bool {
+    SUBNET_CANDIDATES.iter().any(|p| Subnet(*p).host() == ip)
+}
+
 /// The marker the current watchdog polls for. Removing it is the whole stop path.
 static MARKER: Mutex<Option<PathBuf>> = Mutex::new(None);
 static MARKER_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -312,8 +318,10 @@ pub fn serve(app: &AppHandle, iface: &str) -> DhcpOutcome {
             "the AP interface name {iface:?} is not a plain BSD name"
         ));
     }
+    // the AP interface's own addresses are ours to replace (a stale alias from an earlier run)
     let used: Vec<(Ipv4Addr, Ipv4Addr)> = crate::macos_utils::networking::ipv4_networks()
         .into_iter()
+        .filter(|(name, _, _)| name != iface)
         .map(|(_, ip, mask)| (ip, mask))
         .collect();
     let Some(subnet) = choose_subnet(&used) else {
@@ -548,6 +556,13 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn only_a_candidate_host_address_reads_as_ours() {
+        assert!(is_our_host_address(Ipv4Addr::new(192, 168, 73, 1)));
+        assert!(!is_our_host_address(Ipv4Addr::new(192, 168, 73, 10)));
+        assert!(!is_our_host_address(Ipv4Addr::new(172, 16, 11, 87)));
     }
 
     #[test]
