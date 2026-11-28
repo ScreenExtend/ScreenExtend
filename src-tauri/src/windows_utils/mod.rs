@@ -1230,6 +1230,7 @@ pub fn register_cloud_session(
     }
     *state.cloud_status.lock_recover() = ("connecting".to_string(), String::new());
     let sink = TauriCloudStatusSink::new_shared(app, state.cloud_status.clone());
+    crate::streamer::cloud::set_public_relay_context(Some(server_config.clone()));
     let client = CloudClient::spawn(CloudConfig::new(session_id), server_config, sink);
     let displaced = state.cloud.lock_recover().replace(client);
     if let Some(mut other) = displaced {
@@ -1241,6 +1242,7 @@ pub fn register_cloud_session(
 #[tauri::command]
 #[specta::specta]
 pub fn unregister_cloud_session(state: State<'_, AppState>) {
+    crate::streamer::cloud::set_public_relay_context(None);
     let previous = state.cloud.lock_recover().take();
     if let Some(mut prev) = previous {
         prev.stop();

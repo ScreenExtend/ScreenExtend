@@ -273,6 +273,12 @@ async setPermanentLink(sessionId: string | null, otp: string | null) : Promise<R
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Settings > Permanent link: whether its internet link is registered with the relay.
+ */
+async getPermanentLinkRelay() : Promise<PermanentRelayStatus> {
+    return await TAURI_INVOKE("get_permanent_link_relay");
+},
 async getDisplayLayout() : Promise<Result<DisplayLayout, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_display_layout") };
@@ -604,6 +610,10 @@ export type JoinAttemptsPaused = { retryAfterSecs: number }
 export type LogLine = string
 export type NetworkChange = null
 export type NetworkInfo = { network_name: string; interface_index: number; ip_addresses: string[] }
+/**
+ * What the permanent link's registration is doing, for the Settings card.
+ */
+export type PermanentRelayStatus = { state: string; detail: string }
 export type PermissionStatus = { key: string; name: string; description: string; 
 /**
  * `granted` | `denied` | `unknown`. Tri-state on purpose: a probe that could

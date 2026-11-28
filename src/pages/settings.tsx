@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Avatar as AvatarWrapper } from "@/components/ui/avatar";
 import { AvatarCropModal } from "@/components/avatar-crop-modal";
-import { Eye, EyeOff, RefreshCw, Camera, Minus, Plus, RotateCcw, ChevronDown, QrCode, Ban, Trash2, ShieldAlert, Loader2 } from "lucide-react";
+import { Eye, EyeOff, RefreshCw, Camera, Minus, Plus, RotateCcw, ChevronDown, QrCode, Ban, Trash2, ShieldAlert, Loader2, Copy, Check } from "lucide-react";
 import defaultLogo from "@/assets/default.svg";
 import {
   InputOTP,
@@ -42,10 +42,9 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 
-import { updateConfig, getConfig, flushConfig, getKnownDevices, setKnownDeviceBanned, removeKnownDevice, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, type Config, type KnownDevice } from "@/components/config-provider";
+import { updateConfig, getConfig, flushConfig, useConfig, getKnownDevices, setKnownDeviceBanned, removeKnownDevice, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, type Config, type KnownDevice } from "@/components/config-provider";
 import { useAvatar, useConnectedDevices, useGlobalSetters, useSession, useZoom } from "@/components/global-provider";
 import { LogTerminal } from "@/components/log-terminal";
-import { PermanentLinkCard } from "@/components/permanent-link-card";
 const ConfigJsonEditor = lazy(() =>
   import("@/components/config-json-editor").then(m => ({ default: m.ConfigJsonEditor }))
 );
@@ -53,10 +52,11 @@ import { useTheme, type Theme } from "@/components/theme-provider";
 import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
 import { commands, type HostedNetworkReport, type ServerPorts } from "@/lib/bindings";
-import { cn, buildQrValues, buildWifiQrValue, generateOtp } from "@/lib/utils";
+import { cn, buildCloudQrValue, buildQrValues, buildWifiQrValue, generateOtp, type QrEntry } from "@/lib/utils";
 import { saveAvatar, clearAvatar } from "@/lib/avatar";
 import { DEFAULT_ZOOM, MIN_ZOOM, MAX_ZOOM, clampZoom, zoomIn, zoomOut, formatZoom } from "@/lib/zoom";
 import { type as getOsType } from "@tauri-apps/plugin-os";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 
 const MIN_HOSTED_NETWORK_PASSWORD_LENGTH = getOsType() === "macos" ? 10 : 8;
@@ -64,6 +64,16 @@ const IS_WINDOWS = getOsType() === "windows";
 const IS_MACOS = getOsType() === "macos";
 const SUPPORTS_WIFI_QR = IS_WINDOWS || IS_MACOS;
 const CREDENTIALS_PERSIST_DEBOUNCE_MS = 400;
+
+type PermanentLink = Config["permanentLink"];
+
+const PERMANENT_LINK_OFF: PermanentLink = { enabled: false, sessionId: "", otp: "" };
+
+// the client page only accepts ids from this alphabet, 12 long
+function generatePermanentSessionId(): string {
+  const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+  return Array.from(crypto.getRandomValues(new Uint8Array(12)), b => alphabet[b % alphabet.length]).join("");
+}
 
 function isLikelyIp(value: string): boolean {
   if (!value) return false;
@@ -268,6 +278,93 @@ export default function Settings() {
   const { setOtp, setHostedNetworkOn, setQrValues, setPublicSessionsEnabled, setAvatar, setZoom } = useGlobalSetters();
   const { t } = useTranslation();
   const { setTheme } = useTheme();
+
+  const liveConfig = useConfig();
+  const permanentLink: PermanentLink = liveConfig?.permanentLink ?? PERMANENT_LINK_OFF;
+  const permanentHttpPort = liveConfig?.serverPorts?.http ?? DEFAULT_HTTP_PORT;
+  const [permanentEntries, setPermanentEntries] = useState<QrEntry[]>([]);
+  const [permanentBusy, setPermanentBusy] = useState(false);
+  const [confirmPermanentRegenerate, setConfirmPermanentRegenerate] = useState(false);
+  const [permanentCopied, setPermanentCopied] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!permanentLink.enabled || !permanentLink.sessionId) {
+      setPermanentEntries([]);
+      return;
+    }
+    let live = true;
+    buildQrValues(permanentLink.sessionId, permanentHttpPort)
+      .then(found => {
+        if (!live) return;
+        setPermanentEntries(found.map(e => ({ ...e, value: `${e.value}&otp=${permanentLink.otp}` })));
+      })
+      .catch(() => { if (live) setPermanentEntries([]); });
+    return () => { live = false; };
+  }, [permanentLink.enabled, permanentLink.sessionId, permanentLink.otp, permanentHttpPort]);
+
+  const savePermanentLink = async (next: PermanentLink) => {
+    setPermanentBusy(true);
+    try {
+      const result = await commands.setPermanentLink(next.enabled ? next.sessionId : null, next.enabled ? next.otp : null);
+      if (result.status === "error") throw new Error(result.error);
+      await updateConfig({ permanentLink: next });
+      await flushConfig();
+    } catch (e) {
+      console.error("saving the permanent link failed", e);
+      toast({
+        variant: "destructive",
+        title: t("permanentLink.failedTitle"),
+        description: t("permanentLink.failedDescription"),
+      });
+    } finally {
+      setPermanentBusy(false);
+    }
+  };
+
+  const generatePermanentLink = () =>
+    savePermanentLink({ enabled: true, sessionId: generatePermanentSessionId(), otp: generateOtp(6) });
+  // turning it off forgets the pair, so turning it on again never revives an old link
+  const turnOffPermanentLink = () => savePermanentLink(PERMANENT_LINK_OFF);
+
+  const copyPermanentLink = async (value: string) => {
+    try {
+      await writeText(value);
+      setPermanentCopied(value);
+      setTimeout(() => setPermanentCopied(current => (current === value ? null : current)), 1500);
+    } catch {
+      setPermanentCopied(null);
+      toast({
+        variant: "destructive",
+        title: t("toasts.clipboard.copyFailedTitle"),
+        description: t("toasts.clipboard.copyFailedDescription"),
+      });
+    }
+  };
+
+  // the internet link goes through the relay, which registers the permanent id only while
+  // public sessions are on
+  const [permanentRelay, setPermanentRelay] = useState({ state: "disabled", detail: "" });
+  const permanentInternet = permanentLink.enabled && publicSessionsEnabled;
+  useEffect(() => {
+    if (!permanentInternet) return;
+    let live = true;
+    const poll = () => {
+      commands.getPermanentLinkRelay()
+        .then(status => { if (live) setPermanentRelay(status); })
+        .catch((e: unknown) => console.error("reading the permanent link's relay status failed", e));
+    };
+    poll();
+    const timer = window.setInterval(poll, 2000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [permanentInternet]);
+  const permanentAll: QrEntry[] = permanentInternet
+    ? [...permanentEntries, { title: t("permanentLink.internetTitle"), value: `${buildCloudQrValue(permanentLink.sessionId)}&otp=${permanentLink.otp}` }]
+    : permanentEntries;
+  const permanentRelayNote =
+    permanentRelay.state === "registered" ? ""
+    : permanentRelay.state === "error" ? t("permanentLink.internetUnavailable", { detail: permanentRelay.detail })
+    : t("permanentLink.internetConnecting");
+
 
   const location = useLocation();
   const hostedNetworkCard = useRef<HTMLDivElement>(null);
@@ -1200,7 +1297,88 @@ export default function Settings() {
           </Card>
         </div>
         <div className="mb-4">
-          <PermanentLinkCard />
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="flex flex-row items-center">
+                {t("permanentLink.title")}
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <div className={"flex items-center space-x-4" + (permanentLink.enabled ? " pb-3" : "")}>
+                <div className="flex-1 space-y-1">
+                  <p className="text-sm text-muted-foreground">{t("permanentLink.description")}</p>
+                </div>
+                <Switch
+                  checked={permanentLink.enabled}
+                  disabled={permanentBusy}
+                  onCheckedChange={on => void (on ? generatePermanentLink() : turnOffPermanentLink())}
+                  aria-label={t("permanentLink.title")}
+                />
+              </div>
+              {permanentLink.enabled && (
+                <>
+                  <p className="text-sm text-red-500 dark:text-red-400 mb-3">{t("permanentLink.warning")}</p>
+                  {permanentAll.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">{t("permanentLink.noNetwork")}</p>
+                  ) : (
+                    permanentAll.map((entry, i) => (
+                      <div key={entry.value} className="flex items-center justify-between border rounded-md bg-muted/50 mb-2">
+                        <div className="flex-1 min-w-0 px-2 py-1">
+                          <div className="text-xs text-muted-foreground">
+                            {entry.title}
+                            {permanentInternet && i === permanentEntries.length && permanentRelayNote ? ` · ${permanentRelayNote}` : ""}
+                          </div>
+                          <div className="text-sm font-mono truncate">{entry.value}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="p-2 border-l self-stretch flex items-center"
+                          onClick={() => void copyPermanentLink(entry.value)}
+                          aria-label={permanentCopied === entry.value ? "Copied" : "Copy URL"}
+                        >
+                          <span className="relative grid place-items-center" style={{ width: 15, height: 15 }}>
+                            <Copy
+                              size={15}
+                              className={`col-start-1 row-start-1 transition-all duration-200 ${permanentCopied === entry.value ? "scale-50 opacity-0" : "scale-100 opacity-100"}`}
+                            />
+                            <Check
+                              size={15}
+                              className={`col-start-1 row-start-1 text-green-500 transition-all duration-200 ${permanentCopied === entry.value ? "scale-100 opacity-100" : "scale-50 opacity-0"}`}
+                            />
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="p-2 border-l self-stretch flex items-center disabled:opacity-50"
+                          disabled={permanentBusy}
+                          onClick={() => setConfirmPermanentRegenerate(true)}
+                          aria-label={t("permanentLink.regenerate")}
+                          title={t("permanentLink.regenerate")}
+                        >
+                          <RefreshCw size={15} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                  {!publicSessionsEnabled && (
+                    <p className="text-xs text-muted-foreground mt-1">{t("permanentLink.internetOff")}</p>
+                  )}
+                </>
+              )}
+            </CardContent>
+            <AlertDialog open={confirmPermanentRegenerate} onOpenChange={setConfirmPermanentRegenerate}>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>{t("permanentLink.regenerateTitle")}</AlertDialogTitle>
+                  <AlertDialogDescription>{t("permanentLink.regenerateDescription")}</AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>{t("permanentLink.cancel")}</AlertDialogCancel>
+                  <AlertDialogAction onClick={() => void generatePermanentLink()}>{t("permanentLink.regenerate")}</AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </Card>
         </div>
         <div className="mb-4">
           <Card>
@@ -1502,7 +1680,7 @@ export default function Settings() {
                     <div>
                       <CardTitle>Stream Quality</CardTitle>
                       <p className="text-sm text-muted-foreground mt-1">
-                        On a network too slow for the stream, ScreenExtend lowers picture quality and then frame rate to keep it moving.
+                        On a network too slow for the stream, ScreenExtend decreases picture quality to accomodate.
                       </p>
                     </div>
                   </CardHeader>
@@ -1513,7 +1691,7 @@ export default function Settings() {
                           Always use the highest quality and frame rate
                         </p>
                         <p className="text-sm text-muted-foreground">
-                          Turns off bitrate limiting. The picture is never lowered to fit the network, so on a slow link the stream may stutter or freeze instead. Applies to devices that join or reconnect after the change.
+                          Turns off bitrate limiting. On a slow network the stream may stutter or freeze instead. Applies to devices that join or reconnect after the change.
                         </p>
                       </div>
                       <Switch

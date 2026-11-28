@@ -227,6 +227,9 @@ pub struct CloudConfig {
     pub session_id: String,
     pub host_version: String,
     pub display_name: Option<String>,
+    /// The rotating session moves to a fresh id when the relay says its id is taken. A
+    /// permanent id must not move, so it waits instead.
+    pub rotate_on_taken: bool,
 }
 
 impl CloudConfig {
@@ -236,6 +239,7 @@ impl CloudConfig {
             session_id,
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             display_name: None,
+            rotate_on_taken: true,
         }
     }
 }
@@ -322,7 +326,16 @@ async fn run_loop(mut config: CloudConfig, server_config: Config, sink: SharedCl
                 backoff_secs = 1;
             }
             Err(e) => {
-                if is_session_taken(&e) {
+                if is_session_taken(&e) && !config.rotate_on_taken {
+                    teprintln!(
+                        "[cloud] the permanent link's id is held by another host on the relay; retrying in {MAX_BACKOFF_SECS}s"
+                    );
+                    sink.report(
+                        CloudState::Error,
+                        "This link's ID is in use by another computer on the relay".to_string(),
+                    );
+                    backoff_secs = MAX_BACKOFF_SECS;
+                } else if is_session_taken(&e) {
                     let new_id = generate_session_id();
                     tprintln!(
                         "[cloud] session id '{}' still held by relay; rotating to '{}'",
@@ -616,9 +629,139 @@ async fn dispatch(
     }
 }
 
+/// The id the permanent link's relay registration should hold: only while public sessions
+/// and the permanent link are both on.
+pub fn permanent_relay_target(
+    public_sessions: bool,
+    link_session_id: Option<&str>,
+) -> Option<String> {
+    match link_session_id {
+        Some(id) if public_sessions && !id.is_empty() => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// What the permanent link's registration is doing, for the Settings card.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct PermanentRelayStatus {
+    pub state: String,
+    pub detail: String,
+}
+
+struct PermanentRelay {
+    /// The server configuration the public relay client runs with; `None` while public
+    /// sessions are off.
+    context: Option<Config>,
+    running: Option<(String, CloudClient)>,
+}
+
+static PERMANENT_RELAY: std::sync::Mutex<PermanentRelay> = std::sync::Mutex::new(PermanentRelay {
+    context: None,
+    running: None,
+});
+
+static PERMANENT_RELAY_STATUS: std::sync::Mutex<(CloudState, String)> =
+    std::sync::Mutex::new((CloudState::Disabled, String::new()));
+
+#[derive(Debug)]
+struct PermanentRelaySink;
+
+impl CloudStatusSink for PermanentRelaySink {
+    fn report(&self, state: CloudState, detail: String) {
+        *PERMANENT_RELAY_STATUS.lock_recover() = (state, detail);
+    }
+    // never rotated: `rotate_on_taken` is off for this registration
+    fn session_rotated(&self, _session_id: String) {}
+}
+
+/// Public sessions turned on (with the server configuration their relay client uses) or off.
+pub fn set_public_relay_context(context: Option<Config>) {
+    PERMANENT_RELAY.lock_recover().context = context;
+    sync_permanent_relay();
+}
+
+/// Starts, replaces or stops the permanent link's relay registration to match the current
+/// public sessions setting and permanent link.
+pub fn sync_permanent_relay() {
+    let link = crate::streamer::session::permanent_link_session_id();
+    let (stale, start) = {
+        let mut relay = PERMANENT_RELAY.lock_recover();
+        let target = permanent_relay_target(relay.context.is_some(), link.as_deref());
+        if relay.running.as_ref().map(|(id, _)| id) == target.as_ref() {
+            return;
+        }
+        let stale = relay.running.take();
+        let start = target.zip(relay.context.clone());
+        (stale, start)
+    };
+    // stopped outside the lock: `stop` joins a thread that may be finishing a relayed join
+    if let Some((_, mut client)) = stale {
+        client.stop();
+        tprintln!("[cloud] permanent link relay registration stopped");
+    }
+    let Some((id, server_config)) = start else {
+        *PERMANENT_RELAY_STATUS.lock_recover() = (CloudState::Disabled, String::new());
+        return;
+    };
+    *PERMANENT_RELAY_STATUS.lock_recover() = (CloudState::Connecting, String::new());
+    let config = CloudConfig {
+        rotate_on_taken: false,
+        ..CloudConfig::new(id.clone())
+    };
+    let client = CloudClient::spawn(config, server_config, Arc::new(PermanentRelaySink));
+    let displaced = PERMANENT_RELAY.lock_recover().running.replace((id, client));
+    if let Some((_, mut other)) = displaced {
+        // a concurrent sync got in between the two locks; keep the newest
+        other.stop();
+    }
+}
+
+/// Settings > Permanent link: whether its internet link is registered with the relay.
+#[tauri::command]
+#[specta::specta]
+pub fn get_permanent_link_relay() -> PermanentRelayStatus {
+    let (state, detail) = PERMANENT_RELAY_STATUS.lock_recover().clone();
+    PermanentRelayStatus {
+        state: state.as_str().to_string(),
+        detail,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_permanent_id_is_registered_only_with_public_sessions_and_the_link_on() {
+        assert_eq!(
+            permanent_relay_target(true, Some("P8E5H9HTUGY2")),
+            Some("P8E5H9HTUGY2".to_string())
+        );
+        // never without public sessions, whatever the link
+        assert_eq!(permanent_relay_target(false, Some("P8E5H9HTUGY2")), None);
+        assert_eq!(permanent_relay_target(true, None), None);
+        assert_eq!(permanent_relay_target(false, None), None);
+        assert_eq!(permanent_relay_target(true, Some("")), None);
+    }
+
+    #[test]
+    fn syncing_without_public_sessions_starts_nothing() {
+        // no context: nothing may connect to the relay, whatever the permanent link holds
+        set_public_relay_context(None);
+        sync_permanent_relay();
+        assert!(PERMANENT_RELAY.lock_recover().running.is_none());
+        assert_eq!(get_permanent_link_relay().state, "disabled");
+    }
+
+    #[test]
+    fn the_rotating_session_rotates_and_the_permanent_one_does_not() {
+        assert!(CloudConfig::new("ABCDEFGHJKLM".into()).rotate_on_taken);
+        let permanent = CloudConfig {
+            rotate_on_taken: false,
+            ..CloudConfig::new("ABCDEFGHJKLM".into())
+        };
+        assert!(!permanent.rotate_on_taken);
+    }
 
     // The relay is a separate service this repo does not build. Every field name below is the
     // JSON key it reads or writes: renaming one is a silent protocol break (serde serialises the

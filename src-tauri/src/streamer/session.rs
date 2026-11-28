@@ -1203,6 +1203,14 @@ fn pair_matches(want_session: &str, want_otp: &str, session_id: &str, otp: &str)
 /// live pair, never instead of it. Process-wide like the host itself; None when turned off.
 static PERMANENT_LINK: Mutex<Option<(String, String)>> = Mutex::new(None);
 
+/// The permanent link's session id while it is on.
+pub fn permanent_link_session_id() -> Option<String> {
+    PERMANENT_LINK
+        .lock_recover()
+        .as_ref()
+        .map(|(id, _)| id.clone())
+}
+
 fn permanent_link_matches(session_id: &str, otp: &str) -> bool {
     match PERMANENT_LINK.lock_recover().as_ref() {
         Some((want_session, want_otp)) => pair_matches(want_session, want_otp, session_id, otp),
@@ -1232,6 +1240,8 @@ pub fn apply_permanent_link(pair: Option<(String, String)>) -> Result<(), String
     let on = pair.is_some();
     *PERMANENT_LINK.lock_recover() = pair;
     tprintln!("[session] permanent link {}", if on { "on" } else { "off" });
+    // a regenerated or revoked link moves or drops its internet registration too
+    crate::streamer::cloud::sync_permanent_relay();
     Ok(())
 }
 

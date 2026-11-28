@@ -1144,6 +1144,7 @@ pub fn run() {
             streamer::config::set_disable_link_governor,
             streamer::config::get_disable_link_governor,
             streamer::session::set_permanent_link,
+            streamer::cloud::get_permanent_link_relay,
             display_arrange::get_display_layout,
             display_arrange::apply_display_layout,
             display_arrange::set_device_placements,

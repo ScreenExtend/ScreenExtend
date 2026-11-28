@@ -550,17 +550,18 @@
   },
   "permanentLink": {
     "title": "Permanent Link",
-    "description": "A join link that never changes, for devices you connect often. Open it on the device and press Connect. The rotating session ID and OTP keep working beside it.",
+    "description": "A join link that never changes, for devices you connect often. Open it on the device and press Connect.",
     "warning": "Anyone with this link can connect to this computer while it is on. Share it only with your own devices.",
     "noNetwork": "No network address to build the link from. Connect this computer to a network.",
-    "showQr": "Show the QR code for this network",
-    "copy": "Copy",
-    "copied": "Link copied",
     "regenerate": "Regenerate",
     "regenerateTitle": "Regenerate the permanent link?",
     "regenerateDescription": "The current link stops working at once. Devices that saved it need the new one.",
     "cancel": "Cancel",
     "failedTitle": "Couldn't Save the Permanent Link",
-    "failedDescription": "The link was not changed. Try again."
+    "failedDescription": "The link was not changed. Try again.",
+    "internetTitle": "Anywhere (Internet)",
+    "internetConnecting": "connecting to session.screenextend.app",
+    "internetUnavailable": "unavailable: {detail}",
+    "internetOff": "Turn on Public Internet Sessions to add an internet link through session.screenextend.app."
   }
 }
