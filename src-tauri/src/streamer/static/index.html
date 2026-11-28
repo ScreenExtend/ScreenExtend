@@ -2774,11 +2774,14 @@
                 const u = new URL(location.href);
                 u.protocol = 'https:';
                 u.port = httpsPort;
-                if (joinData) {
-                    if (joinData.sessionId) u.searchParams.set('id', joinData.sessionId);
-                    if (joinData.deviceName) u.searchParams.set('name', joinData.deviceName);
-                    if (joinData.otp) u.searchParams.set('otp', joinData.otp);
-                }
+                // before Connect the form holds what a link filled in; the URL no longer does, since
+                // the prefill strips it, and the https origin has its own storage for the name
+                const id = joinData ? joinData.sessionId : sessionInput.value.trim();
+                const name = joinData ? joinData.deviceName : nameInput.value.trim();
+                const otp = joinData ? joinData.otp : otpValue();
+                if (id) u.searchParams.set('id', id);
+                if (name) u.searchParams.set('name', name);
+                if (otp) u.searchParams.set('otp', otp);
                 // its own parameter: the plain toggle defaults on, and must never turn force on
                 if (fullscreenOptionKind === 'force') u.searchParams.set('ffs', fullscreenModeInput.checked ? '1' : '0');
                 else u.searchParams.set('fs', fullscreenMode ? '1' : '0');
