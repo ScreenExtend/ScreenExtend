@@ -13,10 +13,10 @@ cd ~/Downloads/ScreenExtend && mkdir -p apple-signing && cd apple-signing
 /usr/bin/openssl req -new -key devid.key -out devid.csr -subj "/CN=ScreenExtend/C=US"
 ```
 
-Copy the request to Windows (PowerShell):
+Copy the request to Windows (Command Prompt):
 
-```powershell
-scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.csr $HOME\Downloads\
+```bat
+scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.csr "%USERPROFILE%\Downloads"
 ```
 
 ## 2. Create both certificates (browser)
@@ -27,10 +27,10 @@ Must be signed in as the Account Holder.
 2. Choose **Developer ID Application**, Continue, pick **G2 Sub-CA**, upload `devid.csr`, Continue, **Download**.
 3. Open the same link again and repeat with **Developer ID Installer**, same `devid.csr`.
 
-You now have `developerID_application.cer` and `developerID_installer.cer` in Downloads. Send them to the Mac (PowerShell):
+You now have `developerID_application.cer` and `developerID_installer.cer` in Downloads. Send them to the Mac (Command Prompt):
 
-```powershell
-scp $HOME\Downloads\developerID_*.cer <mac>:~/Downloads/ScreenExtend/apple-signing/
+```bat
+scp "%USERPROFILE%\Downloads\developerID_application.cer" "%USERPROFILE%\Downloads\developerID_installer.cer" <mac>:~/Downloads/ScreenExtend/apple-signing/
 ```
 
 ## 3. Package them as one .p12 (SSH)
@@ -47,10 +47,10 @@ base64 -i devid.p12 | tr -d '\n' > devid.p12.b64
 
 The export asks for a password: choose one and keep it. The last two lines print the two certificate names after `CN=`, for example `Developer ID Application: Your Name (ABCDE12345)`. The 10 characters in brackets are your Team ID.
 
-Copy the base64 file to Windows (PowerShell):
+Copy the base64 file to Windows (Command Prompt):
 
-```powershell
-scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.p12.b64 $HOME\Downloads\
+```bat
+scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.p12.b64 "%USERPROFILE%\Downloads"
 ```
 
 ## 4. Create the notarization key (browser)
@@ -60,10 +60,10 @@ scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.p12.b64 $HOME\Downloads\
 3. Note the **Issuer ID** (above the table) and the key's **Key ID**.
 4. Click **Download** on the key. You get `AuthKey_<KeyID>.p8`, and Apple lets you download it only once.
 
-Send it to the Mac (PowerShell):
+Send it to the Mac (Command Prompt), with your Key ID in the name:
 
-```powershell
-scp $HOME\Downloads\AuthKey_*.p8 <mac>:~/Downloads/ScreenExtend/apple-signing/
+```bat
+scp "%USERPROFILE%\Downloads\AuthKey_<KeyID>.p8" <mac>:~/Downloads/ScreenExtend/apple-signing/
 ```
 
 ## 5. Add the GitHub secrets (browser)
