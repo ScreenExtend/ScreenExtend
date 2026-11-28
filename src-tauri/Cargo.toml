@@ -193,6 +193,8 @@ features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_QoS",
     "Win32_NetworkManagement_WiFi",
+    # windows_utils::permissions: the firewall rule read (INetFwPolicy2)
+    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_System_IO",
     "Win32_NetworkManagement_Ndis",
     "Graphics_Capture",

@@ -786,6 +786,21 @@ pub fn run_elevated(
     timeout: Duration,
     leftover: Option<PathBuf>,
 ) -> Elevated {
+    match std::env::current_exe() {
+        Ok(exe) => run_elevated_program(&exe, params, owner, timeout, leftover),
+        Err(e) => Elevated::Failed(format!("could not resolve the executable path: {e}")),
+    }
+}
+
+/// [`run_elevated`] for another program (`cmd.exe` running `netsh`, for the firewall rule).
+/// It takes the same one elevated-operation slot.
+pub fn run_elevated_program(
+    program: &Path,
+    params: &str,
+    owner: Option<isize>,
+    timeout: Duration,
+    leftover: Option<PathBuf>,
+) -> Elevated {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
@@ -798,13 +813,7 @@ pub fn run_elevated(
     let Some(slot) = claim_elevated_slot() else {
         return Elevated::Busy;
     };
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            return Elevated::Failed(format!("could not resolve the executable path: {e}"));
-        }
-    };
-    let file = HSTRING::from(exe.as_os_str());
+    let file = HSTRING::from(program.as_os_str());
     let params = HSTRING::from(params);
     let verb = HSTRING::from("runas");
     let mut info = SHELLEXECUTEINFOW {

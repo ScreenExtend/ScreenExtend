@@ -1,4 +1,5 @@
-//! macOS permission reads (Screen Recording, Accessibility) and the prompt policy.
+//! macOS permission reads (Screen Recording, Accessibility, Local Network) and the prompt
+//! policy.
 //!
 //! Every read is tri-state ([`Silent`]) and `Unknown` is never a denial: only
 //! `DefinitelyDenied` may refuse a join, kick a session or reset a TCC row.
@@ -6,7 +7,8 @@
 //! Periodic and automatic paths use silent reads only; a prompting call needs a
 //! [`PromptPermit`]. Prompting: `CGRequestScreenCaptureAccess`, `AXIsProcessTrustedWithOptions`
 //! with the prompt option, `SCShareableContent` while unauthorized (macOS 15+ raises the alert
-//! on every call), and starting an `SCStream` or `CGDisplayStream` while unauthorized.
+//! on every call), starting an `SCStream` or `CGDisplayStream` while unauthorized, and the first
+//! Local Network probe send under an identity.
 //!
 //! `CGPreflightScreenCaptureAccess` is cached per process, so it counts as a positive only.
 //! Whether `AXIsProcessTrusted` sees a grant made while running is unverified, so its negative
@@ -86,6 +88,7 @@ pub const STATE_UNKNOWN: &str = "unknown";
 
 pub const KEY_ACCESSIBILITY: &str = "accessibility";
 pub const KEY_SCREEN_RECORDING: &str = "screen_recording";
+pub const KEY_LOCAL_NETWORK: &str = "local_network";
 
 // background-refreshed probe slot: `get` never blocks and never invents an answer, and a probe
 // that panics loses its own result instead of wedging the slot
@@ -988,8 +991,13 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
     let key: &'static str = match key {
         KEY_ACCESSIBILITY => KEY_ACCESSIBILITY,
         KEY_SCREEN_RECORDING => KEY_SCREEN_RECORDING,
+        KEY_LOCAL_NETWORK => KEY_LOCAL_NETWORK,
         _ => return false,
     };
+    if key == KEY_LOCAL_NETWORK {
+        // its own policy: no TCC row, and the prompting call is a send (see `lan_probe_send`)
+        return request_local_network(explicit_retry, PromptPermit(()));
+    }
     if key == KEY_ACCESSIBILITY && !explicit_retry {
         // asked once ever, like Screen Recording: a prompt at every launch (and on every gate
         // reopening) reads as the app nagging. After that only Retry asks again
@@ -1375,11 +1383,318 @@ pub fn identity_report() -> IdentityReport {
     }
 }
 
+// Local Network privacy (macOS 15+). There is no API that reads it: the only signal is what a
+// send to an address on the local network does. Allowed, it goes out; denied, or while macOS is
+// still asking, the kernel refuses it with EHOSTUNREACH before anything leaves the Mac. Where
+// the OS has no such check the send just works, so older systems read granted without any
+// version test.
+//
+// The first send under an identity is what raises macOS's alert, so it counts as the prompting
+// request: it goes through `prompt_gate`, is recorded in the request marker, and is made once.
+// Once it has been made, macOS has its alert up or an answer on record, and a later send raises
+// nothing: that is what makes the periodic re-check silent. Before it has been made, the poll
+// never sends at all.
+
+/// UDP "discard" (RFC 863): a port whose only defined behaviour is to drop what arrives.
+const LAN_PROBE_PORT: u16 = 9;
+/// Re-probe cadence while denied or pending: the kernel refuses the send, nothing goes out.
+const LAN_REPROBE_DENIED: Duration = Duration::from_secs(2);
+/// Re-probe cadence once granted: each probe puts one byte on the network, and a grant rarely
+/// goes away mid-session.
+const LAN_REPROBE_GRANTED: Duration = Duration::from_secs(60);
+/// Re-probe cadence when the probe could not conclude (no LAN, an unexpected error).
+const LAN_REPROBE_UNKNOWN: Duration = Duration::from_secs(10);
+
+/// What one probe send concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanProbe {
+    Granted,
+    /// Refused by Local Network privacy: denied, or macOS is still asking.
+    Denied,
+    /// No IPv4 interface with a broadcast-capable local network to aim at.
+    NoLan,
+    /// Any other failure. Never read as a refusal.
+    Inconclusive,
+}
+
+/// Pure: what a probe send's outcome means. Only EHOSTUNREACH is a refusal: the destination is
+/// on the interface's own subnet, so a route always exists and that error is the privacy check.
+pub fn classify_lan_send(result: Result<(), i32>) -> LanProbe {
+    match result {
+        Ok(()) => LanProbe::Granted,
+        Err(libc::EHOSTUNREACH) => LanProbe::Denied,
+        Err(_) => LanProbe::Inconclusive,
+    }
+}
+
+/// One IPv4 interface address as `getifaddrs` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanIface {
+    pub addr: std::net::Ipv4Addr,
+    pub mask: std::net::Ipv4Addr,
+}
+
+/// Pure: the subnet's directed broadcast address, or `None` where there is no usable one (a
+/// non-contiguous mask, /31 and /32 point-to-point links, loopback, multicast, unspecified).
+pub fn directed_broadcast(
+    addr: std::net::Ipv4Addr,
+    mask: std::net::Ipv4Addr,
+) -> Option<std::net::Ipv4Addr> {
+    let a = u32::from(addr);
+    let m = u32::from(mask);
+    let contiguous = m.leading_ones() + m.trailing_zeros() == 32;
+    if !contiguous || m.leading_ones() > 30 || m.leading_ones() == 0 {
+        return None;
+    }
+    if addr.is_loopback() || addr.is_multicast() || addr.is_unspecified() || addr.is_broadcast() {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::from(a | !m))
+}
+
+/// Pure: where the probe datagram goes. The directed broadcast of the interface that carries
+/// the default route (`primary`), else of the first other usable interface, link-local last.
+///
+/// Why a directed broadcast: it is unambiguously "the local network" to the privacy check,
+/// always routable on its own interface, needs no gateway lookup, and to port 9 it is one byte
+/// every host drops. A unicast guess (the router, say) could land on some unrelated machine.
+pub fn choose_lan_probe_target(
+    ifaces: &[LanIface],
+    primary: Option<std::net::Ipv4Addr>,
+) -> Option<std::net::SocketAddrV4> {
+    let usable = |i: &&LanIface| directed_broadcast(i.addr, i.mask).is_some();
+    let pick = ifaces
+        .iter()
+        .filter(usable)
+        .find(|i| Some(i.addr) == primary)
+        .or_else(|| {
+            ifaces
+                .iter()
+                .filter(usable)
+                .find(|i| !i.addr.is_link_local())
+        })
+        .or_else(|| ifaces.iter().find(usable))?;
+    let bcast = directed_broadcast(pick.addr, pick.mask)?;
+    Some(std::net::SocketAddrV4::new(bcast, LAN_PROBE_PORT))
+}
+
+/// Pure: whether the cached probe answer is old enough to send again.
+pub fn lan_reprobe_due(last: Option<LanProbe>, age: Duration) -> bool {
+    let every = match last {
+        None => return true,
+        Some(LanProbe::Denied) => LAN_REPROBE_DENIED,
+        Some(LanProbe::Granted) => LAN_REPROBE_GRANTED,
+        Some(LanProbe::NoLan | LanProbe::Inconclusive) => LAN_REPROBE_UNKNOWN,
+    };
+    age >= every
+}
+
+/// Up, running, broadcast-capable IPv4 interfaces other than loopback and point-to-point links
+/// (VPN tunnels have no local network to reach).
+fn lan_interfaces() -> Vec<LanIface> {
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = ptr::null_mut();
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut cur = ifap;
+        while let Some(ifa) = cur.as_ref() {
+            cur = ifa.ifa_next;
+            let flags = ifa.ifa_flags;
+            let wanted = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_BROADCAST) as u32;
+            let unwanted = (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32;
+            if flags & wanted != wanted || flags & unwanted != 0 {
+                continue;
+            }
+            if ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+                continue;
+            }
+            if i32::from((*ifa.ifa_addr).sa_family) != libc::AF_INET {
+                continue;
+            }
+            let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+            let mask = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+            out.push(LanIface {
+                addr: std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
+                mask: std::net::Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr)),
+            });
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
+/// The source address the default route would use. A UDP `connect` only picks a route and
+/// sends nothing; the destination is TEST-NET-1 (RFC 5737), never local, so the privacy check
+/// is not involved.
+fn default_route_source() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect((std::net::Ipv4Addr::new(192, 0, 2, 1), LAN_PROBE_PORT))
+        .ok()?;
+    match sock.local_addr().ok()? {
+        std::net::SocketAddr::V4(a) if !a.ip().is_unspecified() => Some(*a.ip()),
+        _ => None,
+    }
+}
+
+/// PROMPTING the first time under an identity (see the section comment). Reachable only with
+/// a [`PromptPermit`]: from [`prompt_gate`], or from [`local_network_recheck_permit`] once the
+/// first send has been made.
+fn lan_probe_send(_permit: PromptPermit) -> LanProbe {
+    let Some(target) = choose_lan_probe_target(&lan_interfaces(), default_route_source()) else {
+        return LanProbe::NoLan;
+    };
+    let sent = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|s| {
+            s.set_broadcast(true)?;
+            s.send_to(&[0u8], target)
+        })
+        .map(|_| ())
+        .map_err(|e| e.raw_os_error().unwrap_or(-1));
+    let probe = classify_lan_send(sent);
+    if let Err(code) = sent {
+        if probe == LanProbe::Inconclusive {
+            tprintln!("[permissions] local_network: the probe send to {target} failed (os error {code}); reading it as unknown");
+        }
+    }
+    probe
+}
+
+struct LanCache {
+    last: Option<LanProbe>,
+    at: Option<Instant>,
+}
+
+static LAN_CACHE: Mutex<LanCache> = Mutex::new(LanCache {
+    last: None,
+    at: None,
+});
+/// Set while the first, prompting send waits for another permission alert to go away. The
+/// re-check must not make that send itself.
+static LAN_FIRST_SEND_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn remember_lan(c: &mut LanCache, probe: LanProbe) -> LanProbe {
+    if c.last != Some(probe) {
+        tprintln!("[permissions] local_network: probe reads {probe:?}");
+    }
+    c.last = Some(probe);
+    c.at = Some(Instant::now());
+    probe
+}
+
+fn store_lan(probe: LanProbe) -> LanProbe {
+    remember_lan(
+        &mut LAN_CACHE.lock().unwrap_or_else(|e| e.into_inner()),
+        probe,
+    )
+}
+
+/// A permit for a re-check send: only once the one prompting send has been made under this
+/// identity (persisted marker) and is not still waiting to go out. After that, macOS raises
+/// nothing for a send, so the re-check is silent.
+fn local_network_recheck_permit() -> Option<PromptPermit> {
+    let asked = first_requested_ms(KEY_LOCAL_NETWORK).is_some()
+        && !LAN_FIRST_SEND_PENDING.load(Ordering::Relaxed);
+    asked.then_some(PromptPermit(()))
+}
+
+/// The silent Local Network read: the cached answer, re-probed when due and only with a
+/// re-check permit. `None` before the first request has been made.
+fn local_network_silent() -> Option<LanProbe> {
+    let permit = local_network_recheck_permit()?;
+    // held across the probe (well under a millisecond) so concurrent polls send once
+    let mut c = LAN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let age = c.at.map_or(Duration::MAX, |at| at.elapsed());
+    if !lan_reprobe_due(c.last, age) {
+        return c.last;
+    }
+    Some(remember_lan(&mut c, lan_probe_send(permit)))
+}
+
+/// `(state, detail)`
+fn local_network_status() -> (&'static str, String) {
+    let pending = LAN_FIRST_SEND_PENDING.load(Ordering::Relaxed);
+    match local_network_silent() {
+        None if pending => (
+            STATE_DENIED,
+            "Waiting for the other macOS permission alert to close, then ScreenExtend asks for \
+             Local Network access."
+                .to_string(),
+        ),
+        // denied so the startup gate makes its one automatic request
+        None => (
+            STATE_DENIED,
+            "Not asked yet. ScreenExtend asks macOS once, when it starts.".to_string(),
+        ),
+        Some(LanProbe::Granted) => (
+            STATE_GRANTED,
+            "ScreenExtend can reach devices on this network.".to_string(),
+        ),
+        Some(LanProbe::Denied) => (
+            STATE_DENIED,
+            "macOS is not letting ScreenExtend reach devices on this network. If macOS is \
+             asking, choose Allow. Otherwise turn ScreenExtend on under System Settings → \
+             Privacy & Security → Local Network. Go on regardless starts without it: devices \
+             can then connect only through the internet relay."
+                .to_string(),
+        ),
+        Some(LanProbe::NoLan) => (
+            STATE_UNKNOWN,
+            "Not connected to a local network, so this cannot be checked now.".to_string(),
+        ),
+        Some(LanProbe::Inconclusive) => (
+            STATE_UNKNOWN,
+            "Could not be checked. If devices on this network cannot connect, look under \
+             System Settings → Privacy & Security → Local Network."
+                .to_string(),
+        ),
+    }
+}
+
+/// The Local Network half of [`prompt_gate`]. The automatic request makes the one prompting
+/// send, once ever; while another permission alert is up it waits for that to go (macOS may
+/// drop a request made under one). Retry probes again at once and opens the Settings pane when
+/// it still reads refused: macOS has no reset for this permission and never asks twice.
+fn request_local_network(explicit_retry: bool, permit: PromptPermit) -> bool {
+    if explicit_retry {
+        record_request(KEY_LOCAL_NETWORK);
+        let probe = store_lan(lan_probe_send(permit));
+        if probe == LanProbe::Denied {
+            open_permission_settings(KEY_LOCAL_NETWORK.to_string());
+        }
+        return probe == LanProbe::Granted;
+    }
+    static ASKED_THIS_LAUNCH: AtomicBool = AtomicBool::new(false);
+    if first_requested_ms(KEY_LOCAL_NETWORK).is_some()
+        || ASKED_THIS_LAUNCH.swap(true, Ordering::Relaxed)
+    {
+        return local_network_silent() == Some(LanProbe::Granted);
+    }
+    if !tcc_alert_on_screen() {
+        // recorded before the send: a process that dies right after has still asked once
+        record_request(KEY_LOCAL_NETWORK);
+        return store_lan(lan_probe_send(permit)) == LanProbe::Granted;
+    }
+    LAN_FIRST_SEND_PENDING.store(true, Ordering::Relaxed);
+    record_request(KEY_LOCAL_NETWORK);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        while tcc_alert_on_screen() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        store_lan(lan_probe_send(permit));
+        LAN_FIRST_SEND_PENDING.store(false, Ordering::Relaxed);
+    });
+    false
+}
+
 /// The probe itself, for callers that are already off the main thread: `ScreenExtend
 /// doctor`, and the async command below.
 pub fn probe_permissions() -> Vec<PermissionStatus> {
     let (ax_state, ax_relaunch, ax_detail) = accessibility_status();
     let (sr_state, sr_relaunch, sr_detail) = screen_recording_status();
+    let (ln_state, ln_detail) = local_network_status();
     vec![
         PermissionStatus {
             key: KEY_ACCESSIBILITY.to_string(),
@@ -1401,6 +1716,19 @@ pub fn probe_permissions() -> Vec<PermissionStatus> {
             detail: for_this_settings_app(sr_detail),
             required: true,
             relaunch_required: sr_relaunch,
+        },
+        PermissionStatus {
+            key: KEY_LOCAL_NETWORK.to_string(),
+            name: "Local Network".to_string(),
+            description: "Lets ScreenExtend stream to and take input from devices on this \
+                          network."
+                .to_string(),
+            state: ln_state.to_string(),
+            detail: for_this_settings_app(ln_detail),
+            // held like Accessibility and skippable the same way: the internet relay still
+            // works without it
+            required: true,
+            relaunch_required: false,
         },
     ]
 }
@@ -1475,6 +1803,7 @@ pub fn open_permission_settings(key: String) {
     let anchor = match key.as_str() {
         KEY_ACCESSIBILITY => "Privacy_Accessibility",
         KEY_SCREEN_RECORDING => "Privacy_ScreenCapture",
+        KEY_LOCAL_NETWORK => "Privacy_LocalNetwork",
         _ => "Privacy",
     };
     // Ventura renamed the pane. `open` succeeds on an identifier the settings app does not know
@@ -1860,6 +2189,148 @@ mod tests {
         assert_eq!(back, m);
     }
 
+    fn v4(s: &str) -> std::net::Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn only_ehostunreach_reads_as_a_local_network_refusal() {
+        assert_eq!(classify_lan_send(Ok(())), LanProbe::Granted);
+        assert_eq!(classify_lan_send(Err(libc::EHOSTUNREACH)), LanProbe::Denied);
+        for code in [
+            libc::ENETUNREACH,
+            libc::EACCES,
+            libc::EPERM,
+            libc::ENOBUFS,
+            libc::EADDRNOTAVAIL,
+            -1,
+        ] {
+            assert_eq!(
+                classify_lan_send(Err(code)),
+                LanProbe::Inconclusive,
+                "{code}"
+            );
+        }
+        // the number the stream logged when macOS refused it
+        assert_eq!(libc::EHOSTUNREACH, 65);
+    }
+
+    #[test]
+    fn directed_broadcast_needs_a_real_subnet() {
+        assert_eq!(
+            directed_broadcast(v4("192.168.1.23"), v4("255.255.255.0")),
+            Some(v4("192.168.1.255"))
+        );
+        assert_eq!(
+            directed_broadcast(v4("10.4.7.9"), v4("255.255.240.0")),
+            Some(v4("10.4.15.255"))
+        );
+        assert_eq!(
+            directed_broadcast(v4("172.16.11.91"), v4("255.255.252.0")),
+            Some(v4("172.16.11.255"))
+        );
+        // /30 is the smallest subnet with a broadcast address
+        assert_eq!(
+            directed_broadcast(v4("10.0.0.1"), v4("255.255.255.252")),
+            Some(v4("10.0.0.3"))
+        );
+        for (addr, mask) in [
+            ("10.0.0.1", "255.255.255.254"),
+            ("10.0.0.1", "255.255.255.255"),
+            ("10.0.0.1", "0.0.0.0"),
+            ("10.0.0.1", "255.0.255.0"),
+            ("127.0.0.1", "255.0.0.0"),
+            ("0.0.0.0", "255.255.255.0"),
+            ("224.0.0.251", "255.255.255.0"),
+            ("255.255.255.255", "255.255.255.0"),
+        ] {
+            assert_eq!(
+                directed_broadcast(v4(addr), v4(mask)),
+                None,
+                "{addr}/{mask}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_aims_at_the_default_route_interface_first() {
+        let wifi = LanIface {
+            addr: v4("192.168.1.23"),
+            mask: v4("255.255.255.0"),
+        };
+        let ether = LanIface {
+            addr: v4("10.0.0.5"),
+            mask: v4("255.255.0.0"),
+        };
+        let link_local = LanIface {
+            addr: v4("169.254.3.4"),
+            mask: v4("255.255.0.0"),
+        };
+        let p2p = LanIface {
+            addr: v4("10.9.9.9"),
+            mask: v4("255.255.255.255"),
+        };
+        let target = |ifaces: &[LanIface], primary: Option<&str>| {
+            choose_lan_probe_target(ifaces, primary.map(v4)).map(|a| (*a.ip(), a.port()))
+        };
+        assert_eq!(
+            target(&[wifi, ether], Some("10.0.0.5")),
+            Some((v4("10.0.255.255"), LAN_PROBE_PORT))
+        );
+        // no default route (an offline LAN): the first usable interface
+        assert_eq!(
+            target(&[wifi, ether], None),
+            Some((v4("192.168.1.255"), LAN_PROBE_PORT))
+        );
+        // the default route on an interface with no broadcast (a VPN): any LAN still counts
+        assert_eq!(
+            target(&[p2p, wifi], Some("10.9.9.9")),
+            Some((v4("192.168.1.255"), LAN_PROBE_PORT))
+        );
+        // link-local only when nothing else is there (two Macs on a cable)
+        assert_eq!(
+            target(&[link_local, wifi], None),
+            Some((v4("192.168.1.255"), LAN_PROBE_PORT))
+        );
+        assert_eq!(
+            target(&[link_local], None),
+            Some((v4("169.254.255.255"), LAN_PROBE_PORT))
+        );
+        assert_eq!(target(&[p2p], None), None);
+        assert_eq!(target(&[], Some("192.168.1.23")), None);
+        assert_eq!(LAN_PROBE_PORT, 9);
+    }
+
+    #[test]
+    fn the_local_network_recheck_is_rate_limited_by_what_it_last_saw() {
+        let s = Duration::from_secs;
+        assert!(lan_reprobe_due(None, Duration::ZERO));
+        // denied: the kernel refuses the send, so a fast re-check costs nothing on the wire
+        assert!(!lan_reprobe_due(Some(LanProbe::Denied), s(1)));
+        assert!(lan_reprobe_due(Some(LanProbe::Denied), s(2)));
+        // granted: one byte goes out per probe, so rarely
+        assert!(!lan_reprobe_due(Some(LanProbe::Granted), s(2)));
+        assert!(!lan_reprobe_due(Some(LanProbe::Granted), s(59)));
+        assert!(lan_reprobe_due(Some(LanProbe::Granted), s(60)));
+        for p in [LanProbe::NoLan, LanProbe::Inconclusive] {
+            assert!(!lan_reprobe_due(Some(p), s(9)), "{p:?}");
+            assert!(lan_reprobe_due(Some(p), s(10)), "{p:?}");
+        }
+        assert!(lan_reprobe_due(Some(LanProbe::Granted), Duration::MAX));
+    }
+
+    /// Sends one real probe datagram. Ignored: on a Mac where Local Network has never been asked
+    /// this raises macOS's alert, so it runs only by hand (`cargo test -- --ignored live_lan`).
+    #[test]
+    #[ignore]
+    fn live_lan_probe() {
+        let ifaces = lan_interfaces();
+        let primary = default_route_source();
+        eprintln!("interfaces {ifaces:?}, default route source {primary:?}");
+        eprintln!("target {:?}", choose_lan_probe_target(&ifaces, primary));
+        eprintln!("probe {:?}", lan_probe_send(PromptPermit(())));
+    }
+
     /// The production half of this file, comment lines removed.
     fn code_lines(src: &str) -> Vec<&str> {
         let end = src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len());
@@ -1929,7 +2400,8 @@ mod tests {
                 "ask_undecidable",
                 "silently_granted_permit",
                 "capture_start_permit",
-                "prompt_gate"
+                "prompt_gate",
+                "local_network_recheck_permit"
             ]
         );
 
@@ -1940,6 +2412,7 @@ mod tests {
             "AXTrustedCheckOptionPrompt",
             "AXIsProcessTrustedWithOptions((",
             "sck::probe_screen_recording(",
+            ".send_to(",
         ] {
             let found = sites(&lines, needle);
             assert!(!found.is_empty(), "{needle} not found; update this test");
@@ -1962,6 +2435,8 @@ mod tests {
             ("classify_screen_recording", "prompt_gate"),
             ("silent_accessibility", "prompt_gate"),
             ("prime", "prompt_gate"),
+            ("local_network_status", "prompt_gate"),
+            ("local_network_silent", "prompt_gate"),
         ] {
             let start = lines
                 .iter()

@@ -19,6 +19,7 @@ mod display_arrange;
 mod display_layout;
 mod envcfg;
 mod exit_reason;
+mod firewall_policy;
 mod single_instance;
 mod streamer;
 #[cfg(test)]

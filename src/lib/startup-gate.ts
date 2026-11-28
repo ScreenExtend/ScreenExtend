@@ -10,6 +10,7 @@ import type {
   CompatibilityReport,
   DisplayDriverHealth,
   DriverRestartOutcome,
+  PermissionStatus,
   UnsupportedApi,
 } from "./bindings";
 
@@ -213,4 +214,30 @@ export function offersDriverInstall(report: CompatibilityReport | null): boolean
   return (report?.unsupported_apis ?? []).some(
     a => a.severity === SEVERITY_INSTALLABLE && a.key.startsWith(DRIVER_KEY)
   );
+}
+
+/// The permission rows "Go on regardless" may skip: Accessibility (remote control) and network
+/// access (macOS Local Network, the Windows Firewall rule), without which the host still streams
+/// through the internet relay. Screen Recording is not here: without it there is nothing to send.
+/// Keys from `PermissionStatus.key` in `macos_utils/permissions.rs` and
+/// `windows_utils/permissions.rs`.
+export const SKIPPABLE_PERMISSIONS: readonly string[] = ["accessibility", "local_network", "firewall"];
+
+/// Whether a row holds the permission gate. `unknown` is a probe that could not learn the
+/// answer, not a refusal: only a definite `denied` of a required row holds, and a skipped one
+/// does not.
+export function permissionBlocks(p: PermissionStatus, skipped: ReadonlySet<string>): boolean {
+  if (skipped.has(p.key) && SKIPPABLE_PERMISSIONS.includes(p.key)) return false;
+  return p.required && p.state === "denied";
+}
+
+/// The rows "Go on regardless" would skip: every blocking row, when all of them are skippable.
+/// Empty, so no button, when nothing blocks or when anything unskippable still does.
+export function skippablePermissions(
+  perms: readonly PermissionStatus[],
+  skipped: ReadonlySet<string>,
+): string[] {
+  const blocking = perms.filter(p => permissionBlocks(p, skipped));
+  if (blocking.some(p => !SKIPPABLE_PERMISSIONS.includes(p.key))) return [];
+  return blocking.map(p => p.key);
 }

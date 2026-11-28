@@ -459,7 +459,7 @@
     },
     "permissions": {
       "title": "Permissions Required",
-      "body": "ScreenExtend needs the permissions below before it can create a display and stream to your devices. Grant each one; this window updates as soon as macOS reports the change.",
+      "body": "ScreenExtend needs the permissions below to stream to your devices and let them connect. Grant each one; this window updates as soon as the system reports the change.",
       "autoChecking": "Checking for changes…",
       "recheck": "Re-check",
       "relaunch": "Restart",
@@ -469,10 +469,10 @@
       "revokedSteps": "Turn ScreenExtend on under Screen Recording in this Mac's Privacy settings (System Settings → Privacy & Security, or System Preferences → Security & Privacy → Privacy on macOS 12 and earlier), then restart it and reconnect the device. macOS may give a newly granted permission only to a freshly launched app.",
       "openSettings": "Open Settings",
       "retry": "Retry",
-      "retryHint": "Ask macOS for this permission again. If macOS clearly reports it as off, ScreenExtend first clears its entry, because macOS will not ask again over an existing one.",
+      "retryHint": "Ask for this permission again. On macOS, if it is clearly off, ScreenExtend first clears its entry, because macOS will not ask again over an existing one. For network access on Windows, ScreenExtend adds a firewall rule, which needs administrator approval.",
       "dismiss": "Dismiss",
       "skipForNow": "Go on regardless",
-      "skipForNowHint": "Start without Accessibility. Devices can view this Mac but cannot control its keyboard and mouse. ScreenExtend asks again the next time it opens."
+      "skipForNowHint": "Start without the permissions still missing. Without Accessibility, devices can view this computer but not control its keyboard and mouse. Without network access, devices can connect only through the internet relay. ScreenExtend asks again the next time it opens."
     },
     "driverBusy": {
       "title": "ScreenExtend Is Already Running",

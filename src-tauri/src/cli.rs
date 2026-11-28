@@ -4691,9 +4691,16 @@ mod desktop {
         let drivers = driver_state(app);
         let permission_missing = permissions
             .iter()
-            // Accessibility holds the desktop gate but can be skipped there; the verdict (exit 3)
-            // stays what it was: a host that cannot capture
-            .any(|p| p.required && p.state == "denied" && p.key != "accessibility");
+            // the skippable rows (Accessibility, network access) hold the desktop gate but can be
+            // skipped there; the verdict (exit 3) stays what it was: a host that cannot capture
+            .any(|p| {
+                p.required
+                    && p.state == "denied"
+                    && !matches!(
+                        p.key.as_str(),
+                        "accessibility" | "local_network" | "firewall"
+                    )
+            });
 
         #[cfg(target_os = "macos")]
         let probes = platform::permissions::raw_probes();

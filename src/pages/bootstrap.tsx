@@ -46,9 +46,11 @@ import {
   mayAttempt,
   offersDriverInstall,
   offersDriverInstallFor,
+  permissionBlocks,
   recordAttempt,
   repairForBoot,
   setupErrorBodyKey,
+  skippablePermissions,
   type DriverRepair,
   type RepairAttempt,
   type SetupFailure,
@@ -88,15 +90,12 @@ function samePermissions(a: PermissionStatus[] | null, b: PermissionStatus[]): b
       && p.detail === b[i].detail);
 }
 
-// "unknown" is a probe that could not learn the answer, not a refusal. Only a
-// definite "denied" is allowed to hold up startup.
-// "Go on regardless" on the permission gate skips Accessibility only, and only until the app
-// quits, so the next launch asks again
-let accessibilitySkipped = false;
+// what "Go on regardless" skipped (see `SKIPPABLE_PERMISSIONS`), only until the app quits, so
+// the next launch asks again
+const skippedPermissions = new Set<string>();
 
 function blocks(p: PermissionStatus): boolean {
-  if (p.key === "accessibility" && accessibilitySkipped) return false;
-  return p.required && p.state === "denied";
+  return permissionBlocks(p, skippedPermissions);
 }
 
 // second guard against a relaunch loop, beside `driverRepair` in the config store: the store
@@ -515,7 +514,8 @@ export default function Bootstrap() {
     if (missing.length === 0) return "ok";
     // the automatic request: the host lets it reach the macOS prompt only the first time a
     // permission is ever requested (persisted across relaunches). After that it is a silent
-    // read, and only Retry asks macOS again.
+    // read, and only Retry asks macOS again. On Windows it changes nothing: the firewall rule
+    // needs UAC, which only Retry may raise.
     // Screen Recording first: macOS shows one permission alert at a time, and the host holds
     // the Accessibility prompt until the Screen Recording alert is gone
     const ordered = [...missing].sort((a, b) =>
@@ -527,13 +527,18 @@ export default function Bootstrap() {
         console.error(`requesting the ${p.key} permission failed`, e);
       }
     }
+    let after = perms;
+    try {
+      after = await commands.checkPermissions();
+    } catch {
+      // keep the earlier read
+    }
+    // a request can settle it at once (a Local Network probe on a Mac that never restricts
+    // it): then there is nothing to show
+    if (!after.some(blocks)) return "ok";
     // the gate is (re)opening: the next way out may start `proceed()` once more
     gateLeft.current = false;
-    try {
-      setPermReport(await commands.checkPermissions());
-    } catch {
-      setPermReport(perms);
-    }
+    setPermReport(after);
     return "blocked";
   };
 
@@ -1250,13 +1255,14 @@ export default function Bootstrap() {
             >
               {t("common.quit")}
             </AlertDialogAction>
-            {(permReport ?? []).some(p => p.key === "accessibility" && blocks(p))
-              && !(permReport ?? []).some(p => p.key !== "accessibility" && blocks(p)) && (
+            {skippablePermissions(permReport ?? [], skippedPermissions).length > 0 && (
               <button
                 className="inline-flex h-10 items-center justify-center rounded-md bg-secondary px-4 py-2 text-sm font-medium text-secondary-foreground hover:bg-secondary/80"
                 title={t("bootstrap.permissions.skipForNowHint")}
                 onClick={() => {
-                  accessibilitySkipped = true;
+                  for (const key of skippablePermissions(permReport ?? [], skippedPermissions)) {
+                    skippedPermissions.add(key);
+                  }
                   leavePermissionGate();
                 }}
               >

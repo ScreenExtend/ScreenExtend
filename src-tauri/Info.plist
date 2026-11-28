@@ -3,6 +3,12 @@
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- macOS 15+ Local Network privacy. Without a usage string macOS may refuse local network
+         access without ever asking, and every send to a device on the LAN then fails with
+         EHOSTUNREACH. Tauri merges this file into the bundle's Info.plist. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>ScreenExtend streams to and takes input from devices on this network.</string>
+
     <key>NSAudioCaptureUsageDescription</key>
     <string>ScreenExtend streams this Mac's audio output to devices you connect, when you enable System Audio for a device.</string>
 

@@ -21,9 +21,12 @@ import {
   mayAttempt,
   offersDriverInstall,
   offersDriverInstallFor,
+  permissionBlocks,
   recordAttempt,
   repairForBoot,
   setupErrorBodyKey,
+  SKIPPABLE_PERMISSIONS,
+  skippablePermissions,
 } from '../src/lib/startup-gate.ts';
 
 let failed = 0;
@@ -358,6 +361,66 @@ test('a store that was set up is left alone', () => {
   assert.equal(firstRunGaps(keys, { name: 'n', password: 'p' }).name, false);
   // a name typed by hand does not stop the network from being created
   assert.deepEqual(firstRunGaps(['name', 'hostedNetworkCredentials'], { name: '', password: '' }), { name: false, hostedNetwork: true });
+});
+
+console.log('=== the permission gate ===');
+
+const perm = (key, state, required = true) => ({
+  key,
+  name: key,
+  description: key,
+  state,
+  detail: '',
+  required,
+  relaunch_required: false,
+});
+const none = new Set();
+
+test('only a definite denial of a required permission holds the gate', () => {
+  assert.equal(permissionBlocks(perm('screen_recording', 'denied'), none), true);
+  assert.equal(permissionBlocks(perm('screen_recording', 'unknown'), none), false);
+  assert.equal(permissionBlocks(perm('screen_recording', 'granted'), none), false);
+  assert.equal(permissionBlocks(perm('local_network', 'denied', false), none), false);
+});
+
+test('Accessibility and network access can be skipped, Screen Recording cannot', () => {
+  assert.deepEqual([...SKIPPABLE_PERMISSIONS].sort(), ['accessibility', 'firewall', 'local_network']);
+  for (const key of ['accessibility', 'local_network', 'firewall']) {
+    assert.equal(permissionBlocks(perm(key, 'denied'), new Set([key])), false, key);
+  }
+  // a skip set that somehow names Screen Recording still does not let it through
+  assert.equal(permissionBlocks(perm('screen_recording', 'denied'), new Set(['screen_recording'])), true);
+});
+
+test('"Go on regardless" offers every skippable row that blocks, together', () => {
+  const mac = [
+    perm('accessibility', 'denied'),
+    perm('screen_recording', 'granted'),
+    perm('local_network', 'denied'),
+  ];
+  assert.deepEqual(skippablePermissions(mac, none), ['accessibility', 'local_network']);
+  assert.deepEqual(skippablePermissions([perm('firewall', 'denied')], none), ['firewall']);
+  // unknown is not a refusal, so it is neither blocking nor offered
+  assert.deepEqual(
+    skippablePermissions([perm('local_network', 'unknown'), perm('accessibility', 'denied')], none),
+    ['accessibility'],
+  );
+});
+
+test('no "Go on regardless" while Screen Recording blocks, or when nothing does', () => {
+  assert.deepEqual(
+    skippablePermissions([perm('screen_recording', 'denied'), perm('local_network', 'denied')], none),
+    [],
+  );
+  assert.deepEqual(skippablePermissions([perm('firewall', 'granted')], none), []);
+  assert.deepEqual(skippablePermissions([], none), []);
+});
+
+test('a skipped row stops blocking, and the rest are still offered', () => {
+  const rows = [perm('accessibility', 'denied'), perm('local_network', 'denied')];
+  const skipped = new Set(['accessibility']);
+  assert.deepEqual(skippablePermissions(rows, skipped), ['local_network']);
+  assert.equal(rows.some(p => permissionBlocks(p, new Set(['accessibility', 'local_network']))), false);
 });
 
 console.log(failed === 0 ? '\nall startup-gate assertions passed' : `\n${failed} failed`);
