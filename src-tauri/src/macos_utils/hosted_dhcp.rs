@@ -152,14 +152,15 @@ pub const WATCHDOG_SCRIPT: &str = r#"IF=$1 ADDR=$2 MARKER=$3 APP_PID=$4 STATE=$5
 BOOTPD_PID=
 teardown() {
 	trap '' INT TERM HUP
-	if [ -n "$BOOTPD_PID" ]; then /bin/kill "$BOOTPD_PID" 2>/dev/null; fi
+	if [ -n "$BOOTPD_PID" ]; then /bin/kill -KILL "$BOOTPD_PID" 2>/dev/null; fi
 	/sbin/ifconfig "$IF" -alias "$ADDR" 2>/dev/null
 	if [ "$(/bin/cat "$STATE/watchdog.pid" 2>/dev/null)" = "$$" ]; then
 		/bin/rm -f "$STATE/watchdog.pid" "$STATE/bootpd.pid"
 	fi
 	exit 0
 }
-trap teardown INT TERM HUP
+trap '' HUP
+trap teardown INT TERM
 echo "$$" > "$STATE/watchdog.pid"
 /usr/libexec/bootpd -D -d -i "$IF" -f "$STATE/bootpd.plist" </dev/null >"$STATE/bootpd.log" 2>&1 &
 BOOTPD_PID=$!
@@ -211,14 +212,14 @@ esac
 old=$(/bin/cat "$STATE/bootpd.pid" 2>/dev/null)
 case "$old" in
 	''|*[!0-9]*) ;;
-	*) case "$(/bin/ps -p "$old" -o comm= 2>/dev/null)" in *bootpd) /bin/kill "$old" 2>/dev/null ;; esac ;;
+	*) case "$(/bin/ps -p "$old" -o comm= 2>/dev/null)" in *bootpd) /bin/kill -KILL "$old" 2>/dev/null ;; esac ;;
 esac
 /bin/rm -f "$STATE/watchdog.pid" "$STATE/bootpd.pid"
 printf '%s\n' {plist} > "$STATE/bootpd.plist" || {{ echo "could not write $STATE/bootpd.plist" >&2; exit 2; }}
 printf '%s\n' {watchdog} > "$STATE/watchdog.sh" || {{ echo "could not write $STATE/watchdog.sh" >&2; exit 2; }}
 /sbin/ifconfig "$IF" -alias "$ADDR" 2>/dev/null
 /sbin/ifconfig "$IF" inet "$ADDR" netmask "$MASK" alias || {{ echo "could not add $ADDR to $IF" >&2; exit 3; }}
-/usr/bin/nohup /bin/sh "$STATE/watchdog.sh" "$IF" "$ADDR" "$MARKER" "$APP_PID" "$STATE" </dev/null >/dev/null 2>&1 &
+/bin/sh "$STATE/watchdog.sh" "$IF" "$ADDR" "$MARKER" "$APP_PID" "$STATE" </dev/null >/dev/null 2>&1 &
 /bin/sleep 2
 pid=$(/bin/cat "$STATE/bootpd.pid" 2>/dev/null)
 if [ -n "$pid" ] && /bin/kill -0 "$pid" 2>/dev/null; then exit 0; fi
