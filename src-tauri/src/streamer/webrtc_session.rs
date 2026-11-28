@@ -497,6 +497,29 @@ impl Drop for MuxGuard {
     }
 }
 
+/// Whether a failed RTP write is the network briefly refusing it (a route that went away while a
+/// VPN reconnects, a Wi-Fi retune, a full send buffer, macOS's Local Network check settling)
+/// rather than a closed transport. One of those used to stop the viewer's video for good while
+/// the connection itself survived. The error arrives wrapped in webrtc's own types, so it is
+/// matched by the OS error number it carries.
+fn transient_send_error(message: &str) -> bool {
+    const TRANSIENT: &[i32] = &[
+        35, 49, 50, 51, 55, 64,
+        65, // macOS: EAGAIN EADDRNOTAVAIL ENETDOWN ENETUNREACH ENOBUFS EHOSTDOWN EHOSTUNREACH
+        11, 99, 100, 101, 105, 112,
+        113, // Linux: EAGAIN EADDRNOTAVAIL ENETDOWN ENETUNREACH ENOBUFS EHOSTDOWN EHOSTUNREACH
+        10035, 10049, 10050, 10051, 10055, 10064, 10065, // Windows: the WSAE equivalents
+    ];
+    let Some(at) = message.rfind("(os error ") else {
+        return false;
+    };
+    message[at + "(os error ".len()..]
+        .split(')')
+        .next()
+        .and_then(|n| n.trim().parse::<i32>().ok())
+        .is_some_and(|n| TRANSIENT.contains(&n))
+}
+
 /// Builds the media socket on `bind` and lets go of it before any transport has taken it, the
 /// way an error or a dropped negotiation would. Whether a socket was made.
 #[cfg(test)]
@@ -1997,6 +2020,8 @@ pub(crate) async fn activate_session(
             // per-session access-unit ordinal, so transport-wide feedback can say which *frame* the
             // client received whole (`SharedFeedback::acked_frame_capture_ns`)
             let mut frame_ordinal: u32 = 0;
+            // how many frames in a row the network refused, so a streak logs once
+            let mut refused_frames: u32 = 0;
             // reused across frames: it only ever grows to the largest access unit of the session
             let mut payloads: Vec<Bytes> = Vec::with_capacity(64);
             let sequencer = new_random_sequencer();
@@ -2159,6 +2184,7 @@ pub(crate) async fn activate_session(
                         let frame_packets = payloads.len() as u32;
                         let frame_idr = payloads.iter().any(|p| payload_carries_idr(p));
                         let mut stop = false;
+                        let mut refused = false;
                         let mut written = 0usize;
                         let waited_before = pacer.total_wait_ns();
                         let missed_before = pacer.deadline_misses();
@@ -2253,8 +2279,19 @@ pub(crate) async fn activate_session(
                                     }
                                 }
                                 Err(e) => {
+                                    let message = e.to_string();
+                                    if transient_send_error(&message) {
+                                        if refused_frames == 0 {
+                                            tprintln!(
+                                                "track write_rtp refused ({message}); dropping \
+                                                 frames until the network takes them again"
+                                            );
+                                        }
+                                        refused = true;
+                                        break;
+                                    }
                                     tprintln!(
-                                        "track write_rtp failed ({e}); viewer writer stopping"
+                                        "track write_rtp failed ({message}); viewer writer stopping"
                                     );
                                     stop = true;
                                     break;
@@ -2263,6 +2300,19 @@ pub(crate) async fn activate_session(
                         }
                         if stop {
                             break;
+                        }
+                        if refused {
+                            // the rest of this frame never left: the next one the viewer can
+                            // decode is a keyframe
+                            refused_frames = refused_frames.saturating_add(1);
+                            keyframes.request_quietly();
+                            continue;
+                        }
+                        if refused_frames > 0 {
+                            tprintln!(
+                                "track writes go through again after {refused_frames} refused frame(s)"
+                            );
+                            refused_frames = 0;
                         }
                         #[cfg(windows)]
                         if frame_idr {
@@ -3194,6 +3244,23 @@ impl AuDump {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_send_is_transient_and_a_closed_transport_is_not() {
+        use super::transient_send_error;
+        assert!(transient_send_error(
+            "io error: io error: No route to host (os error 65)"
+        ));
+        assert!(transient_send_error(
+            "io error: No buffer space available (os error 55)"
+        ));
+        assert!(transient_send_error(
+            "io error: os says no (os error 10065)"
+        ));
+        assert!(!transient_send_error("io error: Broken pipe (os error 32)"));
+        assert!(!transient_send_error("ErrClosedPipe"));
+        assert!(!transient_send_error("io error (os error x)"));
+    }
+
     /// A loss answered by a long-term-reference repair leaves no keyframe request behind; one
     /// answered by an IDR is tagged as the lagging viewer's.
     #[cfg(windows)]
