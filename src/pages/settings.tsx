@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Avatar as AvatarWrapper } from "@/components/ui/avatar";
 import { AvatarCropModal } from "@/components/avatar-crop-modal";
-import { Eye, EyeOff, RefreshCw, Camera, Minus, Plus, RotateCcw, ChevronDown, QrCode, Ban, Trash2, ShieldAlert } from "lucide-react";
+import { Eye, EyeOff, RefreshCw, Camera, Minus, Plus, RotateCcw, ChevronDown, QrCode, Ban, Trash2, ShieldAlert, Loader2 } from "lucide-react";
 import defaultLogo from "@/assets/default.svg";
 import {
   InputOTP,
@@ -401,7 +401,23 @@ export default function Settings() {
     }
   };
 
-  const networkFieldsDisabled = (!hostedNetworkOn && !credentialsUnlocked) || inputDisabled;
+  // a start walks the radio through several security types and can take half a minute; the
+  // ref drops a second click before React has re-rendered the disabled toggle
+  const [hostedNetworkBusy, setHostedNetworkBusy] = useState(false);
+  const hostedNetworkBusyRef = useRef(false);
+  const runHostedNetworkOp = async <T,>(op: () => Promise<T>): Promise<T | undefined> => {
+    if (hostedNetworkBusyRef.current) return undefined;
+    hostedNetworkBusyRef.current = true;
+    setHostedNetworkBusy(true);
+    try {
+      return await op();
+    } finally {
+      hostedNetworkBusyRef.current = false;
+      setHostedNetworkBusy(false);
+    }
+  };
+
+  const networkFieldsDisabled = (!hostedNetworkOn && !credentialsUnlocked) || inputDisabled || hostedNetworkBusy;
 
   const togglePasswordVisibility = () => {
     if (networkFieldsDisabled) return;
@@ -991,9 +1007,14 @@ export default function Settings() {
                     {hostedNetworkOn ? "Stop Network" : "Start Network"}
                   </p>
                 </div>
+                {hostedNetworkBusy && (
+                  <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" aria-hidden="true" />
+                )}
                 <Switch
                   checked={hostedNetworkOn}
-                  onCheckedChange={async () => {
+                  disabled={hostedNetworkBusy}
+                  aria-busy={hostedNetworkBusy}
+                  onCheckedChange={() => void runHostedNetworkOp(async () => {
                     if ((!hostedNetworkOn || inputDisabled)) {
                       await startNetworkWithFeedback();
                     } else {
@@ -1022,7 +1043,7 @@ export default function Settings() {
                         description: t("toasts.networkStop.description"),
                       });
                     }
-                  }}
+                  })}
                 />
               </div>
               <HostedNetworkPanel running={hostedNetworkOn} />
@@ -1089,15 +1110,19 @@ export default function Settings() {
                         setHostedNetworkModalOpen(true);
                       } else {
                         setInputDisabled(true);
-                        let success = false;
+                        let success: boolean | undefined = false;
                         try {
-                          await commands.stopHostedNetwork();
-                          success = await commands.startHostedNetwork(hostedNetworkName, hostedNetworkPassword);
+                          success = await runHostedNetworkOp(async () => {
+                            await commands.stopHostedNetwork();
+                            return await commands.startHostedNetwork(hostedNetworkName, hostedNetworkPassword);
+                          });
                         } catch {
                           success = false;
                         } finally {
                           setInputDisabled(false);
                         }
+                        // another start or stop is already in flight: it reports for itself
+                        if (success === undefined) return;
                         if (success) {
                           setHostedNetworkOn(true);
                           setCredentialsUnlocked(false);
@@ -1621,10 +1646,12 @@ export default function Settings() {
               disabled={disabled}
               onClick={async () => {
                 setDisabled(true);
-                let success = false;
+                let success: boolean | undefined = false;
                 try {
-                  await commands.stopHostedNetwork();
-                  success = await commands.startHostedNetwork(hostedNetworkName, hostedNetworkPassword);
+                  success = await runHostedNetworkOp(async () => {
+                    await commands.stopHostedNetwork();
+                    return await commands.startHostedNetwork(hostedNetworkName, hostedNetworkPassword);
+                  });
                 } catch {
                   success = false;
                 } finally {
@@ -1639,6 +1666,8 @@ export default function Settings() {
                 } catch (e) {
                   console.error("failed to persist edit network dialog choice", e);
                 }
+                // another start or stop is already in flight: it reports for itself
+                if (success === undefined) return;
                 if (success) {
                   setHostedNetworkOn(true);
                   setCredentialsUnlocked(false);
@@ -1695,7 +1724,7 @@ export default function Settings() {
                   }
                   if (turned) {
                     await new Promise(resolve => setTimeout(resolve, 5000));
-                    await startNetworkWithFeedback({ fromWifiModal: true });
+                    await runHostedNetworkOp(() => startNetworkWithFeedback({ fromWifiModal: true }));
                   } else {
                     toast({
                       title: t("toasts.wifi.turnOnFailedTitle"),

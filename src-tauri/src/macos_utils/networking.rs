@@ -11,12 +11,13 @@ use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_store::StoreExt;
 use tauri_specta::Event;
 
-use super::hosted_network::is_hosted_network;
+use super::hosted_network::is_hosted_network_now;
 use super::AppState;
+use crate::streamer::lock::LockExt;
 
 const IFM_AVALID: i32 = 0x1;
 const IFM_ACTIVE: i32 = 0x2;
@@ -129,11 +130,11 @@ impl Drop for IoctlSocket {
 fn functional_type_cached(sock: &IoctlSocket, name: &str) -> Option<i32> {
     static CACHE: OnceLock<Mutex<HashMap<String, i32>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&cached) = cache.lock().unwrap().get(name) {
+    if let Some(&cached) = cache.lock_recover().get(name) {
         return Some(cached);
     }
     let value = sock.functional_type(name)?;
-    cache.lock().unwrap().insert(name.to_string(), value);
+    cache.lock_recover().insert(name.to_string(), value);
     Some(value)
 }
 
@@ -168,11 +169,11 @@ fn wifi_ssid(name: &str) -> Option<String> {
 
     match live {
         Some(ssid) => {
-            last.lock().unwrap().insert(name.to_string(), ssid.clone());
+            last.lock_recover().insert(name.to_string(), ssid.clone());
             Some(ssid)
         }
         None => {
-            let cached = last.lock().unwrap().get(name).cloned();
+            let cached = last.lock_recover().get(name).cloned();
             if cached.is_none() {
                 static EXPLAINED: OnceLock<()> = OnceLock::new();
                 EXPLAINED.get_or_init(|| {
@@ -451,11 +452,25 @@ fn enumerate_adapters(hosted_name: Option<&str>) -> Vec<NetworkInfo> {
         .collect()
 }
 
+/// Off the main thread: the hosted-network check asks CoreWLAN, which round-trips to `airportd`,
+/// and the UI re-reads the adapters on every `NetworkChange`, i.e. exactly when the radio is
+/// busy (an AP coming up, a client taking a lease).
 #[tauri::command]
 #[specta::specta]
-pub fn get_network_adapters(app: AppHandle, state: State<'_, AppState>) -> Vec<NetworkInfo> {
+pub async fn get_network_adapters(app: AppHandle) -> Vec<NetworkInfo> {
+    match tauri::async_runtime::spawn_blocking(move || adapters_now(&app)).await {
+        Ok(adapters) => adapters,
+        Err(e) => {
+            teprintln!("[network] get_network_adapters failed on its worker thread: {e}");
+            Vec::new()
+        }
+    }
+}
+
+fn adapters_now(app: &AppHandle) -> Vec<NetworkInfo> {
     ENUMERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let hosted = is_hosted_network(app.clone(), state).then(|| hosted_network_name(&app));
+    let state = app.state::<AppState>();
+    let hosted = is_hosted_network_now(&state).then(|| hosted_network_name(app));
     enumerate_adapters(hosted.as_deref())
 }
 
@@ -475,7 +490,7 @@ pub fn watch_for_network_changes(app: AppHandle) {
     std::thread::spawn(move || {
         report_radio_conditions();
 
-        let mut previous = get_network_adapters(app.clone(), app.state::<AppState>());
+        let mut previous = adapters_now(&app);
         tprintln!("[network-watcher] initial network adapters: {previous:?}");
         apply(&app, previous.clone());
 
@@ -504,7 +519,7 @@ pub fn watch_for_network_changes(app: AppHandle) {
                 None => std::thread::sleep(FALLBACK_POLL),
             }
 
-            let current = get_network_adapters(app.clone(), app.state::<AppState>());
+            let current = adapters_now(&app);
             if same_topology(&current, &previous) {
                 previous = current;
                 continue;
@@ -519,7 +534,7 @@ pub fn watch_for_network_changes(app: AppHandle) {
 fn apply(app: &AppHandle, adapters: Vec<NetworkInfo>) {
     use tauri_specta::Event;
     let state = app.state::<AppState>();
-    *state.network_adapters.lock().unwrap() = adapters;
+    *state.network_adapters.lock_recover() = adapters;
     super::sync_streamers(&state);
     if let Err(e) = crate::NetworkChange.emit(app) {
         teprintln!("[network-watcher] failed to emit NetworkChange: {e:?}");

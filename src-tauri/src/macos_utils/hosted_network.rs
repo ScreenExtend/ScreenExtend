@@ -8,10 +8,11 @@ use objc2::runtime::Sel;
 use objc2::{msg_send, sel};
 use objc2_core_wlan::{CWChannel, CWChannelBand, CWInterface, CWInterfaceMode, CWWiFiClient};
 use objc2_foundation::{NSData, NSError, NSString};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 
 use crate::macos_utils::AppState;
+use crate::streamer::lock::LockExt;
 
 /// `securityType:` values for the private HostAP SPI.
 ///
@@ -92,7 +93,7 @@ fn status() -> &'static Mutex<HostedNetworkStatus> {
 }
 
 pub fn hosted_network_status() -> HostedNetworkStatus {
-    status().lock().unwrap().clone()
+    status().lock_recover().clone()
 }
 
 /// Bumped on every start and stop; the liveness watcher exits when its generation is stale.
@@ -130,18 +131,49 @@ fn interface_bsd_name(interface: &CWInterface) -> Option<String> {
     unsafe { interface.interfaceName() }.map(|n| n.to_string())
 }
 
-#[tauri::command]
-#[specta::specta]
-pub fn is_wifi_on() -> bool {
-    match wifi_interface() {
-        Some(interface) => unsafe { interface.powerOn() },
-        None => false,
+/// Run a command body on the blocking pool. A synchronous Tauri command runs on the main thread,
+/// where a CoreWLAN round trip to `airportd`, and above all the start ladder's waits for the
+/// radio (up to 2.5 s per attempt, many attempts), froze the whole window. `fallback` is what the
+/// UI gets if the body panicked.
+async fn on_blocking_pool<T: Send + 'static>(
+    what: &'static str,
+    fallback: T,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    match tauri::async_runtime::spawn_blocking(body).await {
+        Ok(value) => value,
+        Err(e) => {
+            teprintln!("[hosted-network] {what} failed on its worker thread: {e}");
+            fallback
+        }
     }
+}
+
+/// Serialises start and stop. Off the main thread nothing else does: the UI's stop-then-start, a
+/// second click, or the window closing mid-start would otherwise drive the radio from two
+/// threads at once. Status reads never take it, so a poll is not held behind a 30 s start.
+fn operation() -> std::sync::MutexGuard<'static, ()> {
+    static OPERATION: Mutex<()> = Mutex::new(());
+    OPERATION.lock_recover()
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn turn_on_wifi() -> bool {
+pub async fn is_wifi_on() -> bool {
+    on_blocking_pool("is_wifi_on", false, || match wifi_interface() {
+        Some(interface) => unsafe { interface.powerOn() },
+        None => false,
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn turn_on_wifi() -> bool {
+    on_blocking_pool("turn_on_wifi", false, turn_on_wifi_blocking).await
+}
+
+pub fn turn_on_wifi_blocking() -> bool {
     let Some(interface) = wifi_interface() else {
         return false;
     };
@@ -348,7 +380,7 @@ fn stop_host_ap_mode() {
             }
         }
     }
-    *status().lock().unwrap() = HostedNetworkStatus::default();
+    *status().lock_recover() = HostedNetworkStatus::default();
 }
 
 fn interface_mode_is_host_ap(interface: &CWInterface) -> bool {
@@ -357,7 +389,7 @@ fn interface_mode_is_host_ap(interface: &CWInterface) -> bool {
 }
 
 /// A start that returned YES says nothing about the radio: wait for the interface to enter AP
-/// mode. `start_hosted_network` is a synchronous Tauri command, so this is its only wait.
+/// mode. This runs on `start_hosted_network`'s blocking-pool thread, never the main thread.
 fn wait_for_ap_mode(interface: &CWInterface) -> bool {
     let deadline = Instant::now() + MODE_SETTLE_TIMEOUT;
     loop {
@@ -405,8 +437,6 @@ fn watch_liveness(
     previous_ipv4: Option<Ipv4Addr>,
 ) {
     std::thread::spawn(move || {
-        use tauri::Manager;
-
         let host_ipv4 = iface
             .as_deref()
             .and_then(|name| wait_for_ipv4(name, previous_ipv4, DHCP_SETTLE_TIMEOUT));
@@ -414,7 +444,7 @@ fn watch_liveness(
             return;
         }
         {
-            let mut guard = status().lock().unwrap();
+            let mut guard = status().lock_recover();
             guard.host_ipv4 = host_ipv4;
             match (host_ipv4, guard.channel, guard.band, guard.security.clone()) {
                 (Some(ip), Some(channel), Some(band), Some(security)) => tprintln!(
@@ -443,7 +473,7 @@ fn watch_liveness(
             // "started" does not mean "a client can join": look for one
             if let (Some(host), false) = (host_ipv4, announced_association) {
                 if let Some(peer) = associated_peer(&app, host) {
-                    status().lock().unwrap().associated_peer = Some(peer);
+                    status().lock_recover().associated_peer = Some(peer);
                     tprintln!(
                         "[hosted-network] '{ssid}' carried a client: {peer} associated, took a                          lease and joined"
                     );
@@ -479,10 +509,10 @@ fn watch_liveness(
             teprintln!(
                 "[hosted-network] '{ssid}' is no longer in AP mode: the OS or the radio dropped it"
             );
-            *status().lock().unwrap() = HostedNetworkStatus::default();
+            *status().lock_recover() = HostedNetworkStatus::default();
             if let Some(state) = app.try_state::<AppState>() {
-                *state.hosted_network_running.lock().unwrap() = false;
-                *state.stop_hosted_network.lock().unwrap() = None;
+                *state.hosted_network_running.lock_recover() = false;
+                *state.stop_hosted_network.lock_recover() = None;
             }
             return;
         }
@@ -494,7 +524,6 @@ fn watch_liveness(
 /// The hosted network hands out a /24 around the host's own address, so a session whose client
 /// IP shares that /24 came in over the AP.
 fn associated_peer(app: &AppHandle, host: Ipv4Addr) -> Option<Ipv4Addr> {
-    use tauri::Manager;
     let state = app.try_state::<AppState>()?;
     let sessions = state.sessions.clone();
     crate::streamer::session::client_ips(&sessions)
@@ -670,15 +699,24 @@ fn start_via_host_ap(
 
 #[tauri::command]
 #[specta::specta]
-pub fn start_hosted_network(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub async fn start_hosted_network(app: AppHandle, name: String, password: String) -> bool {
+    on_blocking_pool("start_hosted_network", false, move || {
+        let _op = operation();
+        let state = app.state::<AppState>();
+        start_hosted_network_blocking(&app, &state, &name, &password)
+    })
+    .await
+}
+
+fn start_hosted_network_blocking(
+    app: &AppHandle,
+    state: &AppState,
     name: &str,
     password: &str,
 ) -> bool {
     let Some(interface) = wifi_interface() else {
         teprintln!("[hosted-network] no Wi-Fi interface: this Mac cannot host a network");
-        *state.hosted_network_running.lock().unwrap() = false;
+        *state.hosted_network_running.lock_recover() = false;
         return false;
     };
 
@@ -694,7 +732,7 @@ pub fn start_hosted_network(
             "[hosted-network] this Mac exposes neither the HostAP SPI nor IBSS, so ScreenExtend \
              cannot create a network here. Connect both devices to the same Wi-Fi router instead."
         );
-        *state.hosted_network_running.lock().unwrap() = false;
+        *state.hosted_network_running.lock_recover() = false;
         return false;
     }
 
@@ -705,8 +743,8 @@ pub fn start_hosted_network(
              {MIN_PASSWORD_LEN}",
             password.len()
         );
-        *state.hosted_network_running.lock().unwrap() = false;
-        let _ = crate::HostedNetworkNoPassword.emit(&app);
+        *state.hosted_network_running.lock_recover() = false;
+        let _ = crate::HostedNetworkNoPassword.emit(app);
         return false;
     }
 
@@ -718,14 +756,14 @@ pub fn start_hosted_network(
     }
 
     let outcome = if backend == HostedNetworkBackend::HostApSpi {
-        start_via_host_ap(&interface, name, password, had_password, &app)
+        start_via_host_ap(&interface, name, password, had_password, app)
     } else {
         let secured = if had_password { Some(password) } else { None };
         try_ibss(&interface, name, secured)
             .or_else(|| {
                 if had_password && open_fallback_allowed() {
                     let started = try_ibss(&interface, name, None)?;
-                    let _ = crate::HostedNetworkNoPassword.emit(&app);
+                    let _ = crate::HostedNetworkNoPassword.emit(app);
                     Some(started)
                 } else {
                     None
@@ -741,8 +779,8 @@ pub fn start_hosted_network(
 
     let Some(outcome) = outcome else {
         teprintln!("[hosted-network] every start attempt failed; the Wi-Fi interface is unchanged");
-        *state.hosted_network_running.lock().unwrap() = false;
-        *status().lock().unwrap() = HostedNetworkStatus::default();
+        *state.hosted_network_running.lock_recover() = false;
+        *status().lock_recover() = HostedNetworkStatus::default();
         return false;
     };
 
@@ -754,7 +792,7 @@ pub fn start_hosted_network(
         outcome.security
     );
 
-    *status().lock().unwrap() = HostedNetworkStatus {
+    *status().lock_recover() = HostedNetworkStatus {
         backend: Some(backend.as_str()),
         ssid: name.to_string(),
         channel: Some(outcome.channel),
@@ -766,11 +804,11 @@ pub fn start_hosted_network(
         associated_peer: None,
     };
 
-    *state.stop_hosted_network.lock().unwrap() = Some(Box::new(stop_host_ap_mode));
-    *state.hosted_network_running.lock().unwrap() = true;
+    *state.stop_hosted_network.lock_recover() = Some(Box::new(stop_host_ap_mode));
+    *state.hosted_network_running.lock_recover() = true;
     let bsd = interface_bsd_name(&interface);
     watch_liveness(
-        app,
+        app.clone(),
         WATCH_GENERATION.load(Ordering::Relaxed),
         name.to_string(),
         bsd.clone(),
@@ -781,8 +819,20 @@ pub fn start_hosted_network(
 
 #[tauri::command]
 #[specta::specta]
-pub fn stop_hosted_network(_app: AppHandle, state: State<'_, AppState>) -> bool {
-    match state.stop_hosted_network.lock().unwrap().take() {
+pub async fn stop_hosted_network(app: AppHandle) -> bool {
+    on_blocking_pool("stop_hosted_network", false, move || {
+        let _op = operation();
+        let state = app.state::<AppState>();
+        stop_hosted_network_blocking(&state)
+    })
+    .await
+}
+
+fn stop_hosted_network_blocking(state: &AppState) -> bool {
+    // taken in its own statement: as a `match` scrutinee the guard would stay held through the
+    // stop and the CoreWLAN calls below
+    let stopper = state.stop_hosted_network.lock_recover().take();
+    match stopper {
         // started here, so stop unconditionally: the radio may not have followed
         Some(stop) => stop(),
         // not started here: only send the SPI when there is an AP to stop, or it is a private
@@ -796,7 +846,7 @@ pub fn stop_hosted_network(_app: AppHandle, state: State<'_, AppState>) -> bool 
             }
         }
     }
-    *state.hosted_network_running.lock().unwrap() = false;
+    *state.hosted_network_running.lock_recover() = false;
 
     let stopped = !wifi_interface()
         .map(|i| interface_mode_is_host_ap(&i))
@@ -809,11 +859,20 @@ pub fn stop_hosted_network(_app: AppHandle, state: State<'_, AppState>) -> bool 
 
 #[tauri::command]
 #[specta::specta]
-pub fn is_hosted_network(_app: AppHandle, state: State<'_, AppState>) -> bool {
+pub async fn is_hosted_network(app: AppHandle) -> bool {
+    on_blocking_pool("is_hosted_network", false, move || {
+        let state = app.state::<AppState>();
+        is_hosted_network_now(&state)
+    })
+    .await
+}
+
+/// Whether this Mac is running its own AP. Asks CoreWLAN, so callers keep it off the main thread.
+pub fn is_hosted_network_now(state: &AppState) -> bool {
     let live = wifi_interface()
         .map(|interface| interface_mode_is_host_ap(&interface))
         .unwrap_or(false);
-    live || *state.hosted_network_running.lock().unwrap()
+    live || *state.hosted_network_running.lock_recover()
 }
 
 /// Everything the network card can show without opening the log terminal: the tri-state,
@@ -823,19 +882,32 @@ pub fn is_hosted_network(_app: AppHandle, state: State<'_, AppState>) -> bool {
 /// `hosted_network_status()`; none of it had a way to reach the UI.
 #[tauri::command]
 #[specta::specta]
-pub fn get_hosted_network_status(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> crate::HostedNetworkReport {
-    let live = is_hosted_network(app, state);
+pub async fn get_hosted_network_status(app: AppHandle) -> crate::HostedNetworkReport {
+    on_blocking_pool(
+        "get_hosted_network_status",
+        not_started_report(),
+        move || {
+            let state = app.state::<AppState>();
+            hosted_network_report(&state)
+        },
+    )
+    .await
+}
+
+fn not_started_report() -> crate::HostedNetworkReport {
+    crate::HostedNetworkReport {
+        state: crate::HostedNetworkReport::NOT_STARTED.to_string(),
+        secured: true,
+        ..Default::default()
+    }
+}
+
+fn hosted_network_report(state: &AppState) -> crate::HostedNetworkReport {
+    let live = is_hosted_network_now(state);
     let status = hosted_network_status();
     let advertised = live && status.advertised;
     if !advertised {
-        return crate::HostedNetworkReport {
-            state: crate::HostedNetworkReport::NOT_STARTED.to_string(),
-            secured: true,
-            ..Default::default()
-        };
+        return not_started_report();
     }
     crate::HostedNetworkReport {
         // the tri-state means the same on both platforms: is anything serving DHCP behind

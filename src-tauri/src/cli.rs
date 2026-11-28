@@ -3825,10 +3825,7 @@ mod desktop {
         };
         match name {
             "wifi-on" => {
-                #[cfg(windows)]
                 let on = platform::hosted_network::turn_on_wifi_blocking();
-                #[cfg(not(windows))]
-                let on = platform::hosted_network::turn_on_wifi();
                 if on {
                     println!("Wi-Fi is on.");
                     exit(0);

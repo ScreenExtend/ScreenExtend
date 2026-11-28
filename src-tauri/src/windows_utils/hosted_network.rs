@@ -9,6 +9,7 @@
 //! back. Commands are `async` and work on the blocking pool: a sync Tauri command runs on the
 //! UI's main thread, and a failing start can take half a minute.
 
+use crate::streamer::lock::LockExt;
 use crate::windows_utils::AppState;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -159,7 +160,7 @@ fn hotspot_op() -> MutexGuard<'static, ()> {
 static HOTSPOT_TAKEN_OVER: AtomicBool = AtomicBool::new(false);
 
 pub fn hosted_network_status() -> HostedNetworkStatus {
-    status().lock().unwrap().clone()
+    status().lock_recover().clone()
 }
 
 /// Run a command body on the blocking pool. `fallback` is what the UI gets if it panicked.
@@ -894,7 +895,7 @@ fn start_mobile_hotspot(
 
     let current = read_hotspot(&manager)?;
     HOTSPOT_TAKEN_OVER.store(true, Ordering::SeqCst);
-    let earlier = match &*active().lock().unwrap() {
+    let earlier = match &*active().lock_recover() {
         Some(Active::MobileHotspot(running)) => Some(running.snapshot.clone()),
         _ => None,
     }
@@ -916,12 +917,12 @@ fn start_mobile_hotspot(
 
     match configure_and_start(&manager, name, password, policy) {
         Ok(band) => {
-            *active().lock().unwrap() = Some(Active::MobileHotspot(restore));
+            *active().lock_recover() = Some(Active::MobileHotspot(restore));
             Ok(band)
         }
         Err(e) => {
             let restored = hand_back(&restore);
-            release_handed_back(&mut active().lock().unwrap(), restored);
+            release_handed_back(&mut active().lock_recover(), restored);
             Err(e)
         }
     }
@@ -1115,7 +1116,7 @@ fn start_hosted_network_blocking(
             Ok(publisher) => match success_rx.recv_timeout(PUBLISHER_TIMEOUT) {
                 Ok(true) => {
                     tprintln!("[hosted-network] Wi-Fi Direct legacy AP started (no band control)");
-                    *active().lock().unwrap() = Some(Active::WiFiDirect(publisher));
+                    *active().lock_recover() = Some(Active::WiFiDirect(publisher));
                     started = Some((HostedNetworkBackend::WiFiDirect, None));
                 }
                 Ok(false) => {
@@ -1138,15 +1139,15 @@ fn start_hosted_network_blocking(
     if started.is_none() && supports_legacy_hosted_network(app) && start_legacy(app, name, password)
     {
         tprintln!("[hosted-network] legacy netsh hosted network started");
-        *active().lock().unwrap() = Some(Active::NetshLegacy);
+        *active().lock_recover() = Some(Active::NetshLegacy);
         started = Some((HostedNetworkBackend::NetshLegacy, None));
     }
 
     let Some((backend, band)) = started else {
         teprintln!("[hosted-network] no hosted-network backend on this machine could start an AP");
-        if active().lock().unwrap().is_none() {
+        if active().lock_recover().is_none() {
             // nothing of ours is left running, so a stop has nothing to do
-            state.stop_hosted_network.lock().unwrap().take();
+            state.stop_hosted_network.lock_recover().take();
         }
         record(state, None, name, None, false, None);
         return false;
@@ -1533,7 +1534,7 @@ fn watch_late_legacy(app: AppHandle, child: ElevatedChild, key: PassphraseFile, 
             drop(key);
             drop(child);
             let _op = hotspot_op();
-            let another_tier_active = active().lock().unwrap().is_some();
+            let another_tier_active = active().lock_recover().is_some();
             let legacy_up = legacy_hosted_network_active();
             if !adopt_late_legacy(another_tier_active, legacy_up) {
                 tprintln!(
@@ -1546,7 +1547,7 @@ fn watch_late_legacy(app: AppHandle, child: ElevatedChild, key: PassphraseFile, 
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            *active().lock().unwrap() = Some(Active::NetshLegacy);
+            *active().lock_recover() = Some(Active::NetshLegacy);
             let host_ipv4 = super::networking::hosted_network_ipv4().into_iter().next();
             register_stopper(&state);
             record(
@@ -1598,9 +1599,9 @@ fn legacy_started(app: &AppHandle) -> bool {
 /// tier itself, so it can see each tier's result and keep the record when a stop fails; the
 /// closure is the same hand-back for any other caller, and must not take the operation lock.
 fn register_stopper(state: &AppState) {
-    let mut stop_func = state.stop_hosted_network.lock().unwrap();
+    let mut stop_func = state.stop_hosted_network.lock_recover();
     *stop_func = Some(Box::new(move || {
-        if let Some(active) = active().lock().unwrap().take() {
+        if let Some(active) = active().lock_recover().take() {
             match active {
                 Active::MobileHotspot(restore) => {
                     hand_back(&restore);
@@ -1620,14 +1621,14 @@ fn record(
     advertised: bool,
     host_ipv4: Option<String>,
 ) {
-    *status().lock().unwrap() = HostedNetworkStatus {
+    *status().lock_recover() = HostedNetworkStatus {
         backend,
         ssid: ssid.to_string(),
         band,
         advertised,
         host_ipv4,
     };
-    *state.hosted_network_running.lock().unwrap() = advertised;
+    *state.hosted_network_running.lock_recover() = advertised;
 }
 
 /// What a stop reports and what `hosted_network_running` becomes.
@@ -1657,8 +1658,8 @@ pub(crate) fn stop_hosted_network_blocking(app: &AppHandle, state: &AppState) ->
     let _op = hotspot_op();
     // Taken, not borrowed: a stopper that has run has nothing left to stop. Both go back if the
     // stop fails.
-    let stopper = state.stop_hosted_network.lock().unwrap().take();
-    let running_tier = active().lock().unwrap().take();
+    let stopper = state.stop_hosted_network.lock_recover().take();
+    let running_tier = active().lock_recover().take();
     let registered = running_tier.is_some() || stopper.is_some();
 
     let stopped = match running_tier {
@@ -1679,8 +1680,8 @@ pub(crate) fn stop_hosted_network_blocking(app: &AppHandle, state: &AppState) ->
             };
             if !ok {
                 // still ours and still up: keep it for the next attempt
-                *active().lock().unwrap() = Some(Active::NetshLegacy);
-                *state.stop_hosted_network.lock().unwrap() = stopper;
+                *active().lock_recover() = Some(Active::NetshLegacy);
+                *state.stop_hosted_network.lock_recover() = stopper;
             }
             ok
         }
@@ -1689,8 +1690,8 @@ pub(crate) fn stop_hosted_network_blocking(app: &AppHandle, state: &AppState) ->
             if !ok {
                 // our SSID may still be on the air, and the snapshot is this process's only
                 // copy of the user's configuration: keep both for the next attempt
-                *active().lock().unwrap() = Some(Active::MobileHotspot(restore));
-                *state.stop_hosted_network.lock().unwrap() = stopper;
+                *active().lock_recover() = Some(Active::MobileHotspot(restore));
+                *state.stop_hosted_network.lock_recover() = stopper;
             }
             ok
         }
@@ -1703,9 +1704,9 @@ pub(crate) fn stop_hosted_network_blocking(app: &AppHandle, state: &AppState) ->
     };
 
     if stopped {
-        *status().lock().unwrap() = HostedNetworkStatus::default();
+        *status().lock_recover() = HostedNetworkStatus::default();
     }
-    let mut running = state.hosted_network_running.lock().unwrap();
+    let mut running = state.hosted_network_running.lock_recover();
     let (reported, now_running) = stop_outcome(registered, stopped, *running);
     *running = now_running;
     reported
@@ -1795,7 +1796,7 @@ pub async fn is_hosted_network(app: AppHandle) -> bool {
 }
 
 fn is_hosted_network_now(state: &AppState) -> bool {
-    let live = match &*active().lock().unwrap() {
+    let live = match &*active().lock_recover() {
         Some(Active::MobileHotspot(_)) => Some(tethering_manager().is_some_and(|manager| {
             manager
                 .TetheringOperationalState()
@@ -1815,11 +1816,11 @@ fn is_hosted_network_now(state: &AppState) -> bool {
 
     match live {
         Some(running) => {
-            *state.hosted_network_running.lock().unwrap() = running;
-            status().lock().unwrap().advertised = running;
+            *state.hosted_network_running.lock_recover() = running;
+            status().lock_recover().advertised = running;
             running
         }
-        None => *state.hosted_network_running.lock().unwrap(),
+        None => *state.hosted_network_running.lock_recover(),
     }
 }
 

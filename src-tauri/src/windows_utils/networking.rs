@@ -11,6 +11,7 @@ use tauri_specta::Event;
 use wmi::{COMLibrary, WMIConnection};
 
 use super::{com, AppState};
+use crate::streamer::lock::LockExt;
 
 /// How long to keep collecting change notifications before re-enumerating, so a burst
 /// (an adapter appearing usually fires several) costs one WMI round trip.
@@ -193,7 +194,7 @@ fn enumerate_adapters(hosted_network_label: Option<&str>) -> Result<Vec<NetworkI
 fn hosted_label(app: &AppHandle) -> Option<String> {
     let running = app
         .try_state::<AppState>()
-        .map(|state| *state.hosted_network_running.lock().unwrap())
+        .map(|state| *state.hosted_network_running.lock_recover())
         .unwrap_or(false);
     running.then(|| hosted_network_name(app))
 }
@@ -465,7 +466,7 @@ fn confirm_empty(label: Option<&str>) -> Option<Vec<NetworkInfo>> {
 fn apply(app: &AppHandle, adapters: Vec<NetworkInfo>) {
     use tauri_specta::Event;
     let state = app.state::<AppState>();
-    *state.network_adapters.lock().unwrap() = adapters;
+    *state.network_adapters.lock_recover() = adapters;
     super::sync_streamers(&state);
     if let Err(e) = crate::NetworkChange.emit(app) {
         teprintln!("[network-watcher] failed to emit NetworkChange: {e:?}");
