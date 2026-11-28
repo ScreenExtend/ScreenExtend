@@ -17,6 +17,7 @@
     "test:arrange": "node scripts/test-arrange.mjs",
     "test:config": "node scripts/test-config-editor.mjs",
     "test:lockfile": "node scripts/check-lockfile.mjs",
+    "build:mac:signed": "bash scripts/build-signed-macos.sh",
     "tauri": "tauri"
   },
   "dependencies": {
