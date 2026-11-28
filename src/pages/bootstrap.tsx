@@ -126,10 +126,6 @@ function rememberRelaunch(): void {
 // displays on the way out, and the driver is ours to open only after that
 const HOLDER_QUIT_SETTLE_MS = 2500;
 
-function needsRelaunch(perms: PermissionStatus[] | null): boolean {
-  return (perms ?? []).some(p => p.relaunch_required);
-}
-
 function withBold(template: string, value: ReactNode): ReactNode {
   const [before, after = ""] = template.split(/\{\w+\}/);
   return (
@@ -1186,19 +1182,6 @@ export default function Bootstrap() {
               <div className="space-y-3 text-left">
                 <div>
                   {t("bootstrap.permissions.body")}
-                </div>
-                <div className="flex items-start space-x-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
-                  <Info className="mt-0.5 shrink-0 text-amber-600" size={16} />
-                  <div>
-                    <span className="font-semibold">
-                      {needsRelaunch(permReport)
-                        ? t("bootstrap.permissions.relaunchTitle")
-                        : t("bootstrap.permissions.tipTitle")}
-                    </span>{" "}
-                    {needsRelaunch(permReport)
-                      ? t("bootstrap.permissions.relaunchBody")
-                      : t("bootstrap.permissions.tipBody")}
-                  </div>
                 </div>
                 <ul className="space-y-2">
                   {permReport?.map(p => (

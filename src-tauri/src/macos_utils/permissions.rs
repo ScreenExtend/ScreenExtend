@@ -991,10 +991,11 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
         _ => return false,
     };
     if key == KEY_ACCESSIBILITY && !explicit_retry {
-        // asked again at every launch: the AX prompt is cheap to dismiss, and remote control
-        // without it fails silently on the device
+        // asked once ever, like Screen Recording: a prompt at every launch (and on every gate
+        // reopening) reads as the app nagging. After that only Retry asks again
         static AX_ASKED_THIS_LAUNCH: AtomicBool = AtomicBool::new(false);
         if silent_accessibility().state != Silent::Granted
+            && first_requested_ms(key).is_none()
             && !AX_ASKED_THIS_LAUNCH.swap(true, Ordering::Relaxed)
         {
             record_request(key);
