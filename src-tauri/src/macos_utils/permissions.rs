@@ -161,7 +161,6 @@ impl AxSecondary {
 }
 
 static AX_SECONDARY: BgProbe<AxSecondary> = BgProbe::new();
-static AX_REQUESTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static SCREEN_REQUESTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// `AXUIElementSetMessagingTimeout` on the system-wide element sets the default for every
@@ -197,7 +196,6 @@ pub fn accessibility_trusted() -> bool {
 
 /// PROMPTING. Reachable only with a [`PromptPermit`], i.e. through [`prompt_gate`].
 fn prompt_accessibility(_permit: PromptPermit) -> bool {
-    *AX_REQUESTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let key = CFString::from_str("AXTrustedCheckOptionPrompt");
     let val = CFBoolean::new(true);
     let keys: [*const c_void; 1] = [(&*key as *const CFString).cast()];
@@ -234,16 +232,16 @@ fn accessibility_status() -> (&'static str, bool, String) {
             "Granted to this running copy of ScreenExtend.".to_string(),
         );
     }
-    // unverified whether `AXIsProcessTrusted` sees a grant made while running, so once a
-    // prompt has had time to be answered the restart hint is the fallback
-    let relaunch = requested_long_enough(&AX_REQUESTED_AT);
+    // never a restart: `AXIsProcessTrusted` answers live, so the poll sees a grant the moment it
+    // is made. A switch that is on yet unseen belongs to another build (an ad-hoc cdhash), and
+    // only Retry, which clears the entry, fixes that
     match AX_SECONDARY.get("accessibility", accessibility_api_probe) {
         // Accessibility holds the gate until macOS says it is granted (or the user presses Go
         // on regardless): a probe that timed out, typically behind macOS's own alert, is not a
         // reason to let it pass
         Some(AxSecondary::Unreadable) => (
             STATE_DENIED,
-            relaunch,
+            false,
             "Needed for remote control, and macOS does not report it as granted. Turn \
              ScreenExtend on under System Settings → Privacy & Security → Accessibility; it takes \
              effect at once. Go on regardless starts without remote control."
@@ -251,18 +249,11 @@ fn accessibility_status() -> (&'static str, bool, String) {
         ),
         _ if RESET_ACCESSIBILITY.load(Ordering::Relaxed) => (
             STATE_DENIED,
-            relaunch,
+            false,
             "ScreenExtend cleared its Accessibility entry and asked macOS again: the entry was \
              either switched off or no longer matched this copy of ScreenExtend. Turn \
-             ScreenExtend on under System Settings → Privacy & Security → Accessibility; restart \
-             ScreenExtend if it still says not granted."
-                .to_string(),
-        ),
-        _ if relaunch => (
-            STATE_DENIED,
-            true,
-            "Turn ScreenExtend on under System Settings → Privacy & Security → Accessibility. \
-             If it is already on and this still says not granted, quit and reopen ScreenExtend."
+             ScreenExtend on under System Settings → Privacy & Security → Accessibility; it takes \
+             effect at once."
                 .to_string(),
         ),
         _ if first_requested_ms(KEY_ACCESSIBILITY).is_some() => (
@@ -620,11 +611,8 @@ fn screen_recording_status() -> (&'static str, bool, String) {
             };
             (STATE_GRANTED, stale_cache, detail)
         }
-        Silent::DefinitelyDenied => (
-            STATE_DENIED,
-            requested_long_enough(&SCREEN_REQUESTED_AT),
-            denied_detail(),
-        ),
+        // a live read that sees the denial would see a grant too: a restart changes nothing
+        Silent::DefinitelyDenied => (STATE_DENIED, false, denied_detail()),
         Silent::Unknown if preflight == Some(false) => {
             let relaunch = requested_long_enough(&SCREEN_REQUESTED_AT);
             let detail = if first_requested_ms(KEY_SCREEN_RECORDING).is_none() {
@@ -653,12 +641,7 @@ fn denied_detail() -> String {
     if RESET_SCREEN_RECORDING.load(Ordering::Relaxed) {
         "ScreenExtend cleared its Screen Recording entry and asked macOS again: the entry was \
          either switched off or no longer matched this copy of ScreenExtend. Turn ScreenExtend \
-         on under System Settings → Privacy & Security → Screen Recording, then restart \
-         ScreenExtend."
-            .to_string()
-    } else if requested_long_enough(&SCREEN_REQUESTED_AT) {
-        "Grant Screen Recording in System Settings, then restart ScreenExtend: macOS will not \
-         hand a new grant to an app that is already running."
+         on under System Settings → Privacy & Security → Screen Recording."
             .to_string()
     } else if first_requested_ms(KEY_SCREEN_RECORDING).is_some() {
         "macOS has already asked once. Turn ScreenExtend on under System Settings → Privacy & \
