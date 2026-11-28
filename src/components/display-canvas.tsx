@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
+import { createPortal } from "react-dom";
 import { useBlocker } from "react-router-dom";
 
 import {
@@ -31,6 +32,12 @@ const CLICK_SLOP_PX = 4;
 // tile text, scaled with the tile between these sizes
 const TITLE_MIN_PX = 12;
 const TITLE_MAX_PX = 18;
+// the hover tip sits this far from the cursor, and flips to the other side near a window edge
+const TIP_OFFSET_PX = 14;
+const TIP_FLIP_X_PX = 280;
+const TIP_FLIP_Y_PX = 140;
+
+type Hover = { key: string; x: number; y: number };
 
 type Drag = {
   key: string;
@@ -75,6 +82,8 @@ export function DisplayCanvas({
   const [applying, setApplying] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
+  // the tile under a mouse pointer, and where the pointer is in the window
+  const [hover, setHover] = useState<Hover | null>(null);
   const [width, setWidth] = useState(720);
   // per join, bumped to open that device's panel
   const [panelRequests, setPanelRequests] = useState<Record<string, number>>({});
@@ -288,6 +297,9 @@ export function DisplayCanvas({
 
   const blockedReason = layout && !layout.canApply ? layout.reason ?? t("rearrangeDisplays.unavailable") : null;
 
+  // filled by renderTile, read by the hover tip below
+  const tipLines = new Map<string, string[]>();
+
   const renderTile = (tile: Tile) => {
     const dragging = drag?.key === tile.key && drag.moved;
     const x = dragging && drag ? drag.x : tile.x;
@@ -308,6 +320,7 @@ export function DisplayCanvas({
         size(tile),
         formatHz(tile.refreshHz),
       ].filter(Boolean);
+    tipLines.set(tile.key, device ? [...lines, t("rearrangeDisplays.clickToEdit")] : lines);
     // text follows the tile's size, so a big display does not hold a tiny label
     const title = Math.round(Math.min(TITLE_MAX_PX, Math.max(TITLE_MIN_PX, Math.min(h / 7, w / 8))));
     const detail = Math.max(10, Math.round(title * 0.8));
@@ -323,7 +336,11 @@ export function DisplayCanvas({
       <div
         key={tile.key}
         onPointerDown={e => onPointerDown(tile, e)}
-        onPointerMove={onPointerMove}
+        onPointerMove={e => {
+          onPointerMove(e);
+          if (e.pointerType === "mouse") setHover({ key: tile.key, x: e.clientX, y: e.clientY });
+        }}
+        onPointerLeave={() => setHover(prev => (prev?.key === tile.key ? null : prev))}
         onPointerUp={e => onPointerUp(tile, e)}
         onPointerCancel={() => setDrag(null)}
         className={cn(
@@ -340,7 +357,6 @@ export function DisplayCanvas({
           width: w,
           height: h,
         }}
-        title={(device ? [...lines, t("rearrangeDisplays.clickToEdit")] : lines).join("\n")}
       >
         {lines.slice(0, room).map((line, i) => (
           <span
@@ -382,6 +398,30 @@ export function DisplayCanvas({
         )}
         {tiles.map(renderTile)}
       </div>
+
+      {hover && !drag?.moved && tipLines.has(hover.key) &&
+        createPortal(
+          <div
+            role="tooltip"
+            className="pointer-events-none fixed z-50 w-max max-w-xs rounded-md border border-slate-600 bg-slate-900 px-3 py-1.5 text-xs text-slate-50 shadow-lg"
+            style={{
+              left: hover.x,
+              top: hover.y,
+              transform: `translate(${
+                hover.x > window.innerWidth - TIP_FLIP_X_PX ? `calc(-100% - ${TIP_OFFSET_PX}px)` : `${TIP_OFFSET_PX}px`
+              }, ${
+                hover.y > window.innerHeight - TIP_FLIP_Y_PX ? `calc(-100% - ${TIP_OFFSET_PX}px)` : `${TIP_OFFSET_PX}px`
+              })`,
+            }}
+          >
+            {tipLines.get(hover.key)!.map((line, i) => (
+              <div key={i} className={i === 0 ? "font-semibold" : "text-slate-300"}>
+                {line}
+              </div>
+            ))}
+          </div>,
+          document.body,
+        )}
 
       {devices.map(device => (
         <DeviceDetails
