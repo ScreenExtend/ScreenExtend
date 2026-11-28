@@ -126,8 +126,11 @@ if [ -n "${APPLE_API_KEY_PATH:-}" ]; then
   case "${APPLE_API_KEY_PATH}" in /*) ;; *) APPLE_API_KEY_PATH="${ROOT}/${APPLE_API_KEY_PATH}" ;; esac
   [ -f "${APPLE_API_KEY_PATH}" ] || die "APPLE_API_KEY_PATH does not point at a file"
 fi
-if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -f "${APPLE_CERTIFICATE/#\~/$HOME}" ]; then
-  APPLE_CERTIFICATE="${APPLE_CERTIFICATE/#\~/$HOME}"
+# a .p12 path may be relative to the repo root (apple-signing/devid.p12), so the folder can move
+if [ -n "${APPLE_CERTIFICATE:-}" ]; then
+  cert="${APPLE_CERTIFICATE/#\~/$HOME}"
+  case "${cert}" in /*) ;; *) cert="${ROOT}/${cert}" ;; esac
+  if [ -f "${cert}" ]; then APPLE_CERTIFICATE="${cert}"; fi
 fi
 for tool in xcrun codesign security spctl pnpm; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is not on PATH"

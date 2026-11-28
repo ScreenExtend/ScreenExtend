@@ -3,10 +3,12 @@
 Everything below runs in a browser on Windows, plus a few commands on the Mac over SSH.
 In the commands, replace `<mac>` with your SSH login (for example `you@192.168.1.20`).
 
+All key files live in `ScreenExtend/apple-signing/` (gitignored), so copying the `ScreenExtend` folder to another Mac carries them along. Back that folder up: the key in it cannot be downloaded again.
+
 ## 1. Make a key on the Mac (SSH)
 
 ```sh
-mkdir -p ~/apple-signing && cd ~/apple-signing
+cd ~/Downloads/ScreenExtend && mkdir -p apple-signing && cd apple-signing
 /usr/bin/openssl genrsa -out devid.key 2048
 /usr/bin/openssl req -new -key devid.key -out devid.csr -subj "/CN=ScreenExtend/C=US"
 ```
@@ -14,7 +16,7 @@ mkdir -p ~/apple-signing && cd ~/apple-signing
 Copy the request to Windows (PowerShell):
 
 ```powershell
-scp <mac>:~/apple-signing/devid.csr $HOME\Downloads\
+scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.csr $HOME\Downloads\
 ```
 
 ## 2. Create both certificates (browser)
@@ -28,13 +30,13 @@ Must be signed in as the Account Holder.
 You now have `developerID_application.cer` and `developerID_installer.cer` in Downloads. Send them to the Mac (PowerShell):
 
 ```powershell
-scp $HOME\Downloads\developerID_*.cer <mac>:~/apple-signing/
+scp $HOME\Downloads\developerID_*.cer <mac>:~/Downloads/ScreenExtend/apple-signing/
 ```
 
 ## 3. Package them as one .p12 (SSH)
 
 ```sh
-cd ~/apple-signing
+cd ~/Downloads/ScreenExtend/apple-signing
 /usr/bin/openssl x509 -inform der -in developerID_application.cer -out app.pem
 /usr/bin/openssl x509 -inform der -in developerID_installer.cer -out installer.pem
 /usr/bin/openssl pkcs12 -export -inkey devid.key -in app.pem -certfile installer.pem -out devid.p12
@@ -48,7 +50,7 @@ The export asks for a password: choose one and keep it. The last two lines print
 Copy the base64 file to Windows (PowerShell):
 
 ```powershell
-scp <mac>:~/apple-signing/devid.p12.b64 $HOME\Downloads\
+scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.p12.b64 $HOME\Downloads\
 ```
 
 ## 4. Create the notarization key (browser)
@@ -61,7 +63,7 @@ scp <mac>:~/apple-signing/devid.p12.b64 $HOME\Downloads\
 Send it to the Mac (PowerShell):
 
 ```powershell
-scp $HOME\Downloads\AuthKey_*.p8 <mac>:~/apple-signing/
+scp $HOME\Downloads\AuthKey_*.p8 <mac>:~/Downloads/ScreenExtend/apple-signing/
 ```
 
 ## 5. Add the GitHub secrets (browser)
@@ -87,9 +89,9 @@ cp apple-signing.env.example apple-signing.env
 nano apple-signing.env
 ```
 
-Same values as the table, except:
+Same values as the table, except these two, which are already filled in with paths:
 
-- `APPLE_CERTIFICATE="/Users/<you>/apple-signing/devid.p12"` (the file path, not the base64)
-- `APPLE_API_KEY_PATH="/Users/<you>/apple-signing/AuthKey_<KeyID>.p8"`
+- `APPLE_CERTIFICATE="apple-signing/devid.p12"`
+- `APPLE_API_KEY_PATH="apple-signing/AuthKey_<KeyID>.p8"` (put your Key ID in the name)
 
-Save with Ctrl+O, Enter, Ctrl+X. Keep `~/apple-signing` private; it never goes in the repo.
+Save with Ctrl+O, Enter, Ctrl+X. Then `pnpm build:mac:signed` builds a signed, notarized app.

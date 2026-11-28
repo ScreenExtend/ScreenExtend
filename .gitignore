@@ -62,3 +62,27 @@ apple-signing.env
 *.p12
 *.p8
 private_keys/
+# Developer ID key, certificates and notarization key: kept in the repo folder, never committed
+/apple-signing/
+# any other private key material that lands in the repo folder
+*.key
+*.csr
+*.certSigningRequest
+*.cer
+*.crt
+*.pem
+*.der
+*.b64
+*.pfx
+*.keychain
+*.keychain-db
+*.mobileprovision
+*.provisionprofile
+AuthKey_*
+*.env
+.env
+.env.*
+!*.env.example
+!.env.example
+# public certificate the app ships (Windows driver signing)
+!src-tauri/resources/ScreenExtend.cer
