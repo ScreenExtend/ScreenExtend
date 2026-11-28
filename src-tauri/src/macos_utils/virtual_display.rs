@@ -1025,7 +1025,6 @@ pub fn reconfigure_display(
         id,
         logical_w,
         logical_h,
-        false,
         Instant::now() + ATTEMPT_BUDGET,
         &mut Steps::new(),
     );
@@ -1285,14 +1284,13 @@ impl Steps {
 ///    apply the display's settings again with the requested mode first, then the mode list as a
 ///    fallback.
 /// 2. **HiDPI.** A display registered as HiDPI but at 1x at that size is switched to its HiDPI
-///    mode ([`ensure_hidpi`]); `just_created` is the join path, where it always starts at 1x.
+///    mode ([`ensure_hidpi`]). A new display always starts there.
 /// 3. **Arrangement.** See [`fix_arrangement`]; on the join path it only runs when the display
 ///    really overlaps another or is mirrored.
 fn ensure_geometry(
     id: u32,
     width: u32,
     height: u32,
-    just_created: bool,
     deadline: Instant,
     steps: &mut Steps,
 ) -> Result<(), String> {
@@ -1341,7 +1339,7 @@ fn ensure_geometry(
         steps.mark("size-ok");
     }
     if at_size(id, width, height) {
-        ensure_hidpi(id, width, height, just_created, deadline, steps);
+        ensure_hidpi(id, width, height, deadline, steps);
     }
     fix_arrangement(id, deadline);
     steps.mark("arrangement");
@@ -1398,17 +1396,9 @@ const HIDPI_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
 /// A display brought up at 1x at its point size ([`create_with_identity`]) is what needs this.
 /// The first `applySettings:` with the HiDPI mode list keeps it in the 1x mode of the same size
 /// (macOS adds that 1x duplicate of every HiDPI mode and prefers the mode the display is already
-/// in); a second, straight after, selects the HiDPI one. `just_created`: when this process cannot
-/// read the mode, send that pair blind (re-applying settings a display already runs changes
-/// nothing); otherwise an unreadable mode is left alone.
-fn ensure_hidpi(
-    id: u32,
-    width: u32,
-    height: u32,
-    just_created: bool,
-    deadline: Instant,
-    steps: &mut Steps,
-) {
+/// in); a second, straight after, selects the HiDPI one. When this process cannot read the mode,
+/// the pair is sent blind: it ends in the HiDPI mode from either mode of the size.
+fn ensure_hidpi(id: u32, width: u32, height: u32, deadline: Instant, steps: &mut Steps) {
     let hidpi = registry()
         .lock()
         .unwrap()
@@ -1419,7 +1409,7 @@ fn ensure_hidpi(
     match mode_pixel_width(id) {
         _ if !hidpi => return,
         Some(px) if px == target => return,
-        None if !just_created => return,
+        // unreadable: send the pair anyway, it ends in the HiDPI mode from either mode of the size
         _ => {}
     }
     let t0 = Instant::now();
@@ -1985,7 +1975,7 @@ fn attempt_create(
         Ok(false) => {
             "online, but its readings were never shown to be its own: nothing corrected".to_string()
         }
-        Ok(true) => match ensure_geometry(id, logical_w, logical_h, true, deadline, &mut steps) {
+        Ok(true) => match ensure_geometry(id, logical_w, logical_h, deadline, &mut steps) {
             Ok(()) => "ok".to_string(),
             Err(e) => {
                 teprintln!("[display] display {id} is not at {logical_w}x{logical_h}: {e}");
