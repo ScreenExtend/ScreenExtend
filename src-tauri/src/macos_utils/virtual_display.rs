@@ -420,6 +420,24 @@ unsafe fn create_cg_virtual_display(
     )
 }
 
+/// Create the display and apply its settings. A HiDPI display is brought online at 1x at its
+/// point size; [`ensure_geometry`] switches it to HiDPI once it is online.
+///
+/// Why: to place a display left of another, WindowServer uses the width the display had when it
+/// first reached its current framebuffer size, and a HiDPI mode shares its framebuffer with the
+/// 1x mode of the full backing size (528x1142 points at 2x and 1056x2284 at 1x are both
+/// 1056x2284 pixels). Created HiDPI, a display first comes online in that 1x mode and reaches
+/// HiDPI only afterwards, so from then on a place left of the main display snaps to x = -1056,
+/// not -528: a 528-point gap the cursor has to cross, which no origin request closes (any x,
+/// before or after a move to the right, with the main display in the same transaction, at any
+/// declared PPI). Halving `maxPixels` places it at -528 but loses HiDPI. Coming online at 528
+/// points 1x and switching to HiDPI afterwards keeps it flush at -528 through moves, orientation
+/// flips and 1x/HiDPI round trips (M1, macOS 26.7.1). The descriptor's `maxPixels` stay at the
+/// HiDPI backing size so the HiDPI mode fits.
+///
+/// The same rule, the other way round: a later switch to 1x at the full backing size keeps the
+/// HiDPI width for a left-hand place, so that display is refused at x = -1056 and snaps back over
+/// the main display; [`fix_arrangement`] then moves it to the right, where no width is involved.
 unsafe fn create_with_identity(
     name: &str,
     identity: &str,
@@ -432,7 +450,8 @@ unsafe fn create_with_identity(
     report_settings_surface();
 
     let modes = mode_list(width, height, hidpi, extra_modes);
-    let settings = make_settings(&modes, refresh_rate, hidpi);
+    // 1x even for a HiDPI display: see above
+    let settings = make_settings(&modes, refresh_rate, 0);
 
     let pixel_factor = if hidpi == 1 { 2 } else { 1 };
     let max_wide = modes.iter().map(|m| m.0).max().unwrap_or(width) * pixel_factor;
@@ -1006,6 +1025,7 @@ pub fn reconfigure_display(
         id,
         logical_w,
         logical_h,
+        false,
         Instant::now() + ATTEMPT_BUDGET,
         &mut Steps::new(),
     );
@@ -1264,12 +1284,15 @@ impl Steps {
 /// 1. **Size.** Only a size that has read valid-but-wrong for `WRONG_SIZE_FOR` is corrected:
 ///    apply the display's settings again with the requested mode first, then the mode list as a
 ///    fallback.
-/// 2. **Arrangement.** See [`fix_arrangement`]; on the join path it only runs when the display
+/// 2. **HiDPI.** A display registered as HiDPI but at 1x at that size is switched to its HiDPI
+///    mode ([`ensure_hidpi`]); `just_created` is the join path, where it always starts at 1x.
+/// 3. **Arrangement.** See [`fix_arrangement`]; on the join path it only runs when the display
 ///    really overlaps another or is mirrored.
 fn ensure_geometry(
     id: u32,
     width: u32,
     height: u32,
+    just_created: bool,
     deadline: Instant,
     steps: &mut Steps,
 ) -> Result<(), String> {
@@ -1317,6 +1340,9 @@ fn ensure_geometry(
     } else {
         steps.mark("size-ok");
     }
+    if at_size(id, width, height) {
+        ensure_hidpi(id, width, height, just_created, deadline, steps);
+    }
     fix_arrangement(id, deadline);
     steps.mark("arrangement");
     result
@@ -1354,6 +1380,86 @@ fn reapply_settings(id: u32, width: u32, height: u32) -> bool {
         })
     };
     unsafe { display.applySettings(&settings) }
+}
+
+/// The pixel width of display `id`'s current mode; `None` when this process cannot read it.
+fn mode_pixel_width(id: u32) -> Option<u32> {
+    unsafe {
+        objc2_core_graphics::CGDisplayCopyDisplayMode(id)
+            .map(|m| CGDisplayMode::pixel_width(Some(&m)) as u32)
+    }
+}
+
+/// How long one HiDPI switch may take to show in the current mode's pixel width.
+const HIDPI_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Switch a display registered as HiDPI, already at its point size, into its HiDPI mode.
+///
+/// A display brought up at 1x at its point size ([`create_with_identity`]) is what needs this.
+/// The first `applySettings:` with the HiDPI mode list keeps it in the 1x mode of the same size
+/// (macOS adds that 1x duplicate of every HiDPI mode and prefers the mode the display is already
+/// in); a second, straight after, selects the HiDPI one. `just_created`: when this process cannot
+/// read the mode, send that pair blind (re-applying settings a display already runs changes
+/// nothing); otherwise an unreadable mode is left alone.
+fn ensure_hidpi(
+    id: u32,
+    width: u32,
+    height: u32,
+    just_created: bool,
+    deadline: Instant,
+    steps: &mut Steps,
+) {
+    let hidpi = registry()
+        .lock()
+        .unwrap()
+        .displays
+        .get(&id)
+        .is_some_and(|e| e.applied.hidpi == 1);
+    let target = width * 2;
+    match mode_pixel_width(id) {
+        _ if !hidpi => return,
+        Some(px) if px == target => return,
+        None if !just_created => return,
+        _ => {}
+    }
+    let t0 = Instant::now();
+    let mut applies = 0u32;
+    let mut reached = false;
+    for round in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let sent = if round == 0 { 2 } else { 1 };
+        let ok = bounded("applySettings", left, move || {
+            (0..sent).all(|_| reapply_settings(id, width, height))
+        })
+        .unwrap_or(false);
+        applies += sent;
+        if !ok {
+            break;
+        }
+        let by = deadline.min(Instant::now() + HIDPI_SETTLE_TIMEOUT);
+        loop {
+            match mode_pixel_width(id) {
+                Some(px) if px == target => reached = true,
+                // unreadable: the blind pair is all that can be done
+                None => reached = true,
+                Some(_) => {}
+            }
+            if reached || Instant::now() >= by {
+                break;
+            }
+            std::thread::sleep(FAST_POLL);
+        }
+        if reached {
+            break;
+        }
+    }
+    steps.mark("hidpi");
+    tprintln!(
+        "[display] display {id}: was at {width}x{height} points but not in its HiDPI mode: \
+         {applies} settings apply(s), mode now {} px wide (want {target}) in {:.0} ms",
+        mode_pixel_width(id).map_or("unreadable".to_string(), |px| px.to_string()),
+        t0.elapsed().as_secs_f64() * 1e3
+    );
 }
 
 /// `(id, x, y, w, h)` of every active display, in global points.
@@ -1498,15 +1604,43 @@ fn fix_arrangement(id: u32, deadline: Instant) {
     ) else {
         return;
     };
-    let mut settled = false;
-    while t0.elapsed() < ORIGIN_SETTLE_TIMEOUT.min(limit) {
-        let b = unsafe { objc2_core_graphics::CGDisplayBounds(id) };
-        let at = (b.origin.x.round() as i32, b.origin.y.round() as i32);
-        if target.is_none_or(|t| t == at) && !unsafe { CGDisplayIsInMirrorSet(id) } {
-            settled = true;
-            break;
+    let wait_at = |target: Option<(i32, i32)>, limit: Duration| {
+        let started = Instant::now();
+        while started.elapsed() < ORIGIN_SETTLE_TIMEOUT.min(limit) {
+            let b = unsafe { objc2_core_graphics::CGDisplayBounds(id) };
+            let at = (b.origin.x.round() as i32, b.origin.y.round() as i32);
+            if target.is_none_or(|t| t == at) && !unsafe { CGDisplayIsInMirrorSet(id) } {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        false
+    };
+    let mut settled = wait_at(target, limit);
+    // WindowServer can refuse a place on the left: it sizes a left-hand neighbour by the width
+    // the display had when its framebuffer size was first reached (see `create_with_identity`),
+    // so a display that grew at the same framebuffer (HiDPI -> 1x at the backing size) keeps
+    // snapping back over its neighbour. A place on the right never depends on that width.
+    let mut target = target;
+    if let Some((nx, ny)) = target.filter(|&(nx, _)| !settled && nx < x) {
+        let right = others.iter().map(|o| o.0 + o.2).max().unwrap_or(0);
+        let left = deadline.saturating_duration_since(Instant::now());
+        teprintln!(
+            "[display] display {id}: macOS kept it over its neighbour instead of at ({nx},{ny}); \
+             moving it to the right at ({right},{ny})"
+        );
+        let moved = bounded("CGCompleteDisplayConfiguration", left, move || unsafe {
+            let mut cfg: CGDisplayConfigRef = std::ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) != CGError::Success {
+                return CGError::Failure;
+            }
+            let _ = CGConfigureDisplayOrigin(cfg, id, right, ny);
+            CGCompleteDisplayConfiguration(cfg, CGConfigureOption::ForSession)
+        });
+        if moved.is_some() {
+            target = Some((right, ny));
+            settled = wait_at(target, deadline.saturating_duration_since(Instant::now()));
+        }
     }
     tprintln!(
         "[display] display {id} {w}x{h} at ({x},{y}){}{}: rearranged -> {:?} (CGError {}), {} in \
@@ -1851,7 +1985,7 @@ fn attempt_create(
         Ok(false) => {
             "online, but its readings were never shown to be its own: nothing corrected".to_string()
         }
-        Ok(true) => match ensure_geometry(id, logical_w, logical_h, deadline, &mut steps) {
+        Ok(true) => match ensure_geometry(id, logical_w, logical_h, true, deadline, &mut steps) {
             Ok(()) => "ok".to_string(),
             Err(e) => {
                 teprintln!("[display] display {id} is not at {logical_w}x{logical_h}: {e}");
@@ -2869,6 +3003,167 @@ mod tests {
         );
         assert_eq!(flat, Ok((856, 1852)), "1x at the request");
         assert_eq!(back, Ok((528, 1142)), "HiDPI again");
+    }
+
+    /// Display `id`'s current mode pixel width, read by a fresh copy of this test binary: once a
+    /// process has registered for display reconfiguration events without a main run loop (every
+    /// create does), its own `CGDisplayCopyDisplayMode` answers nil.
+    fn pixel_width_elsewhere(id: u32) -> Option<u32> {
+        let out = std::process::Command::new(std::env::current_exe().ok()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "macos_utils::virtual_display::tests::print_display_pixel_width",
+                "--nocapture",
+            ])
+            .env("SE_PIXEL_WIDTH_OF", id.to_string())
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("pixel-width="))
+            .and_then(|v| v.trim().parse().ok())
+    }
+
+    /// Helper process for [`pixel_width_elsewhere`].
+    #[test]
+    #[ignore = "helper: run by another test with SE_PIXEL_WIDTH_OF set"]
+    fn print_display_pixel_width() {
+        let Some(id) = crate::envcfg::var("SE_PIXEL_WIDTH_OF")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        else {
+            return;
+        };
+        if let Some(px) = mode_pixel_width(id) {
+            println!("pixel-width={px}");
+        }
+    }
+
+    /// Ask for `(x, y)` and return where display `id` settles (polled up to 1.5 s). Bounded like
+    /// the real paths: a test process's configuration transaction can wait on WindowServer for
+    /// good.
+    fn move_and_read(id: u32, x: i32, y: i32) -> (i32, i32) {
+        let rc = bounded("origin transaction", Duration::from_secs(3), move || {
+            configure_origin(id, x, y, false)
+        });
+        assert_eq!(rc, Some(0), "origin transaction");
+        let t = Instant::now();
+        loop {
+            let b = unsafe { objc2_core_graphics::CGDisplayBounds(id) };
+            let at = (b.origin.x.round() as i32, b.origin.y.round() as i32);
+            if at == (x, y) || t.elapsed() > Duration::from_millis(1500) {
+                return at;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A HiDPI display sits flush left of the main display (x = minus its width in points), not
+    /// one backing width away; it moves right and back; a 1x/HiDPI round trip never leaves it
+    /// over the main display and it is flush again afterwards. At the HiDPI floor and above it,
+    /// each in a fresh process ([`flush_left_case`]). See [`create_with_identity`]. (An
+    /// orientation flip is a `CGDisplaySetDisplayMode`, which a test process cannot make: its
+    /// mode list answers nil.)
+    #[test]
+    #[ignore = "creates real virtual displays and moves them; leaves the built-in display alone"]
+    fn a_hidpi_display_sits_flush_left_of_the_main_display() {
+        let mut failed = Vec::new();
+        for case in ["floor", "above"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "macos_utils::virtual_display::tests::flush_left_case",
+                    "--nocapture",
+                ])
+                .env("SE_FLUSH_CASE", case)
+                .output()
+                .expect("run the case");
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text
+                .lines()
+                .filter(|l| l.starts_with("case ") || l.contains("panicked"))
+            {
+                println!("{line}");
+            }
+            if !out.status.success() || !text.contains("case done") {
+                failed.push(case);
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+
+    /// One case of [`a_hidpi_display_sits_flush_left_of_the_main_display`]. A process's view of
+    /// the displays goes stale within seconds without a main run loop, so one display per process
+    /// and the round trip before the slower checks.
+    #[test]
+    #[ignore = "helper: run by a_hidpi_display_sits_flush_left_of_the_main_display"]
+    fn flush_left_case() {
+        // (backing request, ladder, points it runs at)
+        let ((bw, bh), ladder, (pw, _)) = match crate::envcfg::var("SE_FLUSH_CASE").as_deref() {
+            Ok("floor") => ((856, 1852), [(428, 926), (856, 1852)], (528u32, 1142u32)),
+            Ok("above") => ((1200, 2600), [(600, 1300), (1200, 2600)], (600, 1300)),
+            _ => return,
+        };
+        let main = unsafe { objc2_core_graphics::CGDisplayBounds(CGMainDisplayID()) };
+        let (main_x, main_y) = (main.origin.x.round() as i32, main.origin.y.round() as i32);
+        let right = main_x + main.size.width.round() as i32;
+        let flush = (main_x - pw as i32, main_y);
+        let vd = MacosVirtualDisplay;
+        let id = vd
+            .create_display_with_modes(
+                format!("SE-flush-{bw}-{}", std::process::id()),
+                bw,
+                bh,
+                60,
+                &ladder,
+            )
+            .expect("create");
+        let mut failures = Vec::new();
+        let mut expect = |what: &str, got: String, want: String| {
+            println!("case {bw}x{bh} {what}: {got}");
+            if got != want {
+                failures.push(format!("{what}: {got}, not {want}"));
+            }
+        };
+        expect(
+            "created, pixel width",
+            format!("{:?}", pixel_width_elsewhere(id)),
+            format!("{:?}", Some(pw * 2)),
+        );
+        expect(
+            "created, left",
+            format!("{:?}", move_and_read(id, flush.0, flush.1)),
+            format!("{flush:?}"),
+        );
+        set_display_hidpi(&id.to_string(), 0).expect("1x");
+        let (hits, _) = arrangement_conflicts(id);
+        expect("at 1x, overlapping", format!("{hits:?}"), "[]".into());
+        set_display_hidpi(&id.to_string(), 1).expect("HiDPI again");
+        expect(
+            "HiDPI again, pixel width",
+            format!("{:?}", pixel_width_elsewhere(id)),
+            format!("{:?}", Some(pw * 2)),
+        );
+        expect(
+            "left",
+            format!("{:?}", move_and_read(id, flush.0, flush.1)),
+            format!("{flush:?}"),
+        );
+        expect(
+            "right",
+            format!("{:?}", move_and_read(id, right, main_y)),
+            format!("{:?}", (right, main_y)),
+        );
+        expect(
+            "left again",
+            format!("{:?}", move_and_read(id, flush.0, flush.1)),
+            format!("{flush:?}"),
+        );
+        vd.remove_display(id);
+        assert!(failures.is_empty(), "{failures:#?}");
+        println!("case done");
     }
 
     #[test]
