@@ -1,7 +1,7 @@
 # Apple Developer ID signing
 
 Everything below runs in a browser on Windows, plus a few commands on the Mac over SSH.
-In the commands, replace `<mac>` with your SSH login (for example `you@192.168.1.20`).
+The Windows commands copy files to and from the Mac at `sarvesh@172.16.11.87`. If the Mac's address changes, use whatever you put after `ssh`.
 
 All key files live in `ScreenExtend/apple-signing/` (gitignored), so copying the `ScreenExtend` folder to another Mac carries them along. Back that folder up: the key in it cannot be downloaded again.
 
@@ -16,7 +16,7 @@ cd ~/Downloads/ScreenExtend && mkdir -p apple-signing && cd apple-signing
 Copy the request to Windows (Command Prompt):
 
 ```bat
-scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.csr "%USERPROFILE%\Downloads"
+scp sarvesh@172.16.11.87:~/Downloads/ScreenExtend/apple-signing/devid.csr "%USERPROFILE%\Downloads"
 ```
 
 ## 2. Create both certificates (browser)
@@ -30,7 +30,7 @@ Must be signed in as the Account Holder.
 You now have `developerID_application.cer` and `developerID_installer.cer` in Downloads. Send them to the Mac (Command Prompt):
 
 ```bat
-scp "%USERPROFILE%\Downloads\developerID_application.cer" "%USERPROFILE%\Downloads\developerID_installer.cer" <mac>:~/Downloads/ScreenExtend/apple-signing/
+scp "%USERPROFILE%\Downloads\developerID_application.cer" "%USERPROFILE%\Downloads\developerID_installer.cer" sarvesh@172.16.11.87:~/Downloads/ScreenExtend/apple-signing/
 ```
 
 ## 3. Package them as one .p12 (SSH)
@@ -50,7 +50,7 @@ The export asks for a password: choose one and keep it. The last two lines print
 Copy the base64 file to Windows (Command Prompt):
 
 ```bat
-scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.p12.b64 "%USERPROFILE%\Downloads"
+scp sarvesh@172.16.11.87:~/Downloads/ScreenExtend/apple-signing/devid.p12.b64 "%USERPROFILE%\Downloads"
 ```
 
 ## 4. Create the notarization key (browser)
@@ -63,7 +63,7 @@ scp <mac>:~/Downloads/ScreenExtend/apple-signing/devid.p12.b64 "%USERPROFILE%\Do
 Send it to the Mac (Command Prompt), with your Key ID in the name:
 
 ```bat
-scp "%USERPROFILE%\Downloads\AuthKey_<KeyID>.p8" <mac>:~/Downloads/ScreenExtend/apple-signing/
+scp "%USERPROFILE%\Downloads\AuthKey_<KeyID>.p8" sarvesh@172.16.11.87:~/Downloads/ScreenExtend/apple-signing/
 ```
 
 ## 5. Add the GitHub secrets (browser)
