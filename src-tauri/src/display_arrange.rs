@@ -37,6 +37,9 @@ fn link_joins(app: &tauri::AppHandle, layout: &mut DisplayLayout) {
             .iter()
             .filter_map(|(join, s)| {
                 let path = &s.live_display.as_ref()?.device_path;
+                // a macOS session records the display id; the arrangement names displays by UUID
+                #[cfg(target_os = "macos")]
+                let path = &platform::layout_id_for_device_path(path)?;
                 (!path.is_empty()).then(|| (path.to_ascii_lowercase(), join.clone()))
             })
             .collect();
@@ -161,6 +164,13 @@ pub fn restore_placement(token: &str, device_path: &str) -> bool {
     if device_path.is_empty() {
         return false;
     }
+    // a macOS session records the display id; the arrangement names displays by UUID
+    #[cfg(target_os = "macos")]
+    let Some(device_path) = platform::layout_id_for_device_path(device_path) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    let device_path = device_path.as_str();
     let layout = match platform::Arranger::read() {
         Ok(layout) if layout.can_apply => layout,
         Ok(_) => return false,

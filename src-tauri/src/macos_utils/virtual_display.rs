@@ -1094,7 +1094,11 @@ pub(crate) fn bench_register_here() -> bool {
 /// Run a WindowServer call that can block on a thread of its own and give up waiting for it at
 /// `limit`. The call itself cannot be cancelled: it is left to finish, its result is dropped, and
 /// until it has, no further call of this kind is started (`None` at once).
-fn bounded<T: 'static>(what: &str, limit: Duration, f: impl FnOnce() -> T + 'static) -> Option<T> {
+pub(crate) fn bounded<T: 'static>(
+    what: &str,
+    limit: Duration,
+    f: impl FnOnce() -> T + 'static,
+) -> Option<T> {
     /// ObjC handles are only moved to the worker and back; nothing is shared while it runs.
     struct Carry<T>(T);
     unsafe impl<T> Send for Carry<T> {}
@@ -1469,7 +1473,7 @@ const OUR_VENDOR: u32 = 0x3456;
 const OUR_PRODUCT: u32 = 0x1234;
 
 /// A screen that is not ours and the mode it was in.
-struct ForeignScreen {
+pub(crate) struct ForeignScreen {
     id: u32,
     sig: ModeSig,
     mode: objc2_core_foundation::CFRetained<CGDisplayMode>,
@@ -1504,7 +1508,7 @@ fn screens_guard_enabled() -> bool {
 
 /// Every online display that is not one of ours, with its current mode. Empty when the guard is
 /// off or WindowServer does not answer, in which case nothing is ever restored.
-fn foreign_screens() -> Vec<ForeignScreen> {
+pub(crate) fn foreign_screens() -> Vec<ForeignScreen> {
     if !screens_guard_enabled() {
         return Vec::new();
     }
@@ -1577,7 +1581,7 @@ fn restore_screen(screen: &ForeignScreen) -> CGError {
 
 /// Watch the screens of `before` for [`SCREENS_WATCH`] after `operation`, and put back any whose
 /// mode moved. Runs on its own thread: nothing on the join or teardown path waits for it.
-fn watch_foreign_screens(operation: &'static str, before: Vec<ForeignScreen>) {
+pub(crate) fn watch_foreign_screens(operation: &'static str, before: Vec<ForeignScreen>) {
     if before.is_empty() {
         return;
     }
@@ -1589,31 +1593,59 @@ fn watch_foreign_screens(operation: &'static str, before: Vec<ForeignScreen>) {
             let mut restores = 0u32;
             while Instant::now() < deadline && restores < SCREENS_MAX_RESTORES {
                 std::thread::sleep(Duration::from_millis(100));
-                let now: Vec<(u32, ModeSig)> = sigs
-                    .iter()
-                    .filter_map(|(id, _)| {
-                        let mode = unsafe { objc2_core_graphics::CGDisplayCopyDisplayMode(*id) }?;
-                        Some((*id, mode_sig(&mode)))
-                    })
-                    .collect();
-                for id in changed_screens(&sigs, &now) {
-                    let Some(screen) = before.iter().find(|s| s.id == id) else {
-                        continue;
-                    };
-                    let (from, to) = (now.iter().find(|n| n.0 == id).map(|n| n.1), screen.sig);
-                    let err = restore_screen(screen);
-                    restores += 1;
-                    teprintln!(
-                        "[display] screen {id} changed mode after our display was {operation} \
-                         ({from:?} instead of {to:?}); put back for this session (CGError {})",
-                        err.0
-                    );
-                }
+                restores += put_back_changed_screens(operation, &before, &sigs);
             }
         });
     if let Err(e) = spawned {
         teprintln!("[display] could not start the screens guard: {e}");
     }
+}
+
+/// One pass of the screens guard: puts back, for this session, every screen of `before` whose
+/// mode is no longer the one it had. Returns how many it put back.
+fn put_back_changed_screens(
+    operation: &str,
+    before: &[ForeignScreen],
+    sigs: &[(u32, ModeSig)],
+) -> u32 {
+    let now: Vec<(u32, ModeSig)> = sigs
+        .iter()
+        .filter_map(|(id, _)| {
+            let mode = unsafe { objc2_core_graphics::CGDisplayCopyDisplayMode(*id) }?;
+            Some((*id, mode_sig(&mode)))
+        })
+        .collect();
+    let mut restores = 0;
+    for id in changed_screens(sigs, &now) {
+        let Some(screen) = before.iter().find(|s| s.id == id) else {
+            continue;
+        };
+        let (from, to) = (now.iter().find(|n| n.0 == id).map(|n| n.1), screen.sig);
+        let err = restore_screen(screen);
+        restores += 1;
+        teprintln!(
+            "[display] screen {id} changed mode after our display was {operation} \
+             ({from:?} instead of {to:?}); put back for this session (CGError {})",
+            err.0
+        );
+    }
+    restores
+}
+
+/// The screens guard, checked once now (after an operation has settled) rather than watched.
+/// Returns how many screens it put back.
+pub(crate) fn check_foreign_screens(operation: &str, before: &[ForeignScreen]) -> u32 {
+    if before.is_empty() {
+        return 0;
+    }
+    let sigs: Vec<(u32, ModeSig)> = before.iter().map(|s| (s.id, s.sig)).collect();
+    put_back_changed_screens(operation, before, &sigs)
+}
+
+/// The CGDirectDisplayIDs of the virtual displays this process created and still holds.
+pub(crate) fn our_display_ids() -> std::collections::HashSet<u32> {
+    use crate::streamer::lock::LockExt;
+    registry().lock_recover().displays.keys().copied().collect()
 }
 
 pub struct MacosVirtualDisplay;

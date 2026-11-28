@@ -2133,6 +2133,16 @@ async fn start_session(
                 crate::windows_utils::streamer::capture::note_display_disturbed(&device_path);
             }
         }
+        // likewise on macOS, where a new display lands wherever WindowServer remembers or puts it
+        #[cfg(target_os = "macos")]
+        if existing.is_none() {
+            let token = device_token.to_string();
+            let path = device_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::display_arrange::restore_placement(&token, &path)
+            })
+            .await;
+        }
 
         let display_ms = t_display.elapsed().as_secs_f64() * 1000.0;
 
