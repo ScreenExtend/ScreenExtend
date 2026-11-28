@@ -1,29 +1,95 @@
 # Apple Developer ID signing
 
-With these secrets set, releases are signed with your Developer ID and notarized. Without them, builds stay ad-hoc.
+Everything below runs in a browser on Windows, plus a few commands on the Mac over SSH.
+In the commands, replace `<mac>` with your SSH login (for example `you@192.168.1.20`).
 
-## Secrets
+## 1. Make a key on the Mac (SSH)
 
-Only the Account Holder can create Developer ID certificates.
+```sh
+mkdir -p ~/apple-signing && cd ~/apple-signing
+/usr/bin/openssl genrsa -out devid.key 2048
+/usr/bin/openssl req -new -key devid.key -out devid.csr -subj "/CN=ScreenExtend/C=US"
+```
 
-| Secret | What to put | Where to get it |
-| --- | --- | --- |
-| `APPLE_CERTIFICATE` | Base64 of one `.p12` holding both certificates below with their private keys | Create "Developer ID Application" and "Developer ID Installer" in Xcode > Settings > Accounts > Manage Certificates. In Keychain Access > My Certificates, select both, Export Items as `.p12`, then `base64 -i certs.p12 \| pbcopy` |
-| `APPLE_CERTIFICATE_PASSWORD` | The password you set when exporting the `.p12` | You choose it |
-| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: Your Name (TEAMID)` | Exact text from `security find-identity -v -p codesigning` |
-| `SE_INSTALLER_IDENTITY` | `Developer ID Installer: Your Name (TEAMID)` | Exact text from `security find-identity -v` |
-| `APPLE_TEAM_ID` | The 10 character Team ID | developer.apple.com/account > Membership details |
-| `APPLE_API_KEY` | Key ID of an App Store Connect API key | App Store Connect > Users and Access > Integrations > Team Keys > generate a key with Developer access |
-| `APPLE_API_ISSUER` | The Issuer ID | Shown above the key list on the same page |
-| `APPLE_API_KEY_P8` | Full contents of `AuthKey_<KeyID>.p8`, BEGIN and END lines included | Downloaded when you create the key (only once) |
+Copy the request to Windows (PowerShell):
 
-## GitHub
+```powershell
+scp <mac>:~/apple-signing/devid.csr $HOME\Downloads\
+```
 
-Repo > Settings > Secrets and variables > Actions > New repository secret, once per row.
+## 2. Create both certificates (browser)
 
-## Local
+Must be signed in as the Account Holder.
 
-1. `cp apple-signing.env.example apple-signing.env` (gitignored) and fill it with the same values, except:
-   - `APPLE_API_KEY_PATH`: path to the `.p8` file instead of its contents.
-   - `APPLE_CERTIFICATE`: leave empty if both certificates are in your login keychain.
-2. `pnpm build:mac:signed`
+1. Open https://developer.apple.com/account/resources/certificates/add
+2. Choose **Developer ID Application**, Continue, pick **G2 Sub-CA**, upload `devid.csr`, Continue, **Download**.
+3. Open the same link again and repeat with **Developer ID Installer**, same `devid.csr`.
+
+You now have `developerID_application.cer` and `developerID_installer.cer` in Downloads. Send them to the Mac (PowerShell):
+
+```powershell
+scp $HOME\Downloads\developerID_*.cer <mac>:~/apple-signing/
+```
+
+## 3. Package them as one .p12 (SSH)
+
+```sh
+cd ~/apple-signing
+/usr/bin/openssl x509 -inform der -in developerID_application.cer -out app.pem
+/usr/bin/openssl x509 -inform der -in developerID_installer.cer -out installer.pem
+/usr/bin/openssl pkcs12 -export -inkey devid.key -in app.pem -certfile installer.pem -out devid.p12
+base64 -i devid.p12 | tr -d '\n' > devid.p12.b64
+/usr/bin/openssl x509 -in app.pem -noout -subject
+/usr/bin/openssl x509 -in installer.pem -noout -subject
+```
+
+The export asks for a password: choose one and keep it. The last two lines print the two certificate names after `CN=`, for example `Developer ID Application: Your Name (ABCDE12345)`. The 10 characters in brackets are your Team ID.
+
+Copy the base64 file to Windows (PowerShell):
+
+```powershell
+scp <mac>:~/apple-signing/devid.p12.b64 $HOME\Downloads\
+```
+
+## 4. Create the notarization key (browser)
+
+1. Open https://appstoreconnect.apple.com/access/integrations/api (the first time, click **Request Access** and accept).
+2. Under **Team Keys**, click **+**, name it `ScreenExtend`, Access **Developer**, Generate.
+3. Note the **Issuer ID** (above the table) and the key's **Key ID**.
+4. Click **Download** on the key. You get `AuthKey_<KeyID>.p8`, and Apple lets you download it only once.
+
+Send it to the Mac (PowerShell):
+
+```powershell
+scp $HOME\Downloads\AuthKey_*.p8 <mac>:~/apple-signing/
+```
+
+## 5. Add the GitHub secrets (browser)
+
+Open https://github.com/ScreenExtend/ScreenExtend/settings/secrets/actions and click **New repository secret** for each:
+
+| Name | Value |
+| --- | --- |
+| `APPLE_CERTIFICATE` | Open `devid.p12.b64` in Notepad, paste everything |
+| `APPLE_CERTIFICATE_PASSWORD` | The password from step 3 |
+| `APPLE_SIGNING_IDENTITY` | The Application name from step 3, e.g. `Developer ID Application: Your Name (ABCDE12345)` |
+| `SE_INSTALLER_IDENTITY` | The Installer name from step 3, e.g. `Developer ID Installer: Your Name (ABCDE12345)` |
+| `APPLE_TEAM_ID` | The 10 characters in brackets |
+| `APPLE_API_KEY` | Key ID from step 4 |
+| `APPLE_API_ISSUER` | Issuer ID from step 4 |
+| `APPLE_API_KEY_P8` | Open `AuthKey_<KeyID>.p8` in Notepad, paste everything including the BEGIN and END lines |
+
+## 6. Fill the local file (SSH)
+
+```sh
+cd ~/Downloads/ScreenExtend
+cp apple-signing.env.example apple-signing.env
+nano apple-signing.env
+```
+
+Same values as the table, except:
+
+- `APPLE_CERTIFICATE="/Users/<you>/apple-signing/devid.p12"` (the file path, not the base64)
+- `APPLE_API_KEY_PATH="/Users/<you>/apple-signing/AuthKey_<KeyID>.p8"`
+
+Save with Ctrl+O, Enter, Ctrl+X. Keep `~/apple-signing` private; it never goes in the repo.
