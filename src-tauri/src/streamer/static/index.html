@@ -1278,11 +1278,14 @@
                 VIDEO_FULLSCREEN_EVENTS.forEach((ev) => video.addEventListener(ev, fullscreenHandler));
 
                 await enterFullscreen(fullscreenTarget()).catch(() => {});
+                // the session ended while fullscreen was being entered: stopLock already ran
+                if (!locked) { exitFullscreenNow(); return; }
 
                 if (currentFullscreenEl()) {
                     exitViewportMode();
                     clearViewportSize();
                     await new Promise((r) => setTimeout(r, 120));
+                    if (!locked) { exitFullscreenNow(); return; }
                     acquirePointerLock(stage);
                     await acquireKeyboardLock();
                 } else {
@@ -1314,14 +1317,7 @@
                 else if (document.webkitExitPointerLock) document.webkitExitPointerLock();
                 [canvas, video, stage].forEach((el) => { el.style.cursor = ''; el.style.userSelect = ''; el.style.webkitUserSelect = ''; el.style.mozUserSelect = ''; el.style.msUserSelect = ''; });
 
-                if (currentFullscreenEl()) {
-                    try {
-                        if (document.exitFullscreen) await document.exitFullscreen();
-                        else if (document.webkitExitFullscreen) await document.webkitExitFullscreen();
-                        else if (document.mozCancelFullScreen) await document.mozCancelFullScreen();
-                        else if (document.msExitFullscreen) await document.msExitFullscreen();
-                    } catch (_) { noteSuppressed(); }
-                }
+                await exitFullscreenNow();
             }
 
             // A dialog is unreachable while the session owns the input, so it first leaves
@@ -1336,16 +1332,21 @@
                     else if (document.webkitExitPointerLock) document.webkitExitPointerLock();
                 } catch (_) { noteSuppressed(); }
             }
+            // The forced iPhone mode is the native video player, which the document-level calls do
+            // not leave: without `webkitExitFullscreen` on the element a session that ended there
+            // stayed a fullscreen black player over the restored join form.
             function exitFullscreenNow() {
-                if (!currentFullscreenEl()) return;
+                if (!currentFullscreenEl()) return Promise.resolve();
                 try {
                     let p = null;
-                    if (document.exitFullscreen) p = document.exitFullscreen();
+                    if (video.webkitDisplayingFullscreen && video.webkitExitFullscreen) video.webkitExitFullscreen();
+                    else if (document.exitFullscreen) p = document.exitFullscreen();
                     else if (document.webkitExitFullscreen) p = document.webkitExitFullscreen();
                     else if (document.mozCancelFullScreen) p = document.mozCancelFullScreen();
                     else if (document.msExitFullscreen) p = document.msExitFullscreen();
-                    if (p && p.catch) p.catch(noteSuppressed);
+                    if (p && p.then) return p.then(null, noteSuppressed);
                 } catch (_) { noteSuppressed(); }
+                return Promise.resolve();
             }
             function beginModal() {
                 modalDepth++;
@@ -1798,13 +1799,43 @@
                 clearReconfigWatchdog();
                 usingFallback = false;
                 showLinkStatus('');
-                try { video.srcObject = null; } catch (_) { noteSuppressed(); }
+                clearStage();
                 unmuteBtn.style.display = 'none';
                 unmuteBtn.onclick = null;
                 try { if (window.SEAudio && SEAudio.endSession) SEAudio.endSession(); } catch (_) { noteSuppressed(); }
                 restorePageChrome();
                 errEl.textContent = msg || '';
                 errEl.classList.toggle('show', !!msg);
+            }
+
+            // A session that is over leaves no picture element behind: the <video> is emptied and
+            // taken out of the page (`attachVideo` puts it back for the next join) and the canvas
+            // a worker drew into is swapped for a fresh, hidden one. Safe to run twice.
+            function clearStage() {
+                // first, while the element is still in the page: iOS leaves the native player
+                // only through the element itself
+                exitFullscreenNow();
+                try { video.pause(); } catch (_) { noteSuppressed(); }
+                try {
+                    const ms = video.srcObject;
+                    if (ms && ms.getTracks) ms.getTracks().forEach(function (t) { t.stop(); });
+                } catch (_) { noteSuppressed(); }
+                try { video.srcObject = null; } catch (_) { noteSuppressed(); }
+                video.style.display = 'none';
+                try { if (video.parentNode) video.parentNode.removeChild(video); } catch (_) { noteSuppressed(); }
+                try {
+                    if (canvas.parentNode) {
+                        const replacement = document.createElement('canvas');
+                        replacement.id = 'canvas';
+                        canvas.replaceWith(replacement);
+                        canvas = replacement;
+                    }
+                } catch (_) { noteSuppressed(); }
+                canvas.style.display = 'none';
+            }
+            function attachVideo() {
+                if (video.parentNode) return;
+                try { stage.insertBefore(video, linkStatusEl); } catch (_) { noteSuppressed(); }
             }
 
             let transformStarted = false;
@@ -2208,6 +2239,7 @@
             // `currentJoinId` survives, so the body always presents it (empty on a fresh join).
             async function start(preferWebCodecs, keepJoin) {
                 teardownSession(keepJoin);
+                attachVideo();
                 // after teardownSession, so this call owns the newest generation
                 const gen = ++startGen;
                 const stale = () => gen !== startGen;

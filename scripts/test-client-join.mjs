@@ -215,8 +215,9 @@ function bootPage(o) {
       addEventListener(t, f) { (l[t] = l[t] || []).push(f); },
       removeEventListener(t, f) { const a = l[t]; if (a) { const i = a.indexOf(f); if (i >= 0) a.splice(i, 1); } },
       _l: l,
-      focus() {}, blur() {}, setAttribute() {}, removeAttribute() {}, appendChild() {}, insertBefore() {}, removeChild() {},
-      replaceWith() {},
+      focus() {}, blur() {}, setAttribute() {}, removeAttribute() {}, appendChild() {},
+      insertBefore(c) { c.parentNode = el; }, removeChild(c) { if (c.parentNode === el) c.parentNode = null; },
+      replaceWith(n) { n.parentNode = el.parentNode; el.parentNode = null; },
       transferControlToOffscreen() { return { offscreen: true }; },
       play() { return Promise.resolve(); }, pause() {},
       requestFullscreen() { doc.fullscreenElement = el; return Promise.resolve(); },
@@ -225,12 +226,21 @@ function bootPage(o) {
     // an iPhone: no element fullscreen anywhere, only the video element's native player
     if (o.iphone) {
       delete el.requestFullscreen;
-      if (el.tagName === 'VIDEO') el.webkitEnterFullscreen = () => { el.webkitDisplayingFullscreen = true; };
+      if (el.tagName === 'VIDEO') {
+        el.webkitEnterFullscreen = () => { el.webkitDisplayingFullscreen = true; };
+        el.webkitExitFullscreen = () => { el.webkitDisplayingFullscreen = false; };
+      }
     }
     return el;
   }
   const els = {};
-  doc.getElementById = (id) => (els[id] = els[id] || makeEl(id, id === 'canvas' ? 'canvas' : id === 'video' ? 'video' : 'div'));
+  doc.getElementById = (id) => {
+    if (els[id]) return els[id];
+    els[id] = makeEl(id, id === 'canvas' ? 'canvas' : id === 'video' ? 'video' : 'div');
+    // the picture elements start inside the stage, as in the markup
+    if (id === 'canvas' || id === 'video') els[id].parentNode = doc.getElementById('stage');
+    return els[id];
+  };
   const otp = [0, 1, 2, 3, 4, 5].map((i) => makeEl('otp' + i, 'input'));
   doc.querySelectorAll = (sel) => (sel === '#otp input' ? otp : []);
   doc.querySelector = () => makeEl('');
@@ -506,8 +516,14 @@ async function assertRestored(p, what, errRe) {
   eq('live: fullscreen + pointer lock + keyboard lock', live.fullscreen + '/' + live.pointerLock + '/' + live.keyboardLock, 'true/true/true');
   eq('live: form hidden', live.formShown, false);
   eq('live: one peer connection open', live.pcsOpen, 1);
+  const painted = p.read('canvas');
+  eq('live: the worker canvas is in the stage and shown', (painted.parentNode === p.els.stage) + '/' + painted.style.display, 'true/block');
   for (const f of (p.winListeners.pagehide || []).slice()) f({ persisted: true });
   await p.advance(10);
+  const after = p.read('canvas');
+  eq('pagehide: the worker canvas left the page for a fresh hidden one',
+    (painted.parentNode === null) + '/' + (after !== painted) + '/' + (after.parentNode === p.els.stage) + '/' + after.style.display, 'true/true/true/none');
+  eq('pagehide: the <video> is out of the page', p.els.video.parentNode, null);
   eq('pagehide: one /leave beacon for the join', p.log.beacons.join(','), '/leave?join=' + p.JOIN);
   await assertRestored(p, 'pagehide after a live session', /^$/);
 }
@@ -612,6 +628,19 @@ async function assertRestored(p, what, errRe) {
   await p.advance(3000);
   const st = p.state();
   eq('forced join: live once ICE connects, not stuck on Connecting', st.live + '/' + st.loading, 'true/false');
+  const video = p.els.video;
+  eq('forced join: the native player is fullscreen', !!video.webkitDisplayingFullscreen, true);
+  video.srcObject = { getTracks: () => [{ stop() { p.log.audio.push('track stopped'); } }] };
+  pc.connectionState = 'failed';
+  pc.onconnectionstatechange();
+  await p.advance(10);
+  eq('forced join ended: the native player left fullscreen', !!video.webkitDisplayingFullscreen, false);
+  eq('forced join ended: the <video> is emptied and out of the page', (video.srcObject === null) + '/' + (video.parentNode === null), 'true/true');
+  eq('forced join ended: its tracks were stopped', p.log.audio.includes('track stopped'), true);
+  await assertRestored(p, 'forced join ended by a failed connection', /^Disconnected, reconnect to continue\.$/);
+  await p.connect();
+  await p.advance(50);
+  eq('forced rejoin: the <video> is back in the stage', video.parentNode === p.els.stage, true);
 }
 
 // The size the host is asked for: always the device's screen. Without real fullscreen the picture
