@@ -5,18 +5,25 @@ The Windows commands copy files to and from the Mac at `sarvesh@172.16.11.87`. I
 
 All key files live in `ScreenExtend/apple-signing/` (gitignored), so copying the `ScreenExtend` folder to another Mac carries them along. Back that folder up: the key in it cannot be downloaded again.
 
-## 1. Make a key on the Mac (SSH)
+## 1. Make two keys on the Mac (SSH)
+
+Apple needs a separate request for each certificate. `devid.*` is for the Application certificate, `installer.*` for the Installer one.
 
 ```sh
 cd ~/Downloads/ScreenExtend && mkdir -p apple-signing && cd apple-signing
 /usr/bin/openssl genrsa -out devid.key 2048
-/usr/bin/openssl req -new -key devid.key -out devid.csr -subj "/CN=ScreenExtend/C=US"
+/usr/bin/openssl req -new -key devid.key -out devid.csr -subj "/CN=ScreenExtend Application/C=US"
+/usr/bin/openssl genrsa -out installer.key 2048
+/usr/bin/openssl req -new -key installer.key -out installer.csr -subj "/CN=ScreenExtend Installer/C=US"
 ```
 
-Copy the request to Windows (Command Prompt):
+If you already made `devid.key` and used `devid.csr` for the Application certificate, keep them and run only the last two lines.
+
+Copy both requests to Windows (Command Prompt):
 
 ```bat
 scp sarvesh@172.16.11.87:~/Downloads/ScreenExtend/apple-signing/devid.csr "%USERPROFILE%\Downloads"
+scp sarvesh@172.16.11.87:~/Downloads/ScreenExtend/apple-signing/installer.csr "%USERPROFILE%\Downloads"
 ```
 
 ## 2. Create both certificates (browser)
@@ -25,7 +32,7 @@ Must be signed in as the Account Holder.
 
 1. Open https://developer.apple.com/account/resources/certificates/add
 2. Choose **Developer ID Application**, Continue, pick **G2 Sub-CA**, upload `devid.csr`, Continue, **Download**.
-3. Open the same link again and repeat with **Developer ID Installer**, same `devid.csr`.
+3. Open the same link again, choose **Developer ID Installer**, upload `installer.csr`, Continue, **Download**.
 
 You now have `developerID_application.cer` and `developerID_installer.cer` in Downloads. Send them to the Mac (Command Prompt):
 
@@ -37,15 +44,22 @@ scp "%USERPROFILE%\Downloads\developerID_application.cer" "%USERPROFILE%\Downloa
 
 ```sh
 cd ~/Downloads/ScreenExtend/apple-signing
+printf "Choose a .p12 password: "; stty -echo; read PW; stty echo; echo
 /usr/bin/openssl x509 -inform der -in developerID_application.cer -out app.pem
 /usr/bin/openssl x509 -inform der -in developerID_installer.cer -out installer.pem
-/usr/bin/openssl pkcs12 -export -inkey devid.key -in app.pem -certfile installer.pem -out devid.p12
-base64 -i devid.p12 | tr -d '\n' > devid.p12.b64
+/usr/bin/openssl pkcs12 -export -inkey devid.key -in app.pem -out app.p12 -passout pass:"$PW"
+/usr/bin/openssl pkcs12 -export -inkey installer.key -in installer.pem -out installer.p12 -passout pass:"$PW"
+security create-keychain -p "$PW" "$PWD/merge.keychain-db"
+security import app.p12 -k "$PWD/merge.keychain-db" -P "$PW" -f pkcs12
+security import installer.p12 -k "$PWD/merge.keychain-db" -P "$PW" -f pkcs12
+security export -k "$PWD/merge.keychain-db" -t identities -f pkcs12 -P "$PW" -o devid.p12
+security delete-keychain "$PWD/merge.keychain-db"
+/usr/bin/openssl base64 -A -in devid.p12 -out devid.p12.b64
 /usr/bin/openssl x509 -in app.pem -noout -subject
 /usr/bin/openssl x509 -in installer.pem -noout -subject
 ```
 
-The export asks for a password: choose one and keep it. The last two lines print the two certificate names after `CN=`, for example `Developer ID Application: Your Name (ABCDE12345)`. The 10 characters in brackets are your Team ID.
+Keep the password: it is `APPLE_CERTIFICATE_PASSWORD`. The last two lines print the two certificate names after `CN=`, for example `Developer ID Application: Your Name (ABCDE12345)`. The 10 characters in brackets are your Team ID.
 
 Copy the base64 file to Windows (Command Prompt):
 
