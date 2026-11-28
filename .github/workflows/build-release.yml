@@ -28,6 +28,11 @@ jobs:
             args: '--target universal-apple-darwin --config src-tauri/tauri.macos.conf.json --config src-tauri/tauri.macos.release.conf.json'
 
     runs-on: ${{ matrix.platform }}
+    env:
+      # Developer ID signing and notarization switch on when the APPLE_CERTIFICATE secret exists
+      # (APPLE_DEV_ID.md). Without it the macOS build stays ad-hoc signed, as before. `if:` cannot
+      # read secrets, so steps test this instead
+      HAVE_DEVELOPER_ID: ${{ secrets.APPLE_CERTIFICATE != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -49,19 +54,87 @@ jobs:
       - name: install frontend dependencies
         run: pnpm install
 
+      # Developer ID only: the certificates go into a temporary keychain on the search list, where
+      # codesign, productbuild and Tauri all find them, and the API key into a file for notarytool.
+      # The variables Tauri and release.sh read are exported here and only here: an empty
+      # APPLE_SIGNING_IDENTITY would override signingIdentity "-" and break the ad-hoc build
+      - name: set up Developer ID signing and notarization
+        if: matrix.platform == 'macos-latest' && env.HAVE_DEVELOPER_ID == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SE_INSTALLER_IDENTITY: ${{ secrets.SE_INSTALLER_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          missing=""
+          for v in APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY SE_INSTALLER_IDENTITY \
+                   APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::APPLE_CERTIFICATE is set but these secrets are not:$missing (APPLE_DEV_ID.md)"
+            exit 1
+          fi
+          case "$APPLE_SIGNING_IDENTITY" in
+            "Developer ID Application: "*"($APPLE_TEAM_ID)") ;;
+            *) echo "::error::APPLE_SIGNING_IDENTITY must be \"Developer ID Application: Name ($APPLE_TEAM_ID)\""; exit 1 ;;
+          esac
+          case "$SE_INSTALLER_IDENTITY" in
+            "Developer ID Installer: "*"($APPLE_TEAM_ID)") ;;
+            *) echo "::error::SE_INSTALLER_IDENTITY must be \"Developer ID Installer: Name ($APPLE_TEAM_ID)\""; exit 1 ;;
+          esac
+
+          bash scripts/apple-keychain.sh setup
+          security find-identity -v -p codesigning | grep -F "\"$APPLE_SIGNING_IDENTITY\"" >/dev/null || {
+            echo "::error::APPLE_CERTIFICATE holds no valid identity named by APPLE_SIGNING_IDENTITY"; exit 1; }
+          security find-identity -v | grep -F "\"$SE_INSTALLER_IDENTITY\"" >/dev/null || {
+            echo "::error::APPLE_CERTIFICATE holds no valid identity named by SE_INSTALLER_IDENTITY"; exit 1; }
+
+          key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          chmod 600 "$key"
+
+          {
+            # read by tauri build: sign with this identity from the keychain, then notarize and
+            # staple. APPLE_CERTIFICATE itself is not passed on, so Tauri does not import it again
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+            echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            echo "APPLE_API_KEY=$APPLE_API_KEY"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+            echo "APPLE_API_KEY_PATH=$key"
+            # read by release.sh for the audio driver package
+            echo "SE_SIGN_IDENTITY=$APPLE_SIGNING_IDENTITY"
+            echo "SE_INSTALLER_IDENTITY=$SE_INSTALLER_IDENTITY"
+            echo "SE_NOTARY_KEY=$key"
+            echo "SE_NOTARY_KEY_ID=$APPLE_API_KEY"
+            echo "SE_NOTARY_ISSUER=$APPLE_API_ISSUER"
+          } >> "$GITHUB_ENV"
+
       # the audio driver .pkg (10.15-12.x system-audio tier) is gitignored, so build it here;
-      # without it the app's Install button can only fail. release.sh skips signing and notarizing
-      # when the secrets are absent: the .pkg is then unsigned and Gatekeeper refuses it
+      # without it the app's Install button can only fail. With Developer ID, release.sh signs the
+      # driver and the .pkg and notarizes and staples it, before Tauri seals it into the app as a
+      # resource. Without, the .pkg is unsigned and Gatekeeper refuses it
       - name: build the macOS audio driver package
         if: matrix.platform == 'macos-latest'
         env:
-          SE_SIGN_IDENTITY: ${{ secrets.SE_SIGN_IDENTITY }}
-          SE_INSTALLER_IDENTITY: ${{ secrets.SE_INSTALLER_IDENTITY }}
-          SE_NOTARY_PROFILE: ${{ secrets.SE_NOTARY_PROFILE }}
           SE_ARCHS: 'x86_64 arm64'
         run: |
           bash src-tauri/macos/ScreenExtendAudio/scripts/release.sh
           ls -l src-tauri/resources/ScreenExtendAudio.pkg
+
+      # Tauri signs the executable and the bundle but not Mach-O files under Resources; an ad-hoc
+      # libopus.dylib in a Developer ID app fails notarization. Changes the tracked file on the
+      # runner only
+      - name: sign libopus.dylib with the Developer ID
+        if: matrix.platform == 'macos-latest' && env.HAVE_DEVELOPER_ID == 'true'
+        run: |
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
+            src-tauri/resources/libopus.dylib
+          codesign -dv src-tauri/resources/libopus.dylib 2>&1 | grep -E '^(Authority|TeamIdentifier)='
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -157,11 +230,13 @@ jobs:
       # identity drifts between releases, Screen Recording shows ticked over a grant that no
       # longer applies. An ad-hoc requirement is the cdhashes, so its grants are lost on every
       # update, and without an APPLE_CERTIFICATE secret the build is ad-hoc by construction:
-      # warn and pass
+      # warn and pass. With it, the app and the copy in the updater archive must be Developer ID
+      # signed by APPLE_TEAM_ID, notarized, stapled and accepted by Gatekeeper, and so must the
+      # bundled libopus.dylib and audio driver package
       - name: macOS code identity is stable and Developer ID
         if: matrix.platform == 'macos-latest'
         env:
-          HAVE_DEVELOPER_ID: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           app=$(find src-tauri/target/universal-apple-darwin/release/bundle/macos \
                      -maxdepth 1 -name 'ScreenExtend.app' | head -1)
@@ -171,14 +246,18 @@ jobs:
                   TCC grants will not survive an update"
             exit 0
           fi
-          if grep -qi 'Signature=adhoc' /tmp/codesign.txt; then
-            echo "::error::the app is ad-hoc signed; TCC grants cannot survive a rebuild"
+          if ! bash scripts/check-macos-developer-id.sh "$app" "$APPLE_TEAM_ID"; then
+            echo "::error::the app is not a notarized Developer ID build of team $APPLE_TEAM_ID"
             exit 1
           fi
-          if ! grep -q 'TeamIdentifier=' /tmp/codesign.txt \
-             || grep -q 'TeamIdentifier=not set' /tmp/codesign.txt; then
-            echo "::error::the app carries no Team ID"
-            exit 1
+          tarball=$(find src-tauri/target/universal-apple-darwin/release/bundle/macos \
+                         -maxdepth 1 -name '*.app.tar.gz' | head -1)
+          if [ -n "$tarball" ]; then
+            tmp=$(mktemp -d)
+            tar -xzf "$tarball" -C "$tmp"
+            inner=$(find "$tmp" -maxdepth 2 -name '*.app' -type d | head -1)
+            bash scripts/check-macos-developer-id.sh "$inner" "$APPLE_TEAM_ID" || {
+              echo "::error::the app inside $tarball is not a notarized Developer ID build"; exit 1; }
           fi
           codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p' > /tmp/dr.txt
           echo "designated requirement:"; cat /tmp/dr.txt
@@ -190,7 +269,8 @@ jobs:
               exit 1
             fi
           else
-            echo "::warning::$expected is absent; seed it with the requirement printed                   above so the next release is gated"
+            echo "::warning::$expected is absent; seed it with the requirement printed \
+                  above so the next release is gated"
           fi
 
       # one link-time reference to an API newer than 10.15 is bound by dyld before main(): the app
@@ -209,6 +289,13 @@ jobs:
           fi
           # nm -m -arch all covers both slices, so arm64 is checked too
           bash scripts/check-macos-dyld.sh "$bin" "$(xcrun --sdk macosx --show-sdk-path)" --floor 10.15
+
+      # the keychain holds the signing keys and the runner image may be reused: always remove it
+      - name: remove the signing keychain and API key
+        if: always() && matrix.platform == 'macos-latest' && env.HAVE_DEVELOPER_ID == 'true'
+        run: |
+          bash scripts/apple-keychain.sh cleanup || true
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8
 
   finalize-release:
     needs: build-tauri

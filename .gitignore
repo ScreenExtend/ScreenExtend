@@ -56,3 +56,9 @@ FUTURE-TEST-WORKFLOW.md
 SQUASH.md
 src-tauri/src/windows_utils/streamer/amd.md
 src-tauri/src/windows_utils/streamer/intel.md
+
+# Apple Developer ID signing secrets (APPLE_DEV_ID.md)
+apple-signing.env
+*.p12
+*.p8
+private_keys/

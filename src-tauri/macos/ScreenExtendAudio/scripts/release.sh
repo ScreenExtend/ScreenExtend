@@ -14,8 +14,10 @@
 #   SE_INSTALLER_IDENTITY  Developer ID Installer identity, e.g. "Developer ID Installer:
 #                          Example Inc (TEAMID)". Signs the .pkg. Absent -> unsigned .pkg.
 #   SE_NOTARY_PROFILE      notarytool keychain profile name, created once with
-#                          `xcrun notarytool store-credentials`. Absent -> no notarization,
-#                          no stapling.
+#                          `xcrun notarytool store-credentials`.
+#   SE_NOTARY_KEY          or, instead of a profile, an App Store Connect API key: the path to
+#   SE_NOTARY_KEY_ID       its AuthKey_XXXX.p8, its Key ID and its Issuer ID (what CI uses).
+#   SE_NOTARY_ISSUER       Neither a profile nor all three -> no notarization, no stapling.
 #   SE_ARCHS               architectures to build, default "x86_64". Use "x86_64 arm64" for a
 #                          universal driver; needs an SDK that can target arm64.
 #   SE_LIBASPL_DIR         an existing libASPL checkout; default third_party/libASPL, fetched by
@@ -51,28 +53,45 @@ xcrun --show-sdk-path >/dev/null 2>&1 || die "no macOS SDK selected: install the
 SIGN_IDENTITY="${SE_SIGN_IDENTITY:-}"
 INSTALLER_IDENTITY="${SE_INSTALLER_IDENTITY:-}"
 NOTARY_PROFILE="${SE_NOTARY_PROFILE:-}"
+NOTARY_KEY="${SE_NOTARY_KEY:-}"
+NOTARY_KEY_ID="${SE_NOTARY_KEY_ID:-}"
+NOTARY_ISSUER="${SE_NOTARY_ISSUER:-}"
+
+# notarytool credentials: a keychain profile, or an API key (all three parts or none)
+NOTARY_ARGS=()
+NOTARY_DESC=""
+if [ -n "${NOTARY_PROFILE}" ]; then
+  NOTARY_ARGS=(--keychain-profile "${NOTARY_PROFILE}")
+  NOTARY_DESC="keychain profile ${NOTARY_PROFILE}"
+elif [ -n "${NOTARY_KEY}${NOTARY_KEY_ID}${NOTARY_ISSUER}" ]; then
+  [ -n "${NOTARY_KEY}" ] && [ -n "${NOTARY_KEY_ID}" ] && [ -n "${NOTARY_ISSUER}" ] \
+    || die "SE_NOTARY_KEY, SE_NOTARY_KEY_ID and SE_NOTARY_ISSUER must be set together"
+  [ -f "${NOTARY_KEY}" ] || die "SE_NOTARY_KEY does not point at a file"
+  NOTARY_ARGS=(--key "${NOTARY_KEY}" --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER}")
+  NOTARY_DESC="App Store Connect API key"
+fi
 
 if [ -n "${SIGN_IDENTITY}" ]; then
-  security find-identity -v -p codesigning | grep -qF "${SIGN_IDENTITY}" \
+  security find-identity -v -p codesigning | grep -F "${SIGN_IDENTITY}" >/dev/null \
     || die "SE_SIGN_IDENTITY \"${SIGN_IDENTITY}\" is not in the keychain
        (\`security find-identity -v -p codesigning\` lists what is)"
 fi
 if [ -n "${INSTALLER_IDENTITY}" ]; then
-  security find-identity -v | grep -qF "${INSTALLER_IDENTITY}" \
+  security find-identity -v | grep -F "${INSTALLER_IDENTITY}" >/dev/null \
     || die "SE_INSTALLER_IDENTITY \"${INSTALLER_IDENTITY}\" is not in the keychain
        (\`security find-identity -v\` lists what is)"
 fi
-if [ -n "${NOTARY_PROFILE}" ]; then
+if [ -n "${NOTARY_DESC}" ]; then
   xcrun notarytool --help >/dev/null 2>&1 \
-    || die "notarytool is unavailable (needs Xcode 13+); unset SE_NOTARY_PROFILE to skip it"
+    || die "notarytool is unavailable (needs Xcode 13+); unset the SE_NOTARY_* variables to skip it"
   [ -n "${INSTALLER_IDENTITY}" ] \
-    || die "SE_NOTARY_PROFILE is set but SE_INSTALLER_IDENTITY is not: Apple will not notarize
+    || die "notarization is configured but SE_INSTALLER_IDENTITY is not: Apple will not notarize
        an unsigned package"
 fi
 
 echo "  driver signing:  ${SIGN_IDENTITY:-SKIPPED (no SE_SIGN_IDENTITY)}"
 echo "  package signing: ${INSTALLER_IDENTITY:-SKIPPED (no SE_INSTALLER_IDENTITY)}"
-echo "  notarization:    ${NOTARY_PROFILE:-SKIPPED (no SE_NOTARY_PROFILE)}"
+echo "  notarization:    ${NOTARY_DESC:-SKIPPED (no SE_NOTARY_PROFILE or SE_NOTARY_KEY)}"
 
 step "libASPL"
 if [ -n "${SE_LIBASPL_DIR:-}" ]; then
@@ -96,9 +115,9 @@ VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${HER
 PKG="${BUILD}/ScreenExtendAudio-${VERSION}.pkg"
 [ -f "${PKG}" ] || die "package.sh did not produce ${PKG}"
 
-if [ -n "${NOTARY_PROFILE}" ]; then
+if [ -n "${NOTARY_DESC}" ]; then
   step "Notarizing (this takes minutes)"
-  xcrun notarytool submit "${PKG}" --keychain-profile "${NOTARY_PROFILE}" --wait
+  xcrun notarytool submit "${PKG}" "${NOTARY_ARGS[@]}" --wait
   step "Stapling the ticket"
   xcrun stapler staple "${PKG}"
   xcrun stapler validate "${PKG}"
