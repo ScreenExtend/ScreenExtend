@@ -3,6 +3,8 @@ pub mod audio;
 pub mod compatibility;
 pub mod device_reporter;
 pub mod display_layout;
+pub mod elevate;
+pub mod hosted_dhcp;
 pub mod hosted_network;
 pub mod networking;
 pub mod objc_exception;

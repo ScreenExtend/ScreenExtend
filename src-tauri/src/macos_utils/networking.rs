@@ -348,6 +348,107 @@ pub fn interface_ipv4(name: &str) -> Option<Ipv4Addr> {
     }
 }
 
+/// Every IPv4 address on every interface with its netmask, as `(interface, address, netmask)`.
+/// Used to keep the hosted network's subnet clear of anything this Mac already reaches.
+pub fn ipv4_networks() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut ifap: *mut ifaddrs = std::ptr::null_mut();
+        if getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut ifa = ifap;
+        while !ifa.is_null() {
+            let addr = (*ifa).ifa_addr;
+            let mask = (*ifa).ifa_netmask;
+            if !addr.is_null() && (*addr).sa_family as i32 == AF_INET {
+                let sin = addr as *const libc::sockaddr_in;
+                let ip = Ipv4Addr::from((*sin).sin_addr.s_addr.to_ne_bytes());
+                // a missing mask is a host route: treat it as /32
+                let netmask = if mask.is_null() {
+                    Ipv4Addr::BROADCAST
+                } else {
+                    let m = mask as *const libc::sockaddr_in;
+                    Ipv4Addr::from((*m).sin_addr.s_addr.to_ne_bytes())
+                };
+                let name = CStr::from_ptr((*ifa).ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((name, ip, netmask));
+            }
+            ifa = (*ifa).ifa_next;
+        }
+        freeifaddrs(ifap);
+    }
+    out
+}
+
+/// The interface a HostAP network is actually served on, when it is not the station interface.
+///
+/// On macOS 26 the AP lives on its own `apN` interface (`ap1` beside `en0`), which reads
+/// `status: inactive` until the AP comes up. On 10.15 there is no such interface and the AP takes
+/// over `en0` itself, so `None` here means "use the CoreWLAN interface's name".
+pub fn active_ap_interface() -> Option<String> {
+    let names: Vec<String> = unsafe {
+        let mut ifap: *mut ifaddrs = std::ptr::null_mut();
+        if getifaddrs(&mut ifap) != 0 {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut ifa = ifap;
+        while !ifa.is_null() {
+            let flags = (*ifa).ifa_flags as i32;
+            let name = CStr::from_ptr((*ifa).ifa_name)
+                .to_string_lossy()
+                .into_owned();
+            if is_ap_interface_name(&name)
+                && flags & (IFF_UP | IFF_RUNNING) == IFF_UP | IFF_RUNNING
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+            ifa = (*ifa).ifa_next;
+        }
+        freeifaddrs(ifap);
+        names
+    };
+    let sock = IoctlSocket::open()?;
+    names.into_iter().find(|name| {
+        sock.media_status(name)
+            .is_some_and(|s| s & (IFM_AVALID | IFM_ACTIVE) == (IFM_AVALID | IFM_ACTIVE))
+    })
+}
+
+/// The first `apN` interface that exists at all, active or not. `ap1` reads `UP,RUNNING` even
+/// with no AP, so only its media status tells it is in use; this is the fallback for a driver
+/// that does not report media on it.
+pub fn any_ap_interface() -> Option<String> {
+    let c = unsafe { libc::if_nameindex() };
+    if c.is_null() {
+        return None;
+    }
+    let mut found = None;
+    unsafe {
+        let mut entry = c;
+        while (*entry).if_index != 0 && !(*entry).if_name.is_null() {
+            let name = CStr::from_ptr((*entry).if_name).to_string_lossy();
+            if is_ap_interface_name(&name) {
+                found = Some(name.into_owned());
+                break;
+            }
+            entry = entry.add(1);
+        }
+        libc::if_freenameindex(c);
+    }
+    found
+}
+
+/// `ap` followed by a unit number: the BSD name the Wi-Fi driver gives its access-point interface.
+fn is_ap_interface_name(name: &str) -> bool {
+    name.strip_prefix("ap")
+        .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn hosted_network_name(app: &AppHandle) -> String {
     let stored_name = app
         .store(crate::data_dir::config_store())
@@ -630,6 +731,15 @@ mod tests {
         let before = [info(4, "Wi-Fi", &["192.168.1.20"])];
         let after = [info(4, "Wi-Fi", &["192.168.1.21"])];
         assert!(!same_topology(&before, &after));
+    }
+
+    #[test]
+    fn only_ap_and_a_unit_number_names_an_ap_interface() {
+        assert!(is_ap_interface_name("ap1"));
+        assert!(is_ap_interface_name("ap10"));
+        for name in ["ap", "en0", "awdl0", "apx1", "ap1a", "bridge0"] {
+            assert!(!is_ap_interface_name(name), "{name}");
+        }
     }
 
     #[test]

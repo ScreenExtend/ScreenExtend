@@ -41,6 +41,12 @@ const MIN_PASSWORD_LEN: usize = 8;
 
 const MODE_SETTLE_TIMEOUT: Duration = Duration::from_millis(2500);
 const DHCP_SETTLE_TIMEOUT: Duration = Duration::from_millis(6000);
+/// How long to give the OS to put an IPv4 on the AP interface by itself before asking for
+/// administrator rights to serve DHCP. macOS 26 never does; this only spares a prompt on a Mac
+/// that does, or one whose interface already holds an address from a setup that is still up.
+const OS_DHCP_GRACE: Duration = Duration::from_millis(1500);
+/// How long the `apN` interface may take to read active after `interfaceMode()` says HostAP.
+const AP_INTERFACE_TIMEOUT: Duration = Duration::from_millis(3000);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// How long an AP may stay up with nothing associated before saying so. Long enough for a person
@@ -368,6 +374,8 @@ fn send_start_ibss(
 
 fn stop_host_ap_mode() {
     WATCH_GENERATION.fetch_add(1, Ordering::Relaxed);
+    // no prompt: the root watchdog sees its marker go and takes the address and bootpd down
+    crate::macos_utils::hosted_dhcp::release();
     if let Some(interface) = wifi_interface() {
         if responds(&interface, sel_stop_host_ap()) {
             unsafe {
@@ -424,6 +432,73 @@ fn wait_for_ipv4(name: &str, previous: Option<Ipv4Addr>, timeout: Duration) -> O
     }
 }
 
+/// The BSD interface the AP is actually served on: macOS 26 brings HostAP up on its own `apN`
+/// interface beside the station's `en0`; 10.15 takes over the CoreWLAN interface itself. Waits
+/// briefly for an `apN` to read active, then falls back to `station`.
+fn resolve_ap_interface(station: Option<&str>) -> Option<String> {
+    use crate::macos_utils::networking::{active_ap_interface, any_ap_interface};
+    let deadline = Instant::now() + AP_INTERFACE_TIMEOUT;
+    loop {
+        if let Some(ap) = active_ap_interface() {
+            tprintln!("[hosted-network] the AP is served on {ap}");
+            return Some(ap);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    // an `apN` that exists but never read active: still the AP's interface on a Mac that has one
+    if let Some(ap) = any_ap_interface() {
+        tprintln!("[hosted-network] {ap} never read active; treating it as the AP interface");
+        return Some(ap);
+    }
+    if let Some(name) = station {
+        tprintln!("[hosted-network] this Mac has no apN interface; the AP is served on {name}");
+    }
+    station.map(str::to_string)
+}
+
+/// Ask for administrator rights and serve DHCP on `iface`. `Some(())` when it is serving and the
+/// caller should look for the address; `None` when it is not, already logged. A stop that lands
+/// while the prompt is up wins: its marker removal tears the new setup straight back down.
+fn serve_dhcp(app: &AppHandle, generation: u64, ssid: &str, iface: &str) -> Option<()> {
+    use crate::macos_utils::hosted_dhcp::{self, DhcpOutcome};
+    if WATCH_GENERATION.load(Ordering::Relaxed) != generation {
+        return None;
+    }
+    let outcome = hosted_dhcp::serve(app, iface);
+    if WATCH_GENERATION.load(Ordering::Relaxed) != generation {
+        hosted_dhcp::release();
+        return None;
+    }
+    match outcome {
+        DhcpOutcome::Serving { host } => {
+            tprintln!("[hosted-network] '{ssid}' now serves DHCP on {iface}; host address {host}");
+            Some(())
+        }
+        DhcpOutcome::Cancelled => {
+            teprintln!(
+                "[hosted-network] the administrator prompt was cancelled, so nothing serves DHCP \
+                 on '{ssid}'; the network stays up, but clients will associate and fail to get an \
+                 address. Stop and start the hosted network to be asked again"
+            );
+            None
+        }
+        DhcpOutcome::Skipped(why) => {
+            teprintln!("[hosted-network] not serving DHCP on '{ssid}': {why}");
+            None
+        }
+        DhcpOutcome::Failed(stderr) => {
+            teprintln!(
+                "[hosted-network] serving DHCP on {iface} failed: {stderr}. If Internet Sharing \
+                 is on, it owns the DHCP port; turn it off and restart the hosted network"
+            );
+            None
+        }
+    }
+}
+
 /// Finish the verification the command thread could not afford to wait for, then keep watching.
 ///
 /// First reports whether the host got a routable IPv4 on the AP interface, then notices an AP
@@ -437,9 +512,15 @@ fn watch_liveness(
     previous_ipv4: Option<Ipv4Addr>,
 ) {
     std::thread::spawn(move || {
-        let host_ipv4 = iface
-            .as_deref()
-            .and_then(|name| wait_for_ipv4(name, previous_ipv4, DHCP_SETTLE_TIMEOUT));
+        let ap_iface = resolve_ap_interface(iface.as_deref());
+        let host_ipv4 = ap_iface.as_deref().and_then(|name| {
+            // a Mac that serves its own leases (or one already set up) says so within a moment;
+            // anything slower is nobody, so ask for DHCP now rather than after the full settle
+            wait_for_ipv4(name, previous_ipv4, OS_DHCP_GRACE).or_else(|| {
+                serve_dhcp(&app, generation, &ssid, name)?;
+                wait_for_ipv4(name, previous_ipv4, DHCP_SETTLE_TIMEOUT)
+            })
+        });
         if WATCH_GENERATION.load(Ordering::Relaxed) != generation {
             return;
         }
@@ -509,6 +590,7 @@ fn watch_liveness(
             teprintln!(
                 "[hosted-network] '{ssid}' is no longer in AP mode: the OS or the radio dropped it"
             );
+            crate::macos_utils::hosted_dhcp::release();
             *status().lock_recover() = HostedNetworkStatus::default();
             if let Some(state) = app.try_state::<AppState>() {
                 *state.hosted_network_running.lock_recover() = false;
