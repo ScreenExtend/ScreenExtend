@@ -9,15 +9,10 @@ pub fn set_dpi_awareness() {
     crate::windows_utils::streamer::capture::set_dpi_awareness();
 }
 
+/// The highest pixel ratio a join renders at. macOS follows Windows here: the display plan
+/// (`display_plan::macos_display_plan`) turns any Windows ratio into a 1x or HiDPI mode.
 pub fn max_display_dpr() -> f64 {
-    #[cfg(target_os = "macos")]
-    {
-        2.0
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        4.0
-    }
+    crate::streamer::display_plan::WINDOWS_MAX_DPR
 }
 
 pub fn display_scale_steps() -> &'static [u32] {
@@ -25,10 +20,10 @@ pub fn display_scale_steps() -> &'static [u32] {
     {
         &crate::windows_utils::streamer::capture::DPI_PERCENT_VALUES
     }
+    // the steps a ratio snaps to are Windows's: macOS's own 1x/HiDPI choice is the plan's
     #[cfg(target_os = "macos")]
     {
-        const MACOS: &[u32] = &[100, 200];
-        MACOS
+        &crate::streamer::display_plan::WINDOWS_DPI_STEPS
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {

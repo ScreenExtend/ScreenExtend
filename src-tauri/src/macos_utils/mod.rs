@@ -374,14 +374,14 @@ pub fn set_device_override(
     // the desktop UI writes every field on every save, so what the edit costs the stream comes
     // from comparing the saved row with the submitted one (`ReconfigAction`, in `session.rs`).
     // No saved row means a device that is not connected, where a bump reaches zero sessions
-    let action = {
+    let (action, old_scale) = {
         let mut overrides = state.device_overrides.lock_recover();
-        let action = match overrides.get(&token) {
-            Some(old) => DeviceOverride::reconfig_action(old, &next),
-            None => ReconfigAction::Rebuild,
+        let (action, old_scale) = match overrides.get(&token) {
+            Some(old) => (DeviceOverride::reconfig_action(old, &next), old.scale),
+            None => (ReconfigAction::Rebuild, next.scale),
         };
         overrides.insert(token.clone(), next);
-        action
+        (action, old_scale)
     };
     // a save makes the refresh rate a setting, not the join's detection.
     // UNVERIFIED (not compiled): mirror of the Windows change.
@@ -400,25 +400,65 @@ pub fn set_device_override(
         ReconfigAction::Nothing => {
             tprintln!("device {token} settings saved; nothing the live stream reads has changed");
         }
-        // the extended desktop's DPI changes under a stream whose geometry is already correct
+        // Windows changes only the DPI here. On macOS the scale picks between 1x and HiDPI and
+        // can change the display's pixel size with it (the display plan), and a stream whose
+        // size moves has to be rebuilt at it: the capture and the encoder are sized at start
         ReconfigAction::ScaleLive => {
-            let sessions = state.sessions.clone();
-            let effective = ((next.dpr * next.scale as f64).round() as u32).clamp(
-                MIN_DISPLAY_SCALE,
-                crate::streamer::server::MAX_EFFECTIVE_SCALE,
-            );
-            tauri::async_runtime::spawn(async move {
-                let applied = crate::streamer::server::apply_scale_live_for_device(
-                    &sessions, &token, effective,
-                )
-                .await;
-                if applied == 0 {
-                    // no live display: the next join reads it back out of the override map
-                    tprintln!(
-                        "display scale for device {token} saved; no live display to apply it to"
-                    );
+            use crate::streamer::display_plan::{macos_display_plan, scale_change, ScaleChange};
+            let mut live: Vec<(String, u32)> = Vec::new();
+            let mut rebuild = false;
+            for join in session::joins_for_token(&state.sessions, &token) {
+                let Some(request) = session::display_request(&state.sessions, &join) else {
+                    continue;
+                };
+                // the ratio the join path uses: the device's own, or the sheet's when pinned
+                let dpr = crate::streamer::platform::snap_display_dpr(if next.native_dpr {
+                    request.device_dpr
+                } else {
+                    next.dpr
+                });
+                let before = macos_display_plan(request.css, dpr, old_scale);
+                let after = macos_display_plan(request.css, dpr, next.scale);
+                match scale_change(&before, &after) {
+                    ScaleChange::Rebuild => {
+                        tprintln!(
+                            "join {join}: scale {old_scale}% -> {}% moves the display from \
+                             {}x{} to {}x{} pixels; the stream is rebuilt at the new size",
+                            next.scale,
+                            before.pixels.0,
+                            before.pixels.1,
+                            after.pixels.0,
+                            after.pixels.1
+                        );
+                        rebuild = true;
+                    }
+                    ScaleChange::Live => live.push((join, after.scale_percent())),
+                    ScaleChange::Nothing => tprintln!(
+                        "join {join}: scale {}% keeps the display at {} {}x{} points; nothing \
+                         to apply",
+                        next.scale,
+                        if after.hidpi { "HiDPI" } else { "1x" },
+                        after.points.0,
+                        after.points.1
+                    ),
                 }
-            });
+            }
+            if rebuild {
+                let moved = session::bump_reconfig_epoch_for_device(&state.sessions, &token);
+                tprintln!(
+                    "device {token} changed its scale; {moved} live session(s) will renegotiate \
+                     in place at the new display size"
+                );
+            } else if !live.is_empty() {
+                let sessions = state.sessions.clone();
+                tauri::async_runtime::spawn(async move {
+                    for (join, percent) in live {
+                        crate::streamer::server::apply_scale_live(&sessions, &join, percent).await;
+                    }
+                });
+            } else {
+                tprintln!("display scale for device {token} saved; no live display changes");
+            }
         }
         // every tab this device has open, because the settings are the device's. The client
         // renegotiates on its own join id, so the display it is watching survives

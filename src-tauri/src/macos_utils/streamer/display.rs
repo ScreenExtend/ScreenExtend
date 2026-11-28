@@ -80,6 +80,24 @@ pub fn display_geometry(display: DisplayId) -> (u32, u32, u32) {
     (w, h, refresh)
 }
 
+/// Geometry in **pixels** (the current mode's pixel size; a HiDPI mode is twice its points),
+/// plus refresh. Falls back to the point size when the mode cannot be read.
+pub fn pixel_geometry(display: DisplayId) -> (u32, u32, u32) {
+    let (w, h, refresh) = display_geometry(display);
+    let pixels = unsafe {
+        CGDisplayCopyDisplayMode(display).map(|m| {
+            (
+                CGDisplayMode::pixel_width(Some(&m)) as u32,
+                CGDisplayMode::pixel_height(Some(&m)) as u32,
+            )
+        })
+    };
+    match pixels {
+        Some((pw, ph)) if pw > 0 && ph > 0 => (pw, ph, refresh),
+        _ => (w, h, refresh),
+    }
+}
+
 /// Global-space bounds of a display: (left, top, width, height), in points.
 pub fn display_bounds(display: DisplayId) -> (i32, i32, u32, u32) {
     let b = unsafe { CGDisplayBounds(display) };

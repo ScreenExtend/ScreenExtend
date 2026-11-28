@@ -2960,7 +2960,22 @@ pub fn start_on_monitor(cfg: &Config, device_name: &str) -> Result<SessionCaptur
     require_screen_recording()?;
     let display =
         display_by_name(device_name).with_context(|| format!("resolving display {device_name}"))?;
-    let (native_w, native_h, refresh) = display_geometry(display);
+    // the display's pixels, not its points: a HiDPI display captured at its point size streams
+    // half the resolution it renders, and loses it again on a flip at the same pixels
+    let (native_w, native_h, refresh) = display::pixel_geometry(display);
+    if let Some((w, h, _, hidpi)) =
+        crate::macos_utils::virtual_display::applied_backing(device_name)
+    {
+        let want = crate::macos_utils::virtual_display::display_pixels((w, h), hidpi);
+        if want != (native_w, native_h) {
+            teprintln!(
+                "[capture] display {device_name} is at {native_w}x{native_h} pixels, not the \
+                 {}x{} it was set to; capturing what it is at",
+                want.0,
+                want.1
+            );
+        }
+    }
     let mut enc = live_encoder_config(native_w, native_h, refresh, cfg);
     // encode on the GPU that drives this display, so the captured IOSurface need not migrate first
     enc.gpu_registry_id = display::metal_registry_id(display);
@@ -3174,8 +3189,6 @@ fn make_synthetic_bgra(w: usize, h: usize, tick: usize) -> Option<CFRetained<CVP
 
 use crate::macos_utils::virtual_display::reconfigure_display;
 
-const HIDPI_THRESHOLD_PERCENT: u32 = 150;
-
 fn select_display(monitor: u32) -> Result<DisplayId> {
     display::select_display(monitor).context("no active display to capture")
 }
@@ -3193,8 +3206,12 @@ pub fn monitor_device_names() -> Vec<String> {
     display::device_names()
 }
 
+/// In **pixels**, the unit the session records a display's size in and the stream is encoded at:
+/// a HiDPI display reports half of it in points.
 pub fn monitor_dimensions(device_name: &str) -> Option<(u32, u32)> {
-    display::dimensions_by_name(device_name)
+    let id = display::display_by_name(device_name)?;
+    let (w, h, _) = display::pixel_geometry(id);
+    Some((w, h))
 }
 
 pub fn monitor_rect(device_name: &str) -> Option<(i32, i32, u32, u32)> {
@@ -3262,6 +3279,27 @@ pub fn set_display_mode(
     Ok(refresh)
 }
 
+/// [`set_display_mode`] with the HiDPI flag the join's plan chose, in one reconfiguration: a
+/// geometry change at the old flag followed by a separate flip passes through a mode neither
+/// asked for, and a capture opening in between reads that size.
+pub fn set_display_mode_with_hidpi(
+    device_name: &str,
+    width: u32,
+    height: u32,
+    refresh: u32,
+    portrait: bool,
+    hidpi: bool,
+) -> Result<u32> {
+    let (w, h) = if portrait {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    reconfigure_display(device_name, w, h, refresh, hidpi as u32)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(refresh)
+}
+
 pub fn set_display_orientation(device_name: &str, portrait: bool) -> Result<()> {
     let (w, h, refresh, hidpi) = backing_dims(device_name)?;
     let is_portrait_now = h > w;
@@ -3272,8 +3310,9 @@ pub fn set_display_orientation(device_name: &str, portrait: bool) -> Result<()> 
 }
 
 /// Returns the scale actually in effect. macOS HiDPI is a binary flag rather than a ladder, so
-/// the answer is only ever 100 or 200, which is what `platform::snap_display_dpr` already clamps
-/// a requested ratio to there.
+/// a scale here is the display plan's flag in the session's units (`DisplayPlan::scale_percent`:
+/// 200 is HiDPI, 100 is 1x), never a raw `DPR x scale`: whether a display runs HiDPI depends on
+/// its size as well, and only `display_plan::macos_display_plan` knows that.
 pub fn set_display_scale(device_name: &str, percent: u32) -> Result<u32> {
     let hidpi = hidpi_for_scale(percent);
     crate::macos_utils::virtual_display::set_display_hidpi(device_name, hidpi)
@@ -3281,13 +3320,9 @@ pub fn set_display_scale(device_name: &str, percent: u32) -> Result<u32> {
     Ok(if hidpi == 1 { 200 } else { 100 })
 }
 
-/// The HiDPI flag a display scale (percent) is written as.
+/// The HiDPI flag a recorded display scale stands for (see [`set_display_scale`]).
 pub fn hidpi_for_scale(percent: u32) -> u32 {
-    if percent >= HIDPI_THRESHOLD_PERCENT {
-        1
-    } else {
-        0
-    }
+    crate::streamer::display_plan::hidpi_for_percent(percent) as u32
 }
 
 pub fn set_display_topology_extend() -> bool {

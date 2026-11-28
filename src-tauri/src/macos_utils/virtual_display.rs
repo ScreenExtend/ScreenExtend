@@ -17,6 +17,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSString};
 
+use crate::streamer::display_plan;
 use crate::streamer::session::{SharedVirtualDisplay, VirtualDisplayController};
 
 extern "C" {
@@ -198,39 +199,35 @@ impl AppliedSettings {
 /// `CGDisplaySetDisplayMode` answers CGError 1001 and the display stays at 1x at the full backing
 /// size. Measured on macOS 26.7.1 (M1-class): a short side of 512 or 520 points was refused, 528,
 /// 536, 540, 576 and 600 were accepted, portrait and landscape alike. Neither the declared
-/// physical size (`setSizeInMillimeters`) nor a fresh display identity changed the outcome.
-pub(crate) const MIN_HIDPI_POINTS: u32 = 528;
+/// physical size (`setSizeInMillimeters`) nor a fresh display identity changed the outcome. 1x
+/// has a floor of its own ([`display_plan::MIN_1X_SHORT`] x [`display_plan::MIN_1X_LONG`]).
+pub(crate) use crate::streamer::display_plan::MIN_HIDPI_POINTS;
 
 /// The size, in points, a display with this backing request runs at.
 ///
-/// At 1x that is the backing size. At HiDPI it is half of it, unless the short side would fall
-/// below [`MIN_HIDPI_POINTS`]: then both sides grow by the same factor until the short side is
-/// exactly that, so the display stays Retina and keeps the client's aspect ratio (a phone asking
-/// for 428x926 points gets 528x1142). The capture reads the display's real size, so the client
-/// receives that larger picture and scales it to its screen.
+/// At 1x that is the backing size, grown uniformly to macOS's 1x floor (a short side of 450 and
+/// a long side of 800 points) when it is below it: a smaller 1x mode is refused and macOS falls
+/// back to whatever larger mode it has. At HiDPI it is half of it, unless the short side would
+/// fall below [`MIN_HIDPI_POINTS`]: then both sides grow by the same factor until the short side
+/// is exactly that, so the display stays Retina and keeps the client's aspect ratio (a phone
+/// asking for 428x926 points gets 528x1142). A join asks for a size that is already a valid mode
+/// ([`display_plan::macos_display_plan`]), so for it this is the identity.
 ///
-/// The one place this rule lives: creation, the registered mode list, a reconfigure, the settle
-/// checks and the device sheet's preview all go through it.
+/// The one place this rule lives: creation, the registered mode list, a reconfigure and the
+/// settle checks all go through it.
 pub(crate) fn display_points(backing: (u32, u32), hidpi: u32) -> (u32, u32) {
-    let (width, height) = to_logical(backing, hidpi);
-    if hidpi != 1 {
-        return (width, height);
-    }
-    let short = width.min(height);
-    if short == 0 || short >= MIN_HIDPI_POINTS {
-        return (width, height);
-    }
-    let floor = MIN_HIDPI_POINTS;
-    // nearest even value, never below the floor
-    let grow = |v: u32| {
-        let scaled = v as f64 * floor as f64 / short as f64;
-        (((scaled / 2.0).round() as u32) * 2).max(floor)
-    };
-    if width <= height {
-        (floor, grow(height))
+    if hidpi == 1 {
+        display_plan::points_2x(backing)
     } else {
-        (grow(width), floor)
+        display_plan::points_1x(backing)
     }
+}
+
+/// The pixels a display with this backing request renders: its points, doubled at HiDPI.
+pub(crate) fn display_pixels(backing: (u32, u32), hidpi: u32) -> (u32, u32) {
+    let (w, h) = display_points(backing, hidpi);
+    let f = if hidpi == 1 { 2 } else { 1 };
+    (w * f, h * f)
 }
 
 pub(crate) fn to_logical((width, height): (u32, u32), hidpi: u32) -> (u32, u32) {
@@ -241,24 +238,32 @@ pub(crate) fn to_logical((width, height): (u32, u32), hidpi: u32) -> (u32, u32) 
     }
 }
 
-/// What a log line adds when [`display_points`] grew a HiDPI request to the floor.
+/// What a log line adds when [`display_points`] grew a request to macOS's floor.
 fn floor_note(backing: (u32, u32), hidpi: u32) -> String {
     let asked = to_logical(backing, hidpi);
     let runs = display_points(backing, hidpi);
     if asked == runs {
-        String::new()
-    } else {
-        format!(
-            "; {}x{} points is below macOS's {MIN_HIDPI_POINTS}-point HiDPI floor, so it runs at \
-             {}x{} points ({}x{} backing)",
-            asked.0,
-            asked.1,
-            runs.0,
-            runs.1,
-            runs.0 * 2,
-            runs.1 * 2
-        )
+        return String::new();
     }
+    let factor = if hidpi == 1 { 2 } else { 1 };
+    format!(
+        "; {}x{} points is below macOS's {} floor, so it runs at {}x{} points ({}x{} backing)",
+        asked.0,
+        asked.1,
+        if hidpi == 1 {
+            format!("{MIN_HIDPI_POINTS}-point HiDPI")
+        } else {
+            format!(
+                "{}x{}-point 1x",
+                display_plan::MIN_1X_SHORT,
+                display_plan::MIN_1X_LONG
+            )
+        },
+        runs.0,
+        runs.1,
+        runs.0 * factor,
+        runs.1 * factor
+    )
 }
 
 /// The mode list to register at `applySettings:` time, in points (see [`display_points`]).
@@ -1867,7 +1872,8 @@ impl MacosVirtualDisplay {
     }
 }
 
-/// The DPR the join asked for, recovered from the ladder.
+/// The DPR the caller asked for, recovered from the ladder: only for a create with no plan (the
+/// bench and the hardware tests); a join passes the plan's flag (`create_display_planned`).
 ///
 /// `extra_modes` is `dpr_mode_ladder(css_w, css_h)` (the client's CSS size multiplied by every
 /// ratio in `platform::display_dpr_ladder()`, sorted), so its smallest entry is the 1x size and
@@ -2085,12 +2091,29 @@ impl VirtualDisplayController for MacosVirtualDisplay {
         refresh_rate: u32,
         extra_modes: &[(u32, u32)],
     ) -> Result<u32, String> {
+        self.create_display_planned(name, width, height, refresh_rate, extra_modes, None)
+    }
+
+    /// `hidpi` is the join's plan (`display_plan::macos_display_plan`); `None` (the bench, the
+    /// hardware tests) recovers it from the ladder as before.
+    fn create_display_planned(
+        &self,
+        name: String,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        extra_modes: &[(u32, u32)],
+        hidpi: Option<bool>,
+    ) -> Result<u32, String> {
         let refresh = if refresh_rate == 0 {
             60.0
         } else {
             refresh_rate as f64
         };
-        let hidpi = hidpi_from_ladder(width, extra_modes);
+        let hidpi = match hidpi {
+            Some(on) => on as u32,
+            None => hidpi_from_ladder(width, extra_modes),
+        };
         // screens guard: snapshot before our display exists
         let screens = foreign_screens();
 
@@ -3212,10 +3235,15 @@ mod tests {
     }
 
     #[test]
-    fn a_1x_display_is_never_grown() {
-        assert_eq!(display_points((428, 926), 0), (428, 926));
+    fn a_1x_display_is_grown_only_to_the_1x_floor() {
+        // 428x926 at 1x was refused on hardware (macOS fell back to 856x1852); 450x974 ran
+        assert_eq!(display_points((428, 926), 0), (450, 974));
         assert_eq!(display_points((856, 1852), 0), (856, 1852));
-        assert_eq!(display_points((300, 200), 0), (300, 200));
+        assert_eq!(display_points((640, 480), 0), (800, 600));
+        assert_eq!(display_points((900, 450), 0), (900, 450));
+        assert!(floor_note((428, 926), 0).contains("450x974 points"));
+        assert_eq!(display_pixels((856, 1852), 1), (1056, 2284));
+        assert_eq!(display_pixels((1284, 2778), 1), (1284, 2778));
     }
 
     #[test]

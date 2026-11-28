@@ -3,6 +3,7 @@ pub mod bitrate;
 pub mod cloud;
 pub mod config;
 pub mod congestion;
+pub mod display_plan;
 pub mod input;
 pub mod keyframe;
 pub mod liveness;

@@ -103,6 +103,9 @@ pub enum ReconfigAction {
     Nothing,
     /// Display scale alone. The extended desktop's DPI changes under a stream whose geometry is
     /// already right, so the host applies it to the live display and the client is told nothing.
+    /// On macOS a scale can also change the display's pixel size (1x and HiDPI have floors of
+    /// their own; see `display_plan`), and `set_device_override` there turns this into a rebuild
+    /// when it does.
     ScaleLive,
     /// Classes (d) and the rest of (e): geometry, refresh rate, DPR, the encoder's input scale
     /// and its quality target. These are fixed when the encoder session is built, so the pipeline
@@ -527,6 +530,9 @@ pub struct DeviceSessionState {
     pub relay_client: Option<String>,
     pub device_name: String,
     pub screen_size: String,
+    /// What the client's last offer asked for, kept so a settings edit can work out what the
+    /// display becomes without an offer (macOS: whether a scale edit moves the pixel size).
+    pub display_request: Option<DisplayRequest>,
     pub reconfig_epoch: u64,
     pub kick_epoch: u64,
     pub session_seq: u64,
@@ -719,6 +725,26 @@ pub fn set_session_labels(sessions: &SharedSessions, join: &str, name: &str, scr
     let entry = map.entry(join.to_string()).or_default();
     entry.device_name = name.to_string();
     entry.screen_size = screen_size.to_string();
+}
+
+/// A client's screen as its offer described it: the CSS size and the ratio the device reports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayRequest {
+    pub css: (u32, u32),
+    pub device_dpr: f64,
+}
+
+pub fn set_display_request(sessions: &SharedSessions, join: &str, request: DisplayRequest) {
+    if let Some(state) = sessions.lock_recover().get_mut(join) {
+        state.display_request = Some(request);
+    }
+}
+
+pub fn display_request(sessions: &SharedSessions, join: &str) -> Option<DisplayRequest> {
+    sessions
+        .lock_recover()
+        .get(join)
+        .and_then(|s| s.display_request)
 }
 
 /// Refresh the address label after a request from a session that is already open.
@@ -1414,6 +1440,21 @@ pub trait VirtualDisplayController: Send + Sync + std::fmt::Debug {
     ) -> Result<u32, String> {
         let _ = extra_modes;
         self.create_display(name, width, height, refresh_rate)
+    }
+
+    /// The same, with the HiDPI flag decided by the caller (macOS: the join's display plan).
+    /// A backend with no such flag ignores it.
+    fn create_display_planned(
+        &self,
+        name: String,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        extra_modes: &[(u32, u32)],
+        hidpi: Option<bool>,
+    ) -> Result<u32, String> {
+        let _ = hidpi;
+        self.create_display_with_modes(name, width, height, refresh_rate, extra_modes)
     }
 
     fn display_device_name(&self, id: u32) -> Option<String> {

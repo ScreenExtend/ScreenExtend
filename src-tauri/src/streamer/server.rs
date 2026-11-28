@@ -1639,6 +1639,16 @@ async fn start_session(
             req.device_name.trim(),
             &format!("{}x{}", req.width, req.height),
         );
+        // macOS works out from it what a later scale edit does to the display
+        #[cfg(target_os = "macos")]
+        session::set_display_request(
+            s,
+            &join_id,
+            session::DisplayRequest {
+                css: (req.width, req.height),
+                device_dpr: if req.dpr.is_finite() { req.dpr } else { 1.0 },
+            },
+        );
     }
     let locality = state.locality_for_origin(origin);
     let client = state
@@ -1752,7 +1762,45 @@ async fn start_session(
             .map(|o| o.dpr)
             .unwrap_or(native_dpr),
     );
+    let base_scale = device_settings
+        .map(|o| o.scale.clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE))
+        .unwrap_or(100);
+    // macOS has only 1x and HiDPI, each with a smallest usable mode: the plan is the mode closest
+    // to what Windows makes of the same ratio and scale, and the display is exactly that
+    #[cfg(target_os = "macos")]
+    let plan =
+        crate::streamer::display_plan::macos_display_plan((req.width, req.height), dpr, base_scale);
+    #[cfg(target_os = "macos")]
+    let (width, height) = plan.pixels;
+    #[cfg(target_os = "macos")]
+    tprintln!(
+        "display plan for {}x{} CSS at {dpr}x, scale {base_scale}%: Windows would run {}x{} pixels \
+         at {}% ({}x{} points); macOS runs {} at {}x{} points, {}x{} pixels{}",
+        req.width,
+        req.height,
+        plan.windows_pixels.0,
+        plan.windows_pixels.1,
+        plan.windows_percent,
+        plan.windows_points.0,
+        plan.windows_points.1,
+        if plan.hidpi { "HiDPI" } else { "1x" },
+        plan.points.0,
+        plan.points.1,
+        plan.pixels.0,
+        plan.pixels.1,
+        if plan.matches_windows() {
+            " (exactly Windows)"
+        } else {
+            ""
+        }
+    );
+    #[cfg(target_os = "macos")]
+    let join_hidpi = Some(plan.hidpi);
+    #[cfg(not(target_os = "macos"))]
+    let join_hidpi: Option<bool> = None;
+    #[cfg(not(target_os = "macos"))]
     let width = display_backing(req.width, dpr);
+    #[cfg(not(target_os = "macos"))]
     let height = display_backing(req.height, dpr);
     let stream_fps = if cfg.max_fps == 0 {
         60
@@ -1847,9 +1895,10 @@ async fn start_session(
         }
     }
 
-    let base_scale = device_settings
-        .map(|o| o.scale.clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE))
-        .unwrap_or(100);
+    // macOS records the plan's 1x/HiDPI as 100/200, what `set_display_scale` writes and reports
+    #[cfg(target_os = "macos")]
+    let scale = plan.scale_percent();
+    #[cfg(not(target_os = "macos"))]
     let scale = effective_display_scale(dpr, base_scale);
 
     let desired = session::LiveDisplay {
@@ -1918,7 +1967,9 @@ async fn start_session(
                     let name = prev.device_name.clone();
                     let write = target.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        pipeline::set_display_mode_owned(&write, width, height, refresh, swap_axes)
+                        set_display_mode_planned(
+                            &write, width, height, refresh, swap_axes, join_hidpi,
+                        )
                     })
                     .await;
                     match res {
@@ -1978,6 +2029,14 @@ async fn start_session(
                 )
             }
             None => {
+                // macOS: the largest plan this client can reach, so the display never has to be
+                // made again to grow (its `maxPixels` are fixed at creation)
+                #[cfg(target_os = "macos")]
+                let extra_modes = vec![crate::streamer::display_plan::max_reachable_pixels(
+                    (req.width, req.height),
+                    native_dpr.max(dpr).max(3.0),
+                )];
+                #[cfg(not(target_os = "macos"))]
                 let extra_modes = dpr_mode_ladder(req.width, req.height);
                 let (display_id, device_name, device_path, topology_reset) =
                     create_display_correlated(
@@ -1985,6 +2044,7 @@ async fn start_session(
                         display_name,
                         (width, height, refresh),
                         extra_modes,
+                        join_hidpi,
                         DISPLAY_LOCKED_BOUND,
                         pipeline::claim_display_identity,
                     )
@@ -2028,7 +2088,9 @@ async fn start_session(
                 if !already_at_size {
                     let write = fresh.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        pipeline::set_display_mode_owned(&write, width, height, refresh, swap_axes)
+                        set_display_mode_planned(
+                            &write, width, height, refresh, swap_axes, join_hidpi,
+                        )
                     })
                     .await;
                     match res {
@@ -2160,7 +2222,12 @@ async fn start_session(
         // first and the capture resolves its monitor afterwards.
         #[cfg(windows)]
         let writes_first = crate::windows_utils::streamer::tune::on("capture_after_display_writes");
-        #[cfg(not(windows))]
+        // macOS: a HiDPI flip passes through the 1x mode of the same points, and a capture that
+        // opens meanwhile reads that size; the plan has usually set the flag already, so this
+        // write is normally a no-op
+        #[cfg(target_os = "macos")]
+        let writes_first = true;
+        #[cfg(not(any(windows, target_os = "macos")))]
         let writes_first = false;
         let mut landed_first = None;
         if writes_first && deferred_scale.is_some() && !still_current() {
@@ -3344,6 +3411,7 @@ async fn create_display_correlated(
     display_name: String,
     mode: (u32, u32, u32),
     extra_modes: Vec<(u32, u32)>,
+    hidpi: Option<bool>,
     bound: std::time::Duration,
     identify: fn(&str, &[String]) -> Option<String>,
 ) -> Result<Correlated> {
@@ -3356,8 +3424,16 @@ async fn create_display_correlated(
     let (tx, mut rx) = oneshot::channel::<Result<Correlated>>();
     let worker = client.clone();
     tokio::spawn(async move {
-        let (made, guard) =
-            create_and_identify(&worker, display_name, mode, extra_modes, identify, guard).await;
+        let (made, guard) = create_and_identify(
+            &worker,
+            display_name,
+            mode,
+            extra_modes,
+            hidpi,
+            identify,
+            guard,
+        )
+        .await;
         if let Err(Ok(late)) = tx.send(made) {
             teprintln!(
                 "virtual display id={} finished after its join gave up; removing it",
@@ -3408,6 +3484,7 @@ async fn create_and_identify(
     display_name: String,
     (width, height, refresh): (u32, u32, u32),
     extra_modes: Vec<(u32, u32)>,
+    hidpi: Option<bool>,
     identify: fn(&str, &[String]) -> Option<String>,
     guard: CorrelationGuard,
 ) -> (Result<Correlated>, Option<CorrelationGuard>) {
@@ -3426,12 +3503,13 @@ async fn create_and_identify(
             let display_id = {
                 let client = client.clone();
                 tokio::task::spawn_blocking(move || {
-                    client.create_display_with_modes(
+                    client.create_display_planned(
                         display_name,
                         width,
                         height,
                         refresh,
                         &extra_modes,
+                        hidpi,
                     )
                 })
                 .await
@@ -3541,6 +3619,31 @@ fn dpr_mode_ladder(css_w: u32, css_h: u32) -> Vec<(u32, u32)> {
     modes.sort_unstable();
     modes.dedup();
     modes
+}
+
+/// Set a display's mode for a join. `hidpi` is the macOS plan's flag, set in the same
+/// reconfiguration; elsewhere (and `None`) this is `set_display_mode_owned`.
+fn set_display_mode_planned(
+    target: &session::DisplayTarget,
+    width: u32,
+    height: u32,
+    refresh: u32,
+    swap_axes: bool,
+    hidpi: Option<bool>,
+) -> Result<u32> {
+    #[cfg(target_os = "macos")]
+    if let Some(on) = hidpi {
+        return crate::macos_utils::streamer::pipeline::set_display_mode_with_hidpi(
+            &target.device_name,
+            width,
+            height,
+            refresh,
+            swap_axes,
+            on,
+        );
+    }
+    let _ = hidpi;
+    pipeline::set_display_mode_owned(target, width, height, refresh, swap_axes)
 }
 
 /// Requested geometry expressed the way the OS reports it back: a portrait-rotated display
@@ -5165,6 +5268,7 @@ mod tests {
             "late".into(),
             (1280, 720, 60),
             Vec::new(),
+            None,
             std::time::Duration::from_millis(100),
             found_it,
         )
@@ -5197,6 +5301,7 @@ mod tests {
             "prompt".into(),
             (1280, 720, 60),
             Vec::new(),
+            None,
             std::time::Duration::from_secs(10),
             found_it,
         )
