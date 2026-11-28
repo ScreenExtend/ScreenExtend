@@ -220,9 +220,6 @@ async setDeviceAudioOutput(device: string, deviceId: string) : Promise<void> {
 async getDeviceAudioOutputs(device: string) : Promise<AudioOutputsReport> {
     return await TAURI_INVOKE("get_device_audio_outputs", { device });
 },
-async getDeviceDisplayFloor(device: string, dpr: number, scale: number, portrait: boolean) : Promise<DisplayFloor> {
-    return await TAURI_INVOKE("get_device_display_floor", { device, dpr, scale, portrait });
-},
 async removeDeviceOverride(device: string) : Promise<void> {
     await TAURI_INVOKE("remove_device_override", { device });
 },
@@ -537,25 +534,6 @@ threshold_threads: number;
  * One line for the log and `doctor`.
  */
 detail: string }
-/**
- * Whether the display a device's settings produce is larger than they ask for, because macOS
- * will not run a HiDPI display below a minimum size (`MIN_HIDPI_POINTS` in
- * `macos_utils::virtual_display`). Sizes are in points, in the display's orientation. Never
- * `capped` on Windows or Linux, or for a device with no live session.
- */
-export type DisplayFloor = { capped: boolean; 
-/**
- * The size the settings ask for.
- */
-requestedWidth: number; requestedHeight: number; 
-/**
- * The size the display runs at.
- */
-width: number; height: number; 
-/**
- * The smallest short side macOS accepts at HiDPI. 0 where there is no such floor.
- */
-minPoints: number }
 export type DisplayLayout = { displays: ArrangedDisplay[]; 
 /**
  * "pixels" on Windows, "points" on macOS.

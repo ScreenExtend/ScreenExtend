@@ -704,75 +704,6 @@ pub fn get_device_audio_outputs(
     }
 }
 
-/// What the display for these device-sheet choices will run at, against what they ask for.
-///
-/// A preview rather than a reading of the live display: it is asked while the user moves the
-/// sliders and right after a save, before the change has reached the display. It goes through the
-/// same steps as a join (`snap_display_dpr`, `display_backing`, `effective_display_scale`,
-/// `hidpi_for_scale`) and the same floor (`display_points`), so it agrees with what the display
-/// does. `css` is the client's screen in CSS pixels, either orientation.
-pub(crate) fn display_floor_for(
-    css: (u32, u32),
-    dpr: f64,
-    base_scale: u32,
-    portrait: bool,
-) -> crate::DisplayFloor {
-    use crate::streamer::server::{
-        display_backing, effective_display_scale, MAX_DISPLAY_SCALE, MIN_DISPLAY_SCALE,
-    };
-    let dpr = crate::streamer::platform::snap_display_dpr(dpr);
-    let base_scale = base_scale.clamp(MIN_DISPLAY_SCALE, MAX_DISPLAY_SCALE);
-    let hidpi = streamer::pipeline::hidpi_for_scale(effective_display_scale(dpr, base_scale));
-    let (short, long) = (css.0.min(css.1), css.0.max(css.1));
-    let backing = (display_backing(short, dpr), display_backing(long, dpr));
-    let asked = virtual_display::to_logical(backing, hidpi);
-    let runs = virtual_display::display_points(backing, hidpi);
-    let oriented = |(s, l): (u32, u32)| if portrait { (s, l) } else { (l, s) };
-    let (asked, runs) = (oriented(asked), oriented(runs));
-    crate::DisplayFloor {
-        capped: asked != runs,
-        requested_width: asked.0,
-        requested_height: asked.1,
-        width: runs.0,
-        height: runs.1,
-        min_points: virtual_display::MIN_HIDPI_POINTS,
-    }
-}
-
-/// `"428x926"` -> `(428, 926)`.
-fn parse_screen_size(s: &str) -> Option<(u32, u32)> {
-    let (w, h) = s.trim().split_once('x')?;
-    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-    (w > 0 && h > 0).then_some((w, h))
-}
-
-/// Whether the device sheet's choices (`dpr`, `scale` in percent, the orientation) would give
-/// this device's display a larger size than they ask for. Read from the screen size its live join
-/// reported; a device that is not connected reports nothing capped.
-#[tauri::command]
-#[specta::specta]
-pub fn get_device_display_floor(
-    state: State<'_, AppState>,
-    device: String,
-    dpr: f64,
-    scale: u32,
-    portrait: bool,
-) -> crate::DisplayFloor {
-    let Some(token) = resolve_device(&state, &device) else {
-        return Default::default();
-    };
-    // the AirPlay tier negotiates its own modes and is not subject to this rule
-    if virtual_display::probe_display_backend() != virtual_display::DisplayBackend::CgVirtualDisplay
-    {
-        return Default::default();
-    }
-    session::screen_size_for_token(&state.sessions, &token)
-        .as_deref()
-        .and_then(parse_screen_size)
-        .map(|css| display_floor_for(css, dpr, scale, portrait))
-        .unwrap_or_default()
-}
-
 #[tauri::command]
 #[specta::specta]
 pub fn remove_device_override(state: State<'_, AppState>, device: String) {
@@ -1302,40 +1233,6 @@ pub fn sync_streamers(state: &AppState) {
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
-
-    #[test]
-    fn a_phone_at_retina_is_previewed_at_the_hidpi_floor() {
-        let floor = display_floor_for((428, 926), 2.0, 100, true);
-        assert!(floor.capped);
-        assert_eq!((floor.requested_width, floor.requested_height), (428, 926));
-        assert_eq!((floor.width, floor.height), (528, 1142));
-        assert_eq!(floor.min_points, virtual_display::MIN_HIDPI_POINTS);
-        // held sideways, the same sizes transposed; the reported screen's own orientation is
-        // irrelevant
-        let sideways = display_floor_for((428, 926), 2.0, 100, false);
-        assert_eq!((sideways.width, sideways.height), (1142, 528));
-        assert_eq!(display_floor_for((926, 428), 2.0, 100, true), floor);
-    }
-
-    #[test]
-    fn a_1x_choice_or_a_large_screen_is_not_capped() {
-        // dpr 2 at 50 % is a 1x display
-        assert!(!display_floor_for((428, 926), 2.0, 50, true).capped);
-        // dpr 1 at 100 %
-        let flat = display_floor_for((428, 926), 1.0, 100, true);
-        assert!(!flat.capped);
-        assert_eq!((flat.width, flat.height), (428, 926));
-        // a tablet is above the floor at retina
-        assert!(!display_floor_for((834, 1194), 2.0, 100, true).capped);
-    }
-
-    #[test]
-    fn a_screen_size_label_parses_only_when_well_formed() {
-        assert_eq!(parse_screen_size("428x926"), Some((428, 926)));
-        assert_eq!(parse_screen_size(""), None);
-        assert_eq!(parse_screen_size("0x926"), None);
-        assert_eq!(parse_screen_size("428 by 926"), None);
-    }
 
     #[test]
     fn only_reachable_ipv6_addresses_are_served() {

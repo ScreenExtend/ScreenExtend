@@ -716,19 +716,6 @@ pub fn set_device_audio_output(state: State<'_, AppState>, device: String, devic
     session::set_device_audio_sink(&state.audio_sinks, &token, sel);
 }
 
-/// macOS-only: Windows has no minimum size for a HiDPI display, so nothing is ever capped.
-#[tauri::command]
-#[specta::specta]
-pub fn get_device_display_floor(
-    _state: State<'_, AppState>,
-    _device: String,
-    _dpr: f64,
-    _scale: u32,
-    _portrait: bool,
-) -> crate::DisplayFloor {
-    crate::DisplayFloor::default()
-}
-
 #[tauri::command]
 #[specta::specta]
 pub fn get_device_audio_outputs(

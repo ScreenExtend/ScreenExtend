@@ -406,26 +406,6 @@ pub struct DriverRestartOutcome {
     pub commit_mb_after: Option<u32>,
 }
 
-/// Whether the display a device's settings produce is larger than they ask for, because macOS
-/// will not run a HiDPI display below a minimum size (`MIN_HIDPI_POINTS` in
-/// `macos_utils::virtual_display`). Sizes are in points, in the display's orientation. Never
-/// `capped` on Windows or Linux, or for a device with no live session.
-#[derive(
-    serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq, specta::Type,
-)]
-#[serde(rename_all = "camelCase")]
-pub struct DisplayFloor {
-    pub capped: bool,
-    /// The size the settings ask for.
-    pub requested_width: u32,
-    pub requested_height: u32,
-    /// The size the display runs at.
-    pub width: u32,
-    pub height: u32,
-    /// The smallest short side macOS accepts at HiDPI. 0 where there is no such floor.
-    pub min_points: u32,
-}
-
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, specta::Type)]
 pub struct DisplayCapacity {
     pub max: Option<u32>,
@@ -1149,7 +1129,6 @@ pub fn run() {
             disconnect_session,
             set_device_audio_output,
             get_device_audio_outputs,
-            get_device_display_floor,
             remove_device_override,
             set_device_banned,
             set_device_approved,
