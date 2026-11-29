@@ -51,6 +51,12 @@ const LEGACY_LATE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long a stopped hotspot may take to read as off before the stop is called failed.
 const HOTSPOT_STOP_SETTLE: Duration = Duration::from_millis(1000);
+/// How long a hotspot our failed start left on (or in transition) gets to reach Off before the
+/// Wi-Fi Direct tier, which it would otherwise block.
+const FAILED_START_STOP_SETTLE: Duration = Duration::from_secs(5);
+/// Between configuring the auto-band retry and starting it. Without it a laptop that refused a
+/// pinned 5 GHz start refused auto too (`WiFiDeviceOff`); with it the same start came up.
+const AUTO_RETRY_SETTLE: Duration = Duration::from_secs(2);
 
 /// 802.11 requires a WPA2 passphrase of 8..=63 ASCII characters.
 const MIN_PASSPHRASE: usize = 8;
@@ -552,9 +558,11 @@ fn worth_retrying(status: TetheringOperationStatus, auto_fallback: bool) -> bool
         && !(auto_fallback && status == TetheringOperationStatus::BandInterference)
 }
 
-/// After a pinned band failed, one more start with the band on auto, unless the radio itself is
-/// the problem. Auto is what the Wi-Fi Direct tier below would get anyway, with no band control
-/// at all, so this never lands on anything worse than leaving the tier did.
+/// After a pinned band failed, one more start with the band on auto, unless the radio is
+/// restricted. `WiFiDeviceOff` is retried: some adapters report it for a band they claim to
+/// support (an Intel AC 3165 on Windows 10 refuses a pinned 5 GHz hotspot that way and starts
+/// on auto). Auto is what the Wi-Fi Direct tier below would get anyway, so this never lands on
+/// anything worse than leaving the tier did.
 fn fall_back_to_auto(
     enabled: bool,
     band: TetheringWiFiBand,
@@ -563,10 +571,7 @@ fn fall_back_to_auto(
     enabled
         && band != TetheringWiFiBand::Auto
         && !started_ok(last)
-        && !matches!(
-            last,
-            TetheringOperationStatus::WiFiDeviceOff | TetheringOperationStatus::RadioRestriction
-        )
+        && last != TetheringOperationStatus::RadioRestriction
 }
 
 fn start_once(
@@ -641,10 +646,19 @@ fn configure_and_start(
             band_name(band),
             operation_status_name(last)
         );
+        // what starts on a machine that refused both: a stopped radio, a configuration read
+        // afresh, and a pause before the start
+        if !stop_and_wait_off(manager, FAILED_START_STOP_SETTLE) {
+            tprintln!("[hosted-network] the hotspot did not read Off before the auto-band retry");
+        }
+        let config = manager.GetCurrentAccessPointConfiguration()?;
+        config.SetSsid(&HSTRING::from(name))?;
+        config.SetPassphrase(&HSTRING::from(password))?;
         config.SetBand(TetheringWiFiBand::Auto)?;
         manager
             .ConfigureAccessPointAsync(&config)
             .and_then(|op| op.join())?;
+        std::thread::sleep(AUTO_RETRY_SETTLE);
         last = start_once(manager, "on auto band")?;
         if started_ok(last) {
             return Ok(band_name(TetheringWiFiBand::Auto));
@@ -881,6 +895,39 @@ fn release_handed_back(active: &mut Option<Active>, restored: bool) {
     }
 }
 
+/// Stop tethering and wait for it to read Off (not On, not in transition). True when it did.
+fn stop_and_wait_off(manager: &NetworkOperatorTetheringManager, within: Duration) -> bool {
+    let off = || {
+        manager
+            .TetheringOperationalState()
+            .map(|s| s == TetheringOperationalState::Off)
+            .unwrap_or(false)
+    };
+    if off() {
+        return true;
+    }
+    let _ = manager.StopTetheringAsync().and_then(|op| op.join());
+    let deadline = std::time::Instant::now() + within;
+    while !off() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    true
+}
+
+/// Whether a running Mobile Hotspot is the user's own, read before a Start press touches it:
+/// on, and not one this process started.
+fn user_hotspot_on() -> bool {
+    if matches!(&*active().lock_recover(), Some(Active::MobileHotspot(_))) {
+        return false;
+    }
+    tethering_manager()
+        .and_then(|m| m.TetheringOperationalState().ok())
+        .is_some_and(|s| s == TetheringOperationalState::On)
+}
+
 /// Start the Mobile Hotspot; returns the band it was configured for. The user's configuration is
 /// snapshotted to disk before anything is changed, and a start that fails gives it straight back.
 fn start_mobile_hotspot(
@@ -921,6 +968,15 @@ fn start_mobile_hotspot(
             Ok(band)
         }
         Err(e) => {
+            // a refused start can still finish turning the hotspot on a moment later, and a
+            // hotspot that is on blocks the Wi-Fi Direct tier next
+            if !restore.snapshot.was_on && !stop_and_wait_off(&manager, FAILED_START_STOP_SETTLE) {
+                teprintln!(
+                    "[hosted-network] the hotspot our failed start left behind is still not off \
+                     after {} s",
+                    FAILED_START_STOP_SETTLE.as_secs()
+                );
+            }
             let restored = hand_back(&restore);
             release_handed_back(&mut active().lock_recover(), restored);
             Err(e)
@@ -970,16 +1026,40 @@ fn start_wifi_direct_(
     name: &str,
     password: &str,
     success_tx: Sender<bool>,
+    user_hotspot_was_on: bool,
 ) -> Result<WiFiDirectAdvertisementPublisher> {
     // Mobile Hotspot and Wi-Fi Direct cannot run at once, and Mobile Hotspot wins. A missing
     // tethering manager (no internet, no profile) must not block this tier: it needs no profile.
     if let Some(manager) = tethering_manager() {
-        if manager.TetheringOperationalState()? != TetheringOperationalState::Off {
+        // a start that just failed can leave the state in transition for a moment: only a
+        // hotspot that is really on blocks this tier
+        let mut state = manager.TetheringOperationalState()?;
+        for _ in 0..10 {
+            if state != TetheringOperationalState::InTransition {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            state = manager.TetheringOperationalState()?;
+        }
+        if state == TetheringOperationalState::On && user_hotspot_was_on {
             let _ = success_tx.send(false);
             return Err(windows::core::Error::new(
                 windows::core::HRESULT(-1),
-                "the Mobile Hotspot is on; it takes precedence over Wi-Fi Direct",
+                "the user's Mobile Hotspot is on; it takes precedence over Wi-Fi Direct",
             ));
+        }
+        if state != TetheringOperationalState::Off && !user_hotspot_was_on {
+            tprintln!(
+                "[hosted-network] stopping the Mobile Hotspot our own attempt left on before \
+                 Wi-Fi Direct"
+            );
+            if !stop_and_wait_off(&manager, FAILED_START_STOP_SETTLE) {
+                let _ = success_tx.send(false);
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(-1),
+                    "the Mobile Hotspot our attempt left on would not stop",
+                ));
+            }
         }
     }
 
@@ -1090,6 +1170,7 @@ fn start_hosted_network_blocking(
     }
 
     let mut started: Option<(HostedNetworkBackend, Option<&'static str>)> = None;
+    let user_hotspot_was_on = user_hotspot_on();
 
     if tethering_capability() == Some(TetheringCapability::Enabled) {
         let policy = BandPolicy::from_switches();
@@ -1112,7 +1193,7 @@ fn start_hosted_network_blocking(
 
     if started.is_none() {
         let (success_tx, success_rx) = channel::<bool>();
-        match start_wifi_direct_(name, password, success_tx) {
+        match start_wifi_direct_(name, password, success_tx, user_hotspot_was_on) {
             Ok(publisher) => match success_rx.recv_timeout(PUBLISHER_TIMEOUT) {
                 Ok(true) => {
                     tprintln!("[hosted-network] Wi-Fi Direct legacy AP started (no band control)");
@@ -2023,7 +2104,8 @@ mod test {
         let five = TetheringWiFiBand::FiveGigahertz;
         assert!(fall_back_to_auto(true, five, S::BandInterference));
         assert!(fall_back_to_auto(true, five, S::OperationInProgress));
-        assert!(!fall_back_to_auto(true, five, S::WiFiDeviceOff));
+        // some adapters report a pinned band they cannot run as the device being off
+        assert!(fall_back_to_auto(true, five, S::WiFiDeviceOff));
         assert!(!fall_back_to_auto(true, five, S::RadioRestriction));
         assert!(!fall_back_to_auto(true, five, S::Success));
         assert!(!fall_back_to_auto(
@@ -2261,5 +2343,337 @@ mod test {
         assert!(passphrase_key_bytes("1234567").is_err());
         assert!(passphrase_key_bytes(&"a".repeat(64)).is_err());
         assert!(passphrase_key_bytes("naïve-pass").is_err());
+    }
+
+    fn state_name(state: TetheringOperationalState) -> &'static str {
+        match state {
+            TetheringOperationalState::On => "On",
+            TetheringOperationalState::Off => "Off",
+            TetheringOperationalState::InTransition => "InTransition",
+            _ => "Unknown",
+        }
+    }
+
+    fn describe_machine(r: &mut crate::test_support::DeviceReport, when: &str) {
+        let wifi_on = tauri::async_runtime::block_on(is_wifi_on());
+        r.line(&format!("[{when}] Wi-Fi radio on: {wifi_on}"));
+        match tethering_capability() {
+            Some(c) => r.line(&format!(
+                "[{when}] Mobile Hotspot capability: {}",
+                capability_name(c)
+            )),
+            None => r.line(&format!(
+                "[{when}] Mobile Hotspot capability: no connection profile"
+            )),
+        }
+        match tethering_manager() {
+            Some(m) => match m.TetheringOperationalState() {
+                Ok(st) => r.line(&format!(
+                    "[{when}] Mobile Hotspot state: {} clients {}/{}",
+                    state_name(st),
+                    m.ClientCount().unwrap_or(0),
+                    m.MaxClientCount().unwrap_or(0)
+                )),
+                Err(e) => r.line(&format!("[{when}] Mobile Hotspot state unreadable: {e}")),
+            },
+            None => r.line(&format!("[{when}] Mobile Hotspot manager: none")),
+        }
+        r.line(&format!(
+            "[{when}] AP adapter IPv4: {:?}",
+            super::super::networking::hosted_network_ipv4()
+        ));
+    }
+
+    /// The same shape as the passwords the app generates: 12 characters it never confuses.
+    fn test_password() -> String {
+        use rand::Rng;
+        const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
+        let mut rng = rand::rng();
+        (0..12)
+            .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
+            .collect()
+    }
+
+    /// Hold an access point up for `secs`, reading its address every 5 s.
+    fn hold(r: &mut crate::test_support::DeviceReport, secs: u64) {
+        let mut waited = 0;
+        while waited < secs {
+            std::thread::sleep(Duration::from_secs(5));
+            waited += 5;
+            r.line(&format!(
+                "    after {waited} s: AP adapter IPv4 {:?}",
+                super::super::networking::hosted_network_ipv4()
+            ));
+        }
+    }
+
+    /// Stop whatever the start recorded, through the same match the app's stop runs.
+    fn stop_like_the_app(r: &mut crate::test_support::DeviceReport) {
+        let running = active().lock_recover().take();
+        let stopped = match running {
+            Some(Active::MobileHotspot(restore)) => {
+                let ok = hand_back(&restore);
+                r.line(&format!(
+                    "stop: Mobile Hotspot handed back to its own settings: {ok}"
+                ));
+                ok
+            }
+            Some(Active::WiFiDirect(publisher)) => {
+                stop_publisher(&publisher);
+                std::thread::sleep(Duration::from_secs(2));
+                r.line(&format!(
+                    "stop: Wi-Fi Direct publisher stopped, status now {:?}",
+                    publisher.Status().ok()
+                ));
+                true
+            }
+            Some(Active::NetshLegacy) => {
+                r.line("stop: a netsh hosted network was recorded, which this test never starts");
+                false
+            }
+            None => {
+                r.line("stop: nothing was running");
+                true
+            }
+        };
+        std::thread::sleep(Duration::from_secs(2));
+        r.line(&format!(
+            "stop: done ({stopped}); AP adapter IPv4 now {:?}",
+            super::super::networking::hosted_network_ipv4()
+        ));
+    }
+
+    /// One Wi-Fi Direct start, exactly as `start_hosted_network_blocking` runs that tier.
+    /// Leaves the publisher recorded in `active()` when it started.
+    fn start_wifi_direct_tier(
+        r: &mut crate::test_support::DeviceReport,
+        name: &str,
+        password: &str,
+        user_hotspot_was_on: bool,
+    ) -> bool {
+        let (tx, rx) = channel::<bool>();
+        let t0 = std::time::Instant::now();
+        match start_wifi_direct_(name, password, tx, user_hotspot_was_on) {
+            Ok(publisher) => match rx.recv_timeout(PUBLISHER_TIMEOUT) {
+                Ok(true) => {
+                    r.line(&format!(
+                        "Wi-Fi Direct legacy AP started after {} ms",
+                        t0.elapsed().as_millis()
+                    ));
+                    *active().lock_recover() = Some(Active::WiFiDirect(publisher));
+                    true
+                }
+                Ok(false) => {
+                    r.line("Wi-Fi Direct publisher aborted or stopped");
+                    stop_publisher(&publisher);
+                    false
+                }
+                Err(_) => {
+                    r.line(&format!(
+                        "Wi-Fi Direct publisher reported no status within {} s",
+                        PUBLISHER_TIMEOUT.as_secs()
+                    ));
+                    stop_publisher(&publisher);
+                    false
+                }
+            },
+            Err(e) => {
+                r.line(&format!("Wi-Fi Direct would not start: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Starts the Mobile Hotspot on a few configurations between the user's own and ours, to
+    /// find which change makes Windows refuse it. The user's configuration and running state
+    /// are put back at the end.
+    fn hotspot_experiment(r: &mut crate::test_support::DeviceReport, name: &str, password: &str) {
+        let Some(manager) = tethering_manager() else {
+            r.line("no tethering manager; skipped");
+            return;
+        };
+        let user = match read_hotspot(&manager) {
+            Ok(s) => s,
+            Err(e) => {
+                r.line(&format!(
+                    "could not read the hotspot configuration ({e}); skipped"
+                ));
+                return;
+            }
+        };
+        r.line(&format!(
+            "the user's hotspot: name {:?}, band {:?}, authentication {:?}, on {}",
+            user.ssid, user.band, user.authentication, user.was_on
+        ));
+        // (label, our name, our password, wait between configuring and starting)
+        let trials: [(&str, bool, bool, u64); 4] = [
+            ("the user's configuration unchanged", false, false, 0),
+            ("our network name only", true, false, 0),
+            ("our password only", false, true, 0),
+            (
+                "our name and password, 2 s after configuring",
+                true,
+                true,
+                2,
+            ),
+        ];
+        for (label, our_name, our_password, wait) in trials {
+            if !stop_and_wait_off(&manager, FAILED_START_STOP_SETTLE) {
+                r.line("  the hotspot would not stop between trials; stopping the experiment");
+                break;
+            }
+            let outcome = (|| -> Result<String> {
+                let config = manager.GetCurrentAccessPointConfiguration()?;
+                config.SetSsid(&HSTRING::from(if our_name {
+                    name
+                } else {
+                    user.ssid.as_str()
+                }))?;
+                config.SetPassphrase(&HSTRING::from(if our_password {
+                    password
+                } else {
+                    user.passphrase.as_str()
+                }))?;
+                if let Some(band) = user.band {
+                    let _ = config.SetBand(TetheringWiFiBand(band));
+                }
+                manager
+                    .ConfigureAccessPointAsync(&config)
+                    .and_then(|op| op.join())?;
+                std::thread::sleep(Duration::from_secs(wait));
+                let result = manager.StartTetheringAsync().and_then(|op| op.join())?;
+                let status = result.Status()?;
+                let detail = result.AdditionalErrorMessage().unwrap_or_default();
+                std::thread::sleep(Duration::from_secs(2));
+                let state = manager.TetheringOperationalState()?;
+                Ok(format!(
+                    "{} {detail} (state 2 s later: {})",
+                    operation_status_name(status),
+                    state_name(state)
+                ))
+            })();
+            r.line(&format!(
+                "  {label}: {}",
+                outcome.unwrap_or_else(|e| format!("error {e}"))
+            ));
+        }
+        let stopped = stop_and_wait_off(&manager, FAILED_START_STOP_SETTLE);
+        let put_back = (|| -> Result<()> {
+            let config = manager.GetCurrentAccessPointConfiguration()?;
+            config.SetSsid(&HSTRING::from(user.ssid.as_str()))?;
+            config.SetPassphrase(&HSTRING::from(user.passphrase.as_str()))?;
+            if let Some(band) = user.band {
+                let _ = config.SetBand(TetheringWiFiBand(band));
+            }
+            if let Some(kind) = user.authentication {
+                let _ = config.SetAuthenticationKind(TetheringWiFiAuthenticationKind(kind));
+            }
+            manager
+                .ConfigureAccessPointAsync(&config)
+                .and_then(|op| op.join())?;
+            if user.was_on {
+                manager.StartTetheringAsync().and_then(|op| op.join())?;
+            }
+            Ok(())
+        })();
+        r.line(&format!(
+            "the user's hotspot put back: stopped {stopped}, configuration {}",
+            match put_back {
+                Ok(()) => "restored".to_string(),
+                Err(e) => format!("NOT restored ({e})"),
+            }
+        ));
+    }
+
+    /// The access point's address, a 15 s hold, and the app's stop. True when it had an address.
+    fn verify_and_stop(r: &mut crate::test_support::DeviceReport) -> bool {
+        let ip = wait_for_ap_address();
+        r.line(&format!(
+            "AP address (the app waits up to {} s): {ip:?}",
+            ADDRESS_TIMEOUT.as_secs()
+        ));
+        hold(r, 15);
+        stop_like_the_app(r);
+        ip.is_some()
+    }
+
+    /// Run by hand on a machine whose hotspot is in question: the Wi-Fi Direct tier exactly as
+    /// `start_hosted_network_blocking` runs it, then the whole tier chain a Start press runs.
+    #[test]
+    #[ignore = "starts a Wi-Fi Direct access point and the Mobile Hotspot on this machine"]
+    fn device_wifi_direct_like_screenextend() {
+        crate::test_support::show_measurements();
+        let mut r = crate::test_support::DeviceReport::new("wifi-direct-test");
+        let name = "ScreenExtend-Test";
+        let password = test_password();
+        r.line(&format!(
+            "network name {name:?}, password {password:?} (a throwaway made for this test)"
+        ));
+        assert!(validate_passphrase(&password).is_ok(), "test password");
+        describe_machine(&mut r, "before");
+
+        r.line("");
+        r.line("== part 1: the Wi-Fi Direct tier, as the app starts it ==");
+        let wifi_direct_ok = {
+            let _op = hotspot_op();
+            let user_on = user_hotspot_on();
+            start_wifi_direct_tier(&mut r, name, &password, user_on) && verify_and_stop(&mut r)
+        };
+        describe_machine(&mut r, "after part 1");
+
+        r.line("");
+        r.line(
+            "== part 2: the tier chain a Start press runs (Mobile Hotspot, then Wi-Fi Direct) ==",
+        );
+        r.line(
+            "(the netsh tier is left out: it needs an administrator prompt and the app's handle)",
+        );
+        let chain_ok = {
+            let _op = hotspot_op();
+            let user_on = user_hotspot_on();
+            let mut started = false;
+            if tethering_capability() == Some(TetheringCapability::Enabled) {
+                let policy = BandPolicy::from_switches();
+                r.line(&format!("band policy: {policy:?}"));
+                match start_mobile_hotspot(name, &password, None, policy) {
+                    Ok(band) => {
+                        r.line(&format!("Mobile Hotspot started on {band}"));
+                        started = true;
+                    }
+                    Err(e) => r.line(&format!("Mobile Hotspot failed ({e}); trying Wi-Fi Direct")),
+                }
+            } else {
+                r.line("Mobile Hotspot not enabled here; going straight to Wi-Fi Direct");
+            }
+            if !started {
+                started = start_wifi_direct_tier(&mut r, name, &password, user_on);
+            }
+            if started {
+                verify_and_stop(&mut r)
+            } else {
+                r.line("no tier could start an access point");
+                false
+            }
+        };
+        describe_machine(&mut r, "after part 2");
+
+        if tethering_capability() == Some(TetheringCapability::Enabled) {
+            r.line("");
+            r.line("== part 3: why a Mobile Hotspot start with our settings fails, if it does ==");
+            let _op = hotspot_op();
+            hotspot_experiment(&mut r, name, &password);
+            describe_machine(&mut r, "after part 3");
+        }
+
+        r.line("");
+        r.line(&format!(
+            "RESULT: Wi-Fi Direct alone {}; Start-button chain {}",
+            if wifi_direct_ok { "WORKS" } else { "FAILED" },
+            if chain_ok { "WORKS" } else { "FAILED" }
+        ));
+        assert!(
+            wifi_direct_ok && chain_ok,
+            "see the report beside the test executable"
+        );
     }
 }
