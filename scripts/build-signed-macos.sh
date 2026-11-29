@@ -59,6 +59,17 @@ if [ -f "${ENV_FILE}" ]; then
     export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${shell_key_pass}"
   fi
   [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+  # the updater key may be a path (relative to the repo root): Tauri resolves paths from src-tauri
+  # and otherwise decodes the value as the key itself, so hand it the file's contents
+  if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+    key_file="${TAURI_SIGNING_PRIVATE_KEY/#\~/$HOME}"
+    case "${key_file}" in /*) ;; *) key_file="${ROOT}/${key_file}" ;; esac
+    if [ -f "${key_file}" ]; then
+      TAURI_SIGNING_PRIVATE_KEY="$(cat "${key_file}")"
+      export TAURI_SIGNING_PRIVATE_KEY
+    fi
+    unset key_file
+  fi
   unset shell_key shell_key_pass
   # SE_KEYCHAIN=login: sign from the identities already in the (unlocked) login keychain instead
   # of importing APPLE_CERTIFICATE into a temporary one. Needed over SSH, where only a keychain
