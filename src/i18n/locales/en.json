@@ -524,6 +524,7 @@
         "systemAudio": "System Audio Recording: not allowed",
         "unknown": "Other system setup"
       },
+      "proceedShort": "Proceed",
       "proceed": {
         "audio": "Proceed without audio",
         "remoteControl": "Proceed without remote control",

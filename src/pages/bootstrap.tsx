@@ -93,6 +93,7 @@ const PERMISSION_POLL_STEPS = [
   { until: Infinity, every: 3000 },
 ];
 const UPDATE_CHECK_DEADLINE_MS = 2000;
+const UPDATE_CHECK_TIMEOUT_MS = 10000;
 
 // marks a user-pressed Retry on the key `request_permission` takes. The host lets the first
 // request for a permission raise the macOS prompt, makes every later automatic one a silent
@@ -525,9 +526,8 @@ export default function Bootstrap() {
     }
   };
 
-  // `check()` is an HTTP round-trip that takes its full timeout on an offline or
-  // captive-portal network, so it runs alongside startup and is awaited only where an update
-  // would take the screen over. A check that misses the deadline is picked up next launch.
+  // started and awaited in `start()` before anything else; read again at the end of `runSetup`,
+  // where it has long since settled
   const updateCheck = useRef<Promise<Update | null> | null>(null);
 
   const pendingUpdate = async (): Promise<Update | null> => {
@@ -544,7 +544,11 @@ export default function Bootstrap() {
     }
   };
 
+  const updateStarted = useRef(false);
+
   const installUpdate = async (update: Update): Promise<void> => {
+    if (updateStarted.current) return;
+    updateStarted.current = true;
     setUpdateVersion(update.version);
     setUpdating(true);
     try {
@@ -943,12 +947,20 @@ export default function Bootstrap() {
   };
 
   const start = async () => {
-    updateCheck.current = check().catch(e => {
+    // the update check finishes before anything else runs: no gate, probe, prompt or setup may
+    // start ahead of it, so a fix for any of them reaches the user first. Bounded by the
+    // updater's own timeout, so an offline machine waits at most that long.
+    updateCheck.current = check({ timeout: UPDATE_CHECK_TIMEOUT_MS }).catch(e => {
       // log it: an updater failure (network, signature, malformed latest.json) is not "no update"
       console.error("the update check failed", e);
       return null;
     });
-    // the dashboard is the next screen either way: fetch its chunk alongside the Rust setup
+    const update = await updateCheck.current;
+    if (update) {
+      await installUpdate(update);
+      return;
+    }
+    // the dashboard is the next screen: fetch its chunk alongside the Rust setup
     void loadDashboard();
     await proceed();
   };
@@ -1149,7 +1161,7 @@ export default function Bootstrap() {
       </p>
       {/* everything that needs an administrator, fixed behind one UAC prompt. Both kinds (the
           driver and network access) are required, so there is no way past it but the button */}
-      <AlertDialog open={adminGate.phase !== "closed"}>
+      <AlertDialog open={!updating && adminGate.phase !== "closed"}>
         <AlertDialogContent className="max-w-lg">
           <AlertDialogHeader>
             <AlertDialogTitle>{t("bootstrap.adminSetup.title")}</AlertDialogTitle>
@@ -1215,7 +1227,7 @@ export default function Bootstrap() {
       </AlertDialog>
       {/* everything this Mac still lacks, listed before anything prompts. Proceeding is offered
           only while every missing item is optional, and names exactly what it skips */}
-      <AlertDialog open={setupShown !== null}>
+      <AlertDialog open={!updating && setupShown !== null}>
         <AlertDialogContent className="max-w-lg">
           <AlertDialogHeader>
             <AlertDialogTitle>{t("bootstrap.macSetup.title")}</AlertDialogTitle>
@@ -1278,10 +1290,11 @@ export default function Bootstrap() {
             </AlertDialogAction>
             {setupSkip && (
               <button
-                className="inline-flex h-10 items-center justify-center rounded-md bg-secondary px-4 py-2 text-sm font-medium text-secondary-foreground hover:bg-secondary/80"
+                className="inline-flex h-10 items-center justify-center whitespace-nowrap rounded-md bg-secondary px-4 py-2 text-sm font-medium text-secondary-foreground hover:bg-secondary/80"
+                title={t(setupProceedKey(setupSkip))}
                 onClick={() => { void applySetupEffect(stepSetup({ type: "proceed" })); }}
               >
-                {t(setupProceedKey(setupSkip))}
+                {t("bootstrap.macSetup.proceedShort")}
               </button>
             )}
             {/* a plain button: AlertDialogAction would close the dialog, and it must stay up
@@ -1477,7 +1490,7 @@ export default function Bootstrap() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <AlertDialog open={compatReport !== null}>
+      <AlertDialog open={!updating && compatReport !== null}>
         <AlertDialogContent className="max-w-2xl">
           <AlertDialogHeader>
             {/* blocking is not only "this OS is too old": also a machine that still cannot create a
@@ -1601,7 +1614,7 @@ export default function Bootstrap() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <AlertDialog open={permReport !== null}>
+      <AlertDialog open={!updating && permReport !== null}>
         <AlertDialogContent className="max-w-2xl">
           <AlertDialogHeader>
             <AlertDialogTitle>{t("bootstrap.permissions.title")}</AlertDialogTitle>
