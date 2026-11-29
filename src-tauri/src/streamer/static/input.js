@@ -52,7 +52,10 @@
     return [dx * gx, dy * gy];
   }
 
-  let fast = null, reliable = null, bulk = null;
+  // `motion`: unordered but reliable, for relative motion once the host says it takes it. A
+  // delta is an increment, so it may arrive in any order but must arrive; on the lossy `fast`
+  // channel every lost packet was distance the remote cursor never travelled.
+  let fast = null, reliable = null, bulk = null, motion = null;
   let pingTimer = null;
   let installed = false;
   let active = false;
@@ -105,7 +108,8 @@
   const batchBuf = new ArrayBuffer(10 + BATCH_MAX * 24 + BATCH_TAIL + SEQ_LEN), batchView = new DataView(batchBuf);
 
   function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
-  function clampI16(v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : (v | 0); }
+  function clampI16(v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : v; }
+  function trunc(v) { return v < 0 ? Math.ceil(v) : Math.floor(v); }
 
   // The optional tails. Both are gated on the host having said it reads them: the flags byte
   // is one an older host reads as a zero pad. `hostCaps` is 0 until the first PONG, so a
@@ -128,11 +132,22 @@
   function wantSeq() { return wantStamp() && (hostCaps & HOST_CAP.INPUT_SEQUENCE) !== 0; }
   function nextSeq() { const s = fastSeq; fastSeq = (fastSeq + 1) & 0xffff; return s; }
 
+  function motionOpen() { return !!(motion && motion.readyState === 'open'); }
+  // Relative motion is an increment, so it may arrive in any order but must arrive: `motion`
+  // once the host takes it, and the ordered channel before that (the first round trip, or a
+  // host without the channel) rather than the lossy one.
+  function motionChannel() {
+    if (!motion) reopenMotion();
+    return motionOpen() ? motion : reliable;
+  }
+  // Wheel and zoom are increments that must arrive in order with the clicks and keys around
+  // them, so they take the ordered channel; a fast opcode there is legal on every host.
   function channelFor(op) {
     switch (op) {
+      case OP.MOUSE_DELTA:
+        return motionChannel();
       case OP.POINTER_MOVE: case OP.POINTER_MOVE_BATCH: case OP.POINTER_ENTER:
       case OP.POINTER_LEAVE: case OP.POINTER_OVER: case OP.POINTER_OUT:
-      case OP.WHEEL: case OP.ZOOM: case OP.MOUSE_DELTA:
         return fast;
       case OP.CLIPBOARD: case OP.DRAG: case OP.DROP:
         return bulk;
@@ -180,6 +195,18 @@
   function sourceByte(e) {
     return e.pointerType === 'touch' ? SRC.touch : e.pointerType === 'pen' ? SRC.pen : SRC.mouse;
   }
+  // `button` -> its bit in `buttons`: 0 primary, 1 middle, 2 secondary, 3 back, 4 forward, 5 eraser
+  const BUTTON_BIT = [1, 4, 2, 8, 16, 32];
+  // The word a down or up leaves behind, from `button` as well as `buttons`: a touchpad tap that
+  // the OS reports as press and release in one report can reach the page with `buttons` already
+  // 0 on the down, and a host reading that word presses nothing.
+  function transitionButtons(op, e) {
+    const word = e.buttons || 0;
+    const bit = (typeof e.button === 'number' && e.button >= 0) ? (BUTTON_BIT[e.button] || 0) : 0;
+    if (op === OP.POINTER_DOWN) return word | bit;
+    if (op === OP.POINTER_UP) return word & ~bit;
+    return word;
+  }
   function normX(e) { return clamp01((e.clientX - picX) / (picW || cssW || 1)); }
   function normY(e) { return clamp01((e.clientY - picY) / (picH || cssH || 1)); }
 
@@ -195,7 +222,7 @@
     moveView.setFloat32(26, e.twist || 0, true);
     moveView.setFloat32(30, (e.width || 0) / (picW || cssW || 1), true);
     moveView.setFloat32(34, (e.height || 0) / (picH || cssH || 1), true);
-    moveView.setUint16(38, e.buttons || 0, true);
+    moveView.setUint16(38, transitionButtons(op, e), true);
     let len = POINTER_LEN;
     if (wantStamp()) {
       setU64(moveView, POINTER_LEN, nowNs());
@@ -208,9 +235,34 @@
       }
     }
     if (ch) rawSend(ch, moveBuf, len); else send(op, moveBuf, len);
+    if (op === OP.POINTER_DOWN || op === OP.POINTER_UP || op === OP.POINTER_CANCEL) armTailProbe();
   }
 
-  function sendPointerBatch(source, id, buttons, coalesced) {
+  // Tail-loss probe. A lone click or key is the last packet for a while, so if it is lost
+  // nothing behind it produces the gap reports SCTP fast-retransmits on, and it waits out the
+  // retransmission timer (hundreds of ms). Three tiny frames on `fast` right after it give the
+  // host something to report the gap with, so the loss is repaired in about a round trip. A
+  // PING on `fast` is a no-op on every host: only the reliable channel answers one.
+  const probeBuf = new ArrayBuffer(9), probeView = new DataView(probeBuf);
+  const TAIL_PROBES = 3;
+  let probesLeft = 0, probeTimer = 0;
+  function probeTick() {
+    probeTimer = 0;
+    if (probesLeft <= 0 || !fast) return;
+    probesLeft--;
+    probeView.setUint8(0, OP.PING);
+    setU64(probeView, 1, nowNs());
+    fastSend(probeBuf);
+    if (probesLeft > 0) probeTimer = setTimeout(probeTick, 1);
+  }
+  function armTailProbe() {
+    if (!fast) return;
+    probesLeft = TAIL_PROBES;
+    if (!probeTimer) probeTimer = setTimeout(probeTick, 1);
+  }
+
+  // `ch` set: on that channel, with no sequence (only the fast channel is sequenced)
+  function sendPointerBatch(source, id, buttons, coalesced, ch) {
     for (let start = 0; start < coalesced.length; start += BATCH_MAX) {
       const n = Math.min(BATCH_MAX, coalesced.length - start);
       batchView.setUint8(0, OP.POINTER_MOVE_BATCH);
@@ -238,19 +290,28 @@
         setU64(batchView, o, nowNs()); o += STAMP_LEN;
         batchView.setUint8(o++, 0);
         batchView.setUint8(o++, 0);
-        if (wantSeq()) { batchView.setUint16(o, nextSeq(), true); o += SEQ_LEN; }
+        if (wantSeq() && !ch) { batchView.setUint16(o, nextSeq(), true); o += SEQ_LEN; }
       }
-      send(OP.POINTER_MOVE_BATCH, batchBuf, o);
+      if (ch) rawSend(ch, batchBuf, o); else send(OP.POINTER_MOVE_BATCH, batchBuf, o);
     }
   }
 
+  // Motion still queued goes ahead of a wheel or zoom, on its channel, as it does ahead of a
+  // press: scrolling acts where the cursor is.
+  function flushAhead() {
+    flushRel(reliable);
+    if (pendingStrokes.size) { for (const [id, st] of pendingStrokes) flushStroke(id, st, reliable); pendingStrokes.clear(); }
+    if (pendingMoves.size) { for (const e of pendingMoves.values()) sendPointer(OP.POINTER_MOVE, e, reliable); pendingMoves.clear(); }
+  }
   function sendZoom(delta) {
     if (!delta) return;
+    flushAhead();
     zoomView.setUint8(0, OP.ZOOM);
     zoomView.setFloat32(1, delta, true);
     send(OP.ZOOM, zoomBuf);
   }
   function sendWheel(e) {
+    flushAhead();
     wheelView.setUint8(0, OP.WHEEL);
     wheelView.setUint8(1, SRC.mouse);
     wheelView.setFloat32(2, e.deltaX, true);
@@ -261,11 +322,12 @@
     if (wantStamp()) {
       setU64(wheelView, WHEEL_LEN, nowNs());
       len += STAMP_LEN;
-      if (wantSeq()) { wheelView.setUint16(len, nextSeq(), true); len += SEQ_LEN; }
     }
     send(OP.WHEEL, wheelBuf, len);
   }
-  function sendMouseDelta(dx, dy, buttons) {
+  // `dx`/`dy` are whole counts within i16; `sendRel` splits and carries the rest
+  function sendMouseDelta(dx, dy, buttons, ch) {
+    if (!ch) ch = motionChannel();
     deltaView.setUint8(0, OP.MOUSE_DELTA);
     deltaView.setUint8(1, 0);
     deltaView.setInt16(2, clampI16(dx), true);
@@ -278,9 +340,8 @@
     if (wantStamp()) {
       setU64(deltaView, DELTA_LEN, nowNs());
       len += STAMP_LEN;
-      if (wantSeq()) { deltaView.setUint16(len, nextSeq(), true); len += SEQ_LEN; }
     }
-    send(OP.MOUSE_DELTA, deltaBuf, len);
+    rawSend(ch, deltaBuf, len);
   }
 
   function sendKey(down, e) {
@@ -297,6 +358,7 @@
     keyScratch.set(key, o); o += key.length;
     if (wantStamp()) { setU64(keyView, o, nowNs()); o += STAMP_LEN; }
     send(OP.KEY, keyScratch.buffer, o);
+    armTailProbe();
   }
 
   function sendText(op, str) {
@@ -527,12 +589,14 @@
     INPUT_TIMESTAMP: 1 << 3,
     INPUT_EVENT_FLAGS: 1 << 4,
     INPUT_SEQUENCE: 1 << 5,
+    MOTION_CHANNEL: 1 << 6,
   };
   let hostCaps = 0;
   const capSubs = [];
   function setHostCaps(caps) {
     if (caps === hostCaps) return;
     hostCaps = caps;
+    if (caps & HOST_CAP.MOTION_CHANNEL) openMotion();
     for (let i = 0; i < capSubs.length; i++) { try { capSubs[i](caps); } catch (_) {} }
   }
   function noteHostCaps(dv) {
@@ -644,13 +708,34 @@
   flushChannel.port2.onmessage = () => { if (flushTimer) { flushTimer = 0; flushMoves(); } };
 
   function armFlush() { if (!flushTimer) { flushTimer = 1; flushChannel.port1.postMessage(null); } }
-  function flushStroke(id, st) {
-    if (st.samples.length) sendPointerBatch(st.source, id, st.buttons, st.samples);
+  function flushStroke(id, st, ch) {
+    if (st.samples.length) sendPointerBatch(st.source, id, st.buttons, st.samples, ch);
     st.samples.length = 0;
+  }
+  // Locked motion still waiting for the flush, sent now on `ch`. Before a press or release it
+  // goes on the reliable channel, the one the press travels on, so the host moves the cursor
+  // and then clicks rather than the other way round; the deltas are increments and nothing
+  // else carries them.
+  function flushRel(ch) {
+    if (rel.pending) sendRel(ch, false);
+  }
+  // The whole counts of the accumulated motion, in as many i16-sized frames as they need; the
+  // fraction stays for the next send, so slow motion adds up instead of truncating to nothing.
+  // `force` sends a frame with no motion, for a button word that changed.
+  function sendRel(ch, force) {
+    let ix = trunc(rel.dx), iy = trunc(rel.dy);
+    rel.dx -= ix; rel.dy -= iy;
+    rel.pending = false;
+    if (!ix && !iy && !force) return;
+    do {
+      const sx = clampI16(ix), sy = clampI16(iy);
+      sendMouseDelta(sx, sy, rel.buttons, ch);
+      ix -= sx; iy -= sy;
+    } while (ix || iy);
   }
   function flushMoves() {
     flushTimer = 0;
-    if (rel.pending) { sendMouseDelta(rel.dx, rel.dy, rel.buttons); rel.dx = 0; rel.dy = 0; rel.pending = false; }
+    if (rel.pending) sendRel(undefined, false);
     if (pendingStrokes.size) { for (const [id, st] of pendingStrokes) flushStroke(id, st); pendingStrokes.clear(); }
     if (pendingMoves.size) { for (const e of pendingMoves.values()) sendPointer(OP.POINTER_MOVE, e); pendingMoves.clear(); }
     mouseGateOpen = true;
@@ -700,23 +785,52 @@
     armFlush();
   }
 
+  // Under pointer lock, the coalesced samples summed, every one of them: they are increments, so
+  // the newest-eight cap positions get would throw motion away. A 1000 Hz mouse on a page
+  // without `pointerrawupdate` (Firefox, Safari, Chrome over plain http) delivers a dozen or more
+  // per frame, and capping them made the remote cursor travel a fraction of the distance.
+  function lockedMotion(e) {
+    let mx = 0, my = 0;
+    let c = null;
+    if (hasCoalesced) { try { c = e.getCoalescedEvents(); } catch (_) { c = null; } }
+    if (c && c.length) {
+      for (let i = 0; i < c.length; i++) { mx += c[i].movementX || 0; my += c[i].movementY || 0; }
+    }
+    // movementX/Y are not populated on coalesced events in every engine (Firefox leaves them
+    // 0, as did Chromium into its 70s): a zero sum means the samples carry no motion, so read
+    // the dispatched event instead
+    if (mx === 0 && my === 0) { mx = e.movementX || 0; my = e.movementY || 0; }
+    return applyMouseCurve(mx, my);
+  }
+
+  // the mouse button word the host was last given; a move that changes it is a chord (a second
+  // button while one is held), which goes reliably, not on the lossy channel
+  let mouseButtons = 0;
   function onPointerMove(e) {
     const src = sourceByte(e);
     const locked = (document.pointerLockElement === surface || !!document.pointerLockElement);
+    if (src === SRC.mouse && (e.buttons || 0) !== mouseButtons) {
+      mouseButtons = e.buttons || 0;
+      if (locked) {
+        const d = lockedMotion(e);
+        rel.dx += d[0]; rel.dy += d[1]; rel.buttons = mouseButtons;
+        sendRel(reliable, true);
+      } else {
+        // the path queued before the chord goes first, on the chord's channel; a lone queued
+        // position is superseded by the one the chord carries
+        const st = pendingStrokes.get(e.pointerId);
+        if (st) { flushStroke(e.pointerId, st, reliable); pendingStrokes.delete(e.pointerId); }
+        pendingMoves.delete(e.pointerId);
+        sendPointer(OP.POINTER_MOVE, e, reliable);
+      }
+      return;
+    }
     if (src === SRC.mouse && locked) {
-      // under pointer lock, sum the coalesced samples to recover motion the browser merged away
-      let mx = 0, my = 0;
-      const c = coalescedOf(e);
-      for (let i = 0; i < c.length; i++) { mx += c[i].movementX || 0; my += c[i].movementY || 0; }
-      // movementX/Y are not populated on coalesced events in every engine (Firefox leaves them
-      // 0, as did Chromium into its 70s): a zero sum means the samples carry no motion, so read
-      // the dispatched event instead
-      if (mx === 0 && my === 0) { mx = e.movementX || 0; my = e.movementY || 0; }
-      const [ax, ay] = applyMouseCurve(mx, my);
-      rel.dx += ax; rel.dy += ay; rel.buttons = e.buttons || 0;
+      const d = lockedMotion(e);
+      rel.dx += d[0]; rel.dy += d[1]; rel.buttons = e.buttons || 0;
       if (mouseGateOpen && !rel.pending) {
         mouseGateOpen = false;
-        sendMouseDelta(rel.dx, rel.dy, rel.buttons); rel.dx = 0; rel.dy = 0;
+        sendRel(undefined, false);
         armFlush();
       } else {
         rel.pending = true; armFlush();
@@ -734,16 +848,51 @@
   }
   function onPointerDown(e) {
     try { surface.setPointerCapture(e.pointerId); } catch (_) {}
+    flushRel(reliable);
+    // queued positions for this pointer are older than the down, which carries its own
     pendingMoves.delete(e.pointerId);
+    pendingStrokes.delete(e.pointerId);
     pinchStart(e);
+    if (sourceByte(e) === SRC.mouse) mouseButtons = transitionButtons(OP.POINTER_DOWN, e);
     sendPointer(OP.POINTER_DOWN, e, reliable);
   }
   function endPointer(e, op) {
+    flushRel(reliable);
+    // the stroke's last samples go ahead of the up on its channel: on the lossy one they can
+    // land after it, and a drag ends short or a line loses its tail
     const st = pendingStrokes.get(e.pointerId);
-    if (st) { flushStroke(e.pointerId, st); pendingStrokes.delete(e.pointerId); }
+    if (st) { flushStroke(e.pointerId, st, reliable); pendingStrokes.delete(e.pointerId); }
     pendingMoves.delete(e.pointerId);
     pinchEnd(e);
+    if (sourceByte(e) === SRC.mouse) mouseButtons = 0;
     sendPointer(op, e, reliable);
+  }
+
+  // A `click` with no press and release of its own (a browser with no Pointer Events, or a tap
+  // an engine delivers as the click alone) is sent as a press and release, or it does nothing.
+  // A click is its own pointerup's when a pointerdown came since the last click and a pointerup
+  // just now: a touch tap never gets a click (touchend is cancelled), so a down alone goes
+  // stale. Both are noted outside the `active` gate, so a press that began under a dialog
+  // cannot turn the click that ends it into a second one.
+  const CLICK_AFTER_UP_MS = 1000;
+  let downSinceClick = false;
+  let lastUpAt = -Infinity;
+  let clickOnlyTaps = 0;
+  function onClickOnly(e) {
+    const covered = downSinceClick && performance.now() - lastUpAt < CLICK_AFTER_UP_MS;
+    downSinceClick = false;
+    if (covered || e.button !== 0) return;
+    clickOnlyTaps++;
+    const ev = {
+      pointerId: e.pointerId || 1, pointerType: e.pointerType || 'mouse',
+      clientX: e.clientX, clientY: e.clientY, pressure: 0.5,
+      tiltX: 0, tiltY: 0, twist: 0, width: 1, height: 1, buttons: 1, button: 0,
+    };
+    flushRel(reliable);
+    sendPointer(OP.POINTER_DOWN, ev, reliable);
+    ev.pressure = 0; ev.buttons = 0;
+    sendPointer(OP.POINTER_UP, ev, reliable);
+    mouseButtons = 0;
   }
 
   const pinchPts = new Map();
@@ -788,6 +937,8 @@
     pendingStrokes.clear();
     pinchPts.clear(); pinchDist = 0;
     rel.dx = 0; rel.dy = 0; rel.pending = false;
+    mouseButtons = 0;
+    probesLeft = 0;
     mouseGateOpen = true; absGateOpen = true;
     if (flushTimer) { flushTimer = 0; }
   }
@@ -835,7 +986,10 @@
     } else {
       on(surface, 'pointermove', onPointerMove);
     }
+    surface.addEventListener('pointerdown', function () { downSinceClick = true; }, true);
+    surface.addEventListener('pointerup', function () { lastUpAt = performance.now(); }, true);
     on(surface, 'pointerdown', onPointerDown);
+    on(surface, 'click', onClickOnly);
     on(surface, 'pointerup', e => endPointer(e, OP.POINTER_UP));
     on(surface, 'pointercancel', e => endPointer(e, OP.POINTER_CANCEL));
     on(surface, 'pointerover', e => sendPointer(OP.POINTER_OVER, e));
@@ -927,6 +1081,28 @@
     if (text) sendClipboard(opByte, 'text/plain', enc(text));
   }
 
+  // Opened only once a PONG says the host accepts the label: an older one ignores the channel
+  // and every delta sent on it would be lost. A new channel on a live association needs no
+  // renegotiation.
+  function openMotion() {
+    if (motion || !dropPc || !active) return;
+    try {
+      const ch = dropPc.createDataChannel('motion', { ordered: false, priority: 'high' });
+      ch.binaryType = 'arraybuffer';
+      // a closed channel is let go, so traffic does not sit on it, and reopened on demand
+      ch.onclose = function () { if (motion === ch) { motion = null; motionLostAt = performance.now(); } };
+      motion = ch;
+    } catch (_) { noteSuppressed(); motion = null; motionLostAt = performance.now(); }
+  }
+  // at most one reopen attempt a second, so a dead connection is not asked on every delta
+  const MOTION_RETRY_MS = 1000;
+  let motionLostAt = -Infinity;
+  function reopenMotion() {
+    if (!(hostCaps & HOST_CAP.MOTION_CHANNEL)) return;
+    if (performance.now() - motionLostAt < MOTION_RETRY_MS) return;
+    openMotion();
+  }
+
   function setup(pc) {
     if (!pc || typeof pc.createDataChannel !== 'function') return;
     dropPc = pc;
@@ -960,6 +1136,9 @@
     reliable.onclose = () => { if (pingTimer) { clearInterval(pingTimer); pingTimer = 0; } clearHeld(); };
     installListeners();
     active = true;
+    // a PONG read while inactive (a late one on the old channel, after teardown) set the bits
+    // without opening the channel, and the same bits arriving again change nothing
+    if (hostCaps & HOST_CAP.MOTION_CHANNEL) openMotion();
   }
 
   function teardown() {
@@ -967,8 +1146,8 @@
     suspended = false;
     if (pingTimer) { clearInterval(pingTimer); pingTimer = 0; }
     clearHeld();
-    [fast, reliable, bulk].forEach((ch) => { try { if (ch) ch.close(); } catch (_) {} });
-    fast = reliable = bulk = null;
+    [fast, reliable, bulk, motion].forEach((ch) => { try { if (ch) ch.close(); } catch (_) {} });
+    fast = reliable = bulk = motion = null;
     dropPc = null;
     // the next connection's host answers with its own PONG (a reconfigure can land on a
     // different adapter), so the tiers gated on these bits are withdrawn until it does
@@ -1010,6 +1189,7 @@
     // was granted
     setPointerLockUnadjusted(on) { lockIsUnadjusted = !!on; },
     get fastDropped() { return fastDropped; },
+    get clickOnlyTaps() { return clickOnlyTaps; },
     onViewportSettled() { refreshSize(); sendResize(); },
   };
 

@@ -31,9 +31,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
@@ -47,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DROPFILES,
 };
 
+use super::buttons::{restated_buttons, transition_word};
 use super::protocol::{
     btn, positions_cursor, DropItem, InputEvent, Lifecycle, MoveSample, Phase, SRC_MOUSE, SRC_PEN,
     SRC_TOUCH,
@@ -77,21 +78,8 @@ const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
 const TOUCH_MASK_ORIENTATION: u32 = 0x0000_0002;
 const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
 
-/// The five mouse buttons of the pointer button word. `btn::ERASER` is a pen flag, not a button.
-const MOUSE_BUTTONS: u16 =
-    btn::PRIMARY | btn::SECONDARY | btn::AUXILIARY | btn::BACK | btn::FORWARD;
-
 /// How often the target display's geometry is re-read.
 const GEOMETRY_REFRESH: Duration = Duration::from_millis(500);
-
-/// How long after a `POINTER_DOWN`/`UP`/`CANCEL` a restated button word on a move-type frame may
-/// not press the first button or release the last one.
-///
-/// Moves ride the unordered fast channel and Down/Up the reliable one, and the injector takes
-/// whichever queue `select!` picks, so a move the client sent *before* its Up can be injected
-/// *after* it. The two queues are drained within milliseconds of each other; 250 ms is far past
-/// any reorder and far short of anything a person does on purpose.
-const RESTATE_GUARD: Duration = Duration::from_millis(250);
 
 /// At most one line per this interval for a failure that repeats per event.
 const FAILURE_LOG_INTERVAL_NS: u64 = 1_000_000_000;
@@ -491,7 +479,7 @@ pub struct Injector {
     lost: bool,
     suppressed_positional: u64,
     buttons: u16,
-    /// When the last `POINTER_DOWN`/`UP`/`CANCEL` was injected; see [`RESTATE_GUARD`].
+    /// When the last `POINTER_DOWN`/`UP`/`CANCEL` was injected; see `buttons::RESTATE_GUARD`.
     last_authoritative: Option<Instant>,
     restate_guard: bool,
     restates_ignored: u64,
@@ -768,6 +756,12 @@ impl Injector {
         self.buttons
     }
 
+    /// Drop `mask` from the button word without posting releases: a newer injector on this
+    /// display holds those buttons now (see `successor_buttons`).
+    pub fn forget_buttons(&mut self, mask: u16) {
+        self.buttons &= !mask;
+    }
+
     pub fn release_all(&mut self) {
         self.scratch.clear();
         button_transitions(self.buttons, 0, &mut self.scratch);
@@ -823,7 +817,7 @@ impl Injector {
     ///
     /// `authoritative` is a `POINTER_DOWN`/`UP`/`CANCEL`, which travel in order on the reliable
     /// channel. Everything else restates the word on the unordered fast channel, and a
-    /// restatement may not cross zero inside [`RESTATE_GUARD`] of an authoritative frame. While
+    /// restatement may not cross zero inside `buttons::RESTATE_GUARD` of an authoritative frame. While
     /// a `positional` frame's display does not resolve, it may release but never press.
     fn next_buttons(&mut self, word: u16, authoritative: bool, positional: bool) -> u16 {
         let mut next = if authoritative {
@@ -889,18 +883,34 @@ impl Injector {
                 self.withhold();
             } else {
                 let (ax, ay) = self.abs(x, y);
-                self.scratch.push(mouse_input(
-                    ax,
-                    ay,
-                    0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                ));
+                self.scratch
+                    .push(mouse_input(ax, ay, 0, self.abs_move_flags()));
             }
         }
         let authoritative = matches!(phase, Phase::Down | Phase::Up | Phase::Cancel);
+        let buttons = if authoritative {
+            transition_word(phase, buttons)
+        } else {
+            buttons
+        };
         let next = self.next_buttons(buttons, authoritative, true);
         button_transitions(self.buttons, next, &mut self.scratch);
         self.buttons = next;
+    }
+
+    /// Absolute move flags. While a button is held each move is part of a drag's path, so it is
+    /// marked not to be merged: Windows otherwise keeps only the newest `WM_MOUSEMOVE` of a
+    /// batch, and a paint stroke or a selection drag loses its intermediate points.
+    fn abs_move_flags(&self) -> MOUSE_EVENT_FLAGS {
+        self.drag_flag() | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+    }
+
+    fn drag_flag(&self) -> MOUSE_EVENT_FLAGS {
+        if self.buttons & super::buttons::MOUSE_BUTTONS != 0 {
+            MOUSEEVENTF_MOVE_NOCOALESCE
+        } else {
+            MOUSE_EVENT_FLAGS(0)
+        }
     }
 
     /// Inject one relative pointer movement.
@@ -933,8 +943,12 @@ impl Injector {
         let confined = matches!(self.live.pointer_scope(), PointerScope::Display);
         if dx != 0 || dy != 0 {
             if os_curve {
-                self.scratch
-                    .push(mouse_input(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE));
+                self.scratch.push(mouse_input(
+                    dx as i32,
+                    dy as i32,
+                    0,
+                    self.drag_flag() | MOUSEEVENTF_MOVE,
+                ));
             } else if confined && self.lost {
                 self.withhold();
             } else {
@@ -943,7 +957,7 @@ impl Injector {
                     to_absolute(pos.x, self.virt.left, self.virt.width),
                     to_absolute(pos.y, self.virt.top, self.virt.height),
                     0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    self.abs_move_flags(),
                 ));
             }
         }
@@ -1065,12 +1079,8 @@ impl Injector {
                 } else {
                     for s in &samples[..samples.len() - 1] {
                         let (ax, ay) = self.abs(s.x, s.y);
-                        self.scratch.push(mouse_input(
-                            ax,
-                            ay,
-                            0,
-                            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        ));
+                        self.scratch
+                            .push(mouse_input(ax, ay, 0, self.abs_move_flags()));
                     }
                 }
                 let last = samples[samples.len() - 1];
@@ -1637,22 +1647,6 @@ fn finish_contact(contacts: &mut HashMap<u32, Contact>, id: u32, step: ContactSt
 
 /// What a move-type frame's restated button word may change.
 ///
-/// Pointer Events guarantee that the first button pressed fires `pointerdown` and the last one
-/// released fires `pointerup`; only a *chorded* change (a second button while one is held) is a
-/// `pointermove`. So a move-type frame whose word crosses zero is restating a state that a
-/// `POINTER_DOWN`/`UP` owns. Just after one of those it is a late frame from the other side of
-/// it, and honouring it re-presses a button the user released, or releases one mid-drag.
-/// Outside the guard it is honoured, which is what recovers a press or a release the page
-/// never saw (a drag entering the stage with a button already down).
-fn restated_buttons(current: u16, restated: u16, since_authoritative: Option<Duration>) -> u16 {
-    let crosses = (current & MOUSE_BUTTONS == 0) != (restated & MOUSE_BUTTONS == 0);
-    if crosses && since_authoritative.is_some_and(|d| d < RESTATE_GUARD) {
-        current
-    } else {
-        restated
-    }
-}
-
 /// A pixel on the virtual desktop as a `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
 /// coordinate along one axis.
 ///
@@ -2411,32 +2405,6 @@ mod tests {
     }
 
     #[test]
-    fn a_late_restatement_cannot_undo_a_press_or_a_release() {
-        let just = Some(Duration::from_millis(2));
-        let long_ago = Some(Duration::from_secs(5));
-        let p = btn::PRIMARY;
-        let s = btn::SECONDARY;
-
-        // end of a drag: Up injected, then the stroke's last batch (still PRIMARY) arrives
-        assert_eq!(restated_buttons(0, p, just), 0);
-        // start of a drag: Down injected, then the hover move sent before it arrives
-        assert_eq!(restated_buttons(p, 0, just), p);
-        // a chord is a move by definition, and it is honoured
-        assert_eq!(restated_buttons(p, p | s, just), p | s);
-        assert_eq!(restated_buttons(p | s, p, just), p);
-        // nothing changes: nothing to guard
-        assert_eq!(restated_buttons(p, p, just), p);
-        // long after the last Down/Up the word is honoured, which is what recovers a release
-        // the page never saw
-        assert_eq!(restated_buttons(p, 0, long_ago), 0);
-        assert_eq!(restated_buttons(0, p, long_ago), p);
-        // no Down/Up yet this session: honoured
-        assert_eq!(restated_buttons(0, p, None), p);
-        // the eraser bit is not a mouse button and does not count as one held
-        assert_eq!(restated_buttons(0, btn::ERASER, just), btn::ERASER);
-    }
-
-    #[test]
     fn a_repeating_failure_is_counted_every_time_and_logged_once_a_second() {
         let gate = LogGate::new();
         let t0 = 5_000_000_000u64;
@@ -2687,6 +2655,51 @@ mod tests {
         );
         // leave nothing for Drop/teardown to release for real
         inj.buttons = 0;
+        inj.scratch.clear();
+    }
+
+    /// A tap whose down reached the page with `buttons` 0 still presses, and a drag's moves are
+    /// marked not to be merged while a hover's are left to Windows. Nothing is sent.
+    #[test]
+    fn a_buttonless_down_guesses_no_button_and_only_drag_moves_skip_coalescing() {
+        let mut inj = Injector::new(ClientProfile::default());
+        let moves_nocoalesce = |inputs: &[INPUT]| {
+            inputs
+                .iter()
+                .filter(|i| {
+                    i.r#type == INPUT_MOUSE
+                        && unsafe { i.Anonymous.mi.dwFlags }.contains(MOUSEEVENTF_MOVE)
+                })
+                .map(|i| unsafe { i.Anonymous.mi.dwFlags }.contains(MOUSEEVENTF_MOVE_NOCOALESCE))
+                .collect::<Vec<_>>()
+        };
+        inj.scratch.clear();
+        inj.push_mouse_pointer(0.4, 0.4, 0, Phase::Move);
+        assert_eq!(
+            moves_nocoalesce(&inj.scratch),
+            vec![false],
+            "a hover move coalesces"
+        );
+        inj.scratch.clear();
+        inj.push_mouse_pointer(0.5, 0.5, 0, Phase::Down);
+        assert_eq!(inj.buttons, 0, "a down naming no button presses none");
+        assert!(!presses_left(&inj.scratch));
+        inj.scratch.clear();
+        inj.push_mouse_pointer(0.5, 0.5, btn::PRIMARY, Phase::Down);
+        assert!(presses_left(&inj.scratch));
+        inj.scratch.clear();
+        inj.push_mouse_pointer(0.6, 0.6, btn::PRIMARY, Phase::Move);
+        assert_eq!(
+            moves_nocoalesce(&inj.scratch),
+            vec![true],
+            "a drag move does not"
+        );
+        inj.scratch.clear();
+        inj.push_mouse_pointer(0.6, 0.6, btn::PRIMARY, Phase::Up);
+        assert_eq!(
+            inj.buttons, 0,
+            "an up still reporting its button releases it"
+        );
         inj.scratch.clear();
     }
 

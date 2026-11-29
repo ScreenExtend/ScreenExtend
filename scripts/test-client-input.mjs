@@ -33,7 +33,8 @@ const chan = (label) => ({
   send(buf) {
     sent.push({
       label,
-      bytes: new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength || buf.length),
+      // a copy, as RTCDataChannel.send makes: the page reuses its frame buffers
+      bytes: new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength || buf.length).slice(),
     });
   },
   close() {},
@@ -55,7 +56,13 @@ const ctx = {
   setTimeout: () => 0,
   clearTimeout() {},
   TextEncoder,
-  MessageChannel: class { constructor() { this.port1 = { postMessage() {} }; this.port2 = {}; } },
+  MessageChannel: class {
+    constructor() {
+      const port2 = {};
+      this.port2 = port2;
+      this.port1 = { postMessage() { ctx.__flush = () => { if (port2.onmessage) port2.onmessage({}); }; } };
+    }
+  },
   PointerEvent: class { getCoalescedEvents() { return []; } },
   navigator: { maxTouchPoints: 0, keyboard: { lock() {} } },
   document: {
@@ -217,11 +224,174 @@ if (focus) {
   eq('FOCUS_STATE payload', focus.bytes[1], 0);
 } else fail('blur produced no FOCUS_STATE');
 
-// MOUSE_DELTA under pointer lock
+// A touchpad tap (ChromeOS tap-to-click and the like): press and release reported together, so
+// pointerdown and pointerup reach the page in the same instant, sometimes with `buttons` already
+// 0 on the down. Both must leave, down first, on the ordered channel, and the down must press.
+const mouse = (o) => Object.assign({
+  pointerId: 1, pointerType: 'mouse', clientX: 320, clientY: 180, pressure: 0.5,
+  tiltX: 0, tiltY: 0, twist: 0, width: 1, height: 1, buttons: 0, button: 0,
+  preventDefault() {}, getCoalescedEvents: undefined,
+}, o);
+const moveType = listeners.some((l) => l[0] === 'pointerrawupdate') ? 'pointerrawupdate' : 'pointermove';
+const framesOf = (op) => sent.filter((f) => f.bytes[0] === op);
+const pumpFlush = () => { if (ctx.__flush) ctx.__flush(); };
+
+sent.length = 0;
+now = 15_000;
+fire('pointerdown', mouse({ buttons: 1 }));
+fire('pointerup', mouse({ buttons: 0, pressure: 0 }));
+{
+  const tapDown = capture('tap_down_mouse', lastOf(OP.POINTER_DOWN));
+  const tapUp = capture('tap_up_mouse', lastOf(OP.POINTER_UP));
+  if (tapDown && tapUp) {
+    eq('tap: frames sent', sent.length, 2);
+    eq('tap: down goes first', sent.indexOf(tapDown) < sent.indexOf(tapUp), true);
+    eq('tap: down channel', tapDown.label, 'reliable');
+    eq('tap: up channel', tapUp.label, 'reliable');
+    eq('tap: down presses the primary button', view(tapDown).getUint16(38, true), 1);
+    eq('tap: up releases it', view(tapUp).getUint16(38, true), 0);
+  }
+}
+
+// the same tap with `buttons` 0 on the down: `button` says which one went down
+sent.length = 0;
+fire('pointerdown', mouse({ buttons: 0 }));
+fire('pointerup', mouse({ buttons: 0, pressure: 0 }));
+{
+  const d = capture('tap_down_no_buttons', lastOf(OP.POINTER_DOWN));
+  if (d) eq('tap with buttons=0 on the down still presses', view(d).getUint16(38, true), 1);
+  const u = lastOf(OP.POINTER_UP);
+  if (u) eq('and its up releases', view(u).getUint16(38, true), 0);
+}
+// an up that still reports its own button held releases it anyway
+sent.length = 0;
+fire('pointerdown', mouse({ buttons: 2, button: 2 }));
+fire('pointerup', mouse({ buttons: 2, button: 2, pressure: 0 }));
+{
+  const u = lastOf(OP.POINTER_UP);
+  if (u) eq('an up still reporting its button releases it', view(u).getUint16(38, true), 0);
+}
+
+// a positional move still queued when the tap lands is older than the down and is not sent
+// after it, where it would restate the old button word
+sent.length = 0;
+fire(moveType, mouse({ clientX: 300 }));
+fire(moveType, mouse({ clientX: 310 }));
+fire('pointerdown', mouse({ buttons: 1, clientX: 312 }));
+fire('pointerup', mouse({ clientX: 312, pressure: 0 }));
+pumpFlush();
+{
+  const downAt = sent.findIndex((f) => f.bytes[0] === OP.POINTER_DOWN);
+  const after = sent.slice(downAt + 1).filter((f) => f.bytes[0] === OP.POINTER_MOVE || f.bytes[0] === OP.POINTER_MOVE_BATCH);
+  eq('no queued move is sent after the down it preceded', after.length, 0);
+}
+
+// under pointer lock the down carries no position: motion still queued goes first, on the
+// down's own channel, so the click lands where the cursor was taken
 ctx.document.pointerLockElement = {};
+pumpFlush();
+sent.length = 0;
+fire(moveType, mouse({ movementX: 4, movementY: 0 }));
+fire(moveType, mouse({ movementX: 6, movementY: 0 }));
+fire('pointerdown', mouse({ buttons: 1 }));
+fire('pointerup', mouse({ pressure: 0 }));
+{
+  const deltas = framesOf(OP.MOUSE_DELTA);
+  const downAt = sent.findIndex((f) => f.bytes[0] === OP.POINTER_DOWN);
+  const queued = deltas[deltas.length - 1];
+  if (!queued) fail('the queued locked motion was never sent');
+  else {
+    eq('locked motion queued at the tap goes before the down', sent.indexOf(queued) < downAt, true);
+    eq('and on the reliable channel', queued.label, 'reliable');
+    eq('carrying the motion that was queued', view(queued).getInt16(2, true), 6);
+    capture('mouse_delta_before_press', queued);
+  }
+}
+ctx.document.pointerLockElement = null;
+pumpFlush();
+
+// a click with no pointerdown before it is sent as a press and release
+sent.length = 0;
+// a second after the last pointerup, so it is nobody's click
+now = 17_000;
+fire('click', mouse({ button: 0, pointerType: '' }));
+{
+  const d = capture('click_only_down', lastOf(OP.POINTER_DOWN));
+  const u = capture('click_only_up', lastOf(OP.POINTER_UP));
+  if (d && u) {
+    eq('click-only: down then up', sent.indexOf(d) < sent.indexOf(u), true);
+    eq('click-only: both reliable', d.label + '/' + u.label, 'reliable/reliable');
+    eq('click-only: down presses', view(d).getUint16(38, true), 1);
+    eq('click-only: up releases', view(u).getUint16(38, true), 0);
+    eq('click-only: counted', ctx.RemoteInput.clickOnlyTaps, 1);
+  }
+}
+// and a click that ends a press the page saw adds nothing
+sent.length = 0;
+fire('pointerdown', mouse({ buttons: 1 }));
+fire('pointerup', mouse({ pressure: 0 }));
+fire('click', mouse({ button: 0 }));
+eq('a click after its own pointerdown sends no second press', framesOf(OP.POINTER_DOWN).length, 1);
+// nor one ending a press held for seconds (the end of a drag)
+sent.length = 0;
+fire('pointerdown', mouse({ buttons: 1 }));
+now = 25_000;
+fire('pointerup', mouse({ pressure: 0 }));
+fire('click', mouse({ button: 0 }));
+eq('a click ending a long press sends no second press', framesOf(OP.POINTER_DOWN).length, 1);
+// a touch tap gets no click (touchend is cancelled), so its down must not cover a later one
+sent.length = 0;
+fire('pointerdown', mouse({ pointerType: 'touch', pointerId: 4, buttons: 1 }));
+fire('pointerup', mouse({ pointerType: 'touch', pointerId: 4, pressure: 0 }));
+now = 30_000;
+fire('click', mouse({ button: 0 }));
+eq('a click-only tap after a touch tap is still sent', framesOf(OP.POINTER_DOWN).length, 2);
+
+// a chord (a second button while one is held) is a move, and goes on the reliable channel
+sent.length = 0;
+fire('pointerdown', mouse({ buttons: 1 }));
+fire(moveType, mouse({ buttons: 3, clientX: 330 }));
+{
+  const chord = lastOf(OP.POINTER_MOVE);
+  if (!chord) fail('the chord was never sent');
+  else {
+    eq('chord channel', chord.label, 'reliable');
+    eq('chord button word', view(chord).getUint16(38, true), 3);
+    capture('pointer_move_chord', chord);
+  }
+}
+fire('pointerup', mouse({ buttons: 0, pressure: 0 }));
+pumpFlush();
+
+// a stroke still queued when a chord lands is the drag's path: it goes first, on the chord's
+// channel, not thrown away
+{
+  const withSamples = (x) => mouse({
+    buttons: 1, clientX: x,
+    getCoalescedEvents: () => [mouse({ buttons: 1, clientX: x - 1 }), mouse({ buttons: 1, clientX: x })],
+  });
+  fire('pointerdown', mouse({ buttons: 1, clientX: 300 }));
+  pumpFlush();
+  fire(moveType, withSamples(302));
+  fire(moveType, withSamples(306));
+  sent.length = 0;
+  fire(moveType, mouse({ buttons: 3, clientX: 310 }));
+  const batch = lastOf(OP.POINTER_MOVE_BATCH);
+  const chord = lastOf(OP.POINTER_MOVE);
+  if (!batch) fail('the stroke queued before a chord was thrown away');
+  else {
+    eq('the queued stroke goes on the reliable channel', batch.label, 'reliable');
+    eq('the queued stroke goes before the chord', sent.indexOf(batch) < sent.indexOf(chord), true);
+  }
+  fire('pointerup', mouse({ buttons: 0, pressure: 0 }));
+  pumpFlush();
+}
+
+// MOUSE_DELTA under pointer lock, with the secondary button already held
+ctx.document.pointerLockElement = {};
+fire('pointerdown', mouse({ buttons: 2, button: 2 }));
 sent.length = 0;
 now = 20_000;
-const moveType = listeners.some((l) => l[0] === 'pointerrawupdate') ? 'pointerrawupdate' : 'pointermove';
 fire(moveType, {
   pointerId: 1, pointerType: 'mouse', clientX: 640, clientY: 360,
   movementX: -5, movementY: 3, pressure: 0, tiltX: 0, tiltY: 0, twist: 0,
@@ -236,6 +406,7 @@ if (delta) {
   eq('MOUSE_DELTA buttons', d.getUint16(6, true), 2);
   eq('MOUSE_DELTA flags byte (no unadjusted grant)', d.getUint8(8), 0);
 }
+fire('pointerup', mouse({ buttons: 0, button: 2, pressure: 0 }));
 ctx.document.pointerLockElement = null;
 
 // STATS: the v4 telemetry frame, video catch-up tail included
@@ -257,6 +428,88 @@ if (st) {
   eq('STATS video peak local lateness us', v.getUint32(112, true), 140250);
   eq('STATS video late state', v.getUint8(116), 2);
 }
+
+// a host that never advertised MOTION_CHANNEL would drop every frame sent on it
+eq('no motion channel against a host that never offered one', 'motion' in channels, false);
+
+// A PONG read on the old channel after teardown sets the capability bits while input is
+// inactive. The next session's first PONG carries the same bits and changes nothing, so the
+// motion channel has to be opened when input becomes active again.
+{
+  const oldReliable = channels.reliable;
+  ctx.RemoteInput.teardown();
+  const pong = new ArrayBuffer(19);
+  const pv = new DataView(pong);
+  pv.setUint8(0, 0x61);
+  pv.setUint16(17, 1 << 6, true);
+  oldReliable.onmessage({ data: pong });
+  ctx.RemoteInput.setup({ createDataChannel(label) { channels[label] = chan(label); return channels[label]; } });
+  channels.reliable.onmessage({ data: pong });
+  eq('a session whose bits were read while inactive still opens the motion channel', 'motion' in channels, true);
+}
+
+// Tail-loss probe: a click or key is followed by three PINGs on `fast`, a no-op on every host,
+// so a lost click is repaired by fast retransmit rather than the retransmission timer.
+{
+  const timers = [];
+  ctx.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  const runTimers = () => { let n = 0; while (timers.length && n++ < 50) timers.shift()(); };
+  sent.length = 0;
+  fire('pointerdown', mouse({ buttons: 1 }));
+  fire('pointerup', mouse({ pressure: 0 }));
+  runTimers();
+  const probes = sent.filter((f) => f.bytes[0] === 0x60);
+  eq('a click is followed by three probes', probes.length, 3);
+  eq('every probe is a 9-byte PING on fast', probes.every((f) => f.label === 'fast' && f.bytes.length === 9), true);
+  sent.length = 0;
+  fire('keydown', { code: 'KeyB', key: 'b', repeat: false, preventDefault() {}, getModifierState: () => false });
+  runTimers();
+  eq('a key is followed by three probes', sent.filter((f) => f.bytes[0] === 0x60).length, 3);
+  ctx.setTimeout = () => 0;
+}
+
+// Locked motion still queued goes ahead of a wheel, on the ordered channel: the scroll acts
+// where the cursor was taken.
+ctx.document.pointerLockElement = {};
+pumpFlush();
+sent.length = 0;
+fire(moveType, mouse({ movementX: 3 }));
+fire(moveType, mouse({ movementX: 5 }));
+fire('wheel', { deltaX: 0, deltaY: 120, deltaZ: 0, deltaMode: 0, preventDefault() {} });
+{
+  const wheelAt = sent.findIndex((f) => f.bytes[0] === OP.WHEEL);
+  const queued = framesOf(OP.MOUSE_DELTA).pop();
+  if (!queued) fail('the queued motion was never sent');
+  else {
+    eq('queued motion goes ahead of the wheel', sent.indexOf(queued) < wheelAt, true);
+    eq('on the reliable channel', queued.label, 'reliable');
+    eq('carrying the queued motion', view(queued).getInt16(2, true), 5);
+  }
+}
+
+// Fractions add up instead of truncating away, and a delta past i16 is split, not clamped.
+pumpFlush();
+sent.length = 0;
+for (let i = 0; i < 3; i++) { fire(moveType, mouse({ movementX: 0.6 })); pumpFlush(); }
+eq('three 0.6 moves send one whole count', framesOf(OP.MOUSE_DELTA).reduce((a, f) => a + view(f).getInt16(2, true), 0), 1);
+pumpFlush();
+sent.length = 0;
+fire(moveType, mouse({ movementX: 40000 }));
+pumpFlush();
+eq('a 40000-count move is split into i16 frames', framesOf(OP.MOUSE_DELTA).map((f) => view(f).getInt16(2, true)).join(','), '32767,7233');
+
+// A closed motion channel is let go and reopened, not left to swallow traffic or force the
+// fallback for the rest of the session.
+{
+  const before = channels.motion;
+  before.onclose();
+  now += 2000;
+  pumpFlush();
+  fire(moveType, mouse({ movementX: 2 }));
+  eq('a closed motion channel is reopened', channels.motion !== before, true);
+}
+ctx.document.pointerLockElement = null;
+pumpFlush();
 
 if (!vectors.length) fail('no vectors were captured');
 

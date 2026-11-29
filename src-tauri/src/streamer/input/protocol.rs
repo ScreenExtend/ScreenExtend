@@ -833,6 +833,11 @@ pub mod hostcap {
     /// sequence is behind one already injected. A client that does not see this bit can skip
     /// the two bytes; sending them to a host that ignores them costs nothing either way.
     pub const INPUT_SEQUENCE: u16 = 1 << 5;
+    /// Accepts a `motion` data channel (unordered, fully reliable) and routes what arrives on
+    /// it like any other channel. Relative motion is an increment, so it may arrive in any
+    /// order but must arrive; a client sends `MOUSE_DELTA` there only after seeing this bit,
+    /// because an older host ignores the label.
+    pub const MOTION_CHANNEL: u16 = 1 << 6;
 }
 
 /// The bits this build sets.
@@ -840,7 +845,8 @@ pub const HOST_CAPABILITIES: u16 = hostcap::KEYFRAME_REQUEST
     | hostcap::STATS_V2
     | hostcap::INPUT_TIMESTAMP
     | hostcap::INPUT_EVENT_FLAGS
-    | hostcap::INPUT_SEQUENCE;
+    | hostcap::INPUT_SEQUENCE
+    | hostcap::MOTION_CHANNEL;
 
 /// What is true of this session now, as opposed to what the host can do. A byte after the
 /// capabilities; a client that reads fewer bytes sees none of these.
@@ -1150,6 +1156,10 @@ mod tests {
         assert!(
             caps & hostcap::INPUT_SEQUENCE != 0,
             "the fast-channel sequence is read and reorder-gated"
+        );
+        assert!(
+            caps & hostcap::MOTION_CHANNEL != 0,
+            "the motion channel is accepted"
         );
         assert!(
             caps & hostcap::UNRELIABLE_MOVE_CHANNEL == 0,
@@ -1705,6 +1715,70 @@ mod tests {
                 assert_eq!(dy, 3);
                 assert_eq!(buttons, 2);
                 assert!(!unadjusted, "the client had no unadjustedMovement grant");
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+    }
+
+    /// A touchpad tap reaches the page as pointerdown and pointerup in the same instant. Both go
+    /// on the ordered channel, the down presses, the up releases, and whatever the tap looked like
+    /// on the page the host reads one click.
+    #[test]
+    fn a_touchpad_tap_reaches_the_host_as_a_press_then_a_release() {
+        let pointer = |name: &str| {
+            let (channel, bytes) = vector(name);
+            assert_eq!(channel, "reliable", "{name}");
+            let parsed = parse(&bytes).expect(name);
+            assert!(!parsed.fast, "{name} must not go on the lossy queue");
+            match parsed.ev {
+                InputEvent::Pointer {
+                    source,
+                    phase,
+                    buttons,
+                    ..
+                } => (source, phase, buttons),
+                other => panic!("{name} parsed as {other:?}"),
+            }
+        };
+        for (down, up) in [
+            ("tap_down_mouse", "tap_up_mouse"),
+            ("click_only_down", "click_only_up"),
+        ] {
+            assert_eq!(
+                pointer(down),
+                (SRC_MOUSE, Phase::Down, btn::PRIMARY),
+                "{down}"
+            );
+            assert_eq!(pointer(up), (SRC_MOUSE, Phase::Up, 0), "{up}");
+        }
+        // the page reported `buttons` 0 on the down; `button` said which went down
+        assert_eq!(
+            pointer("tap_down_no_buttons"),
+            (SRC_MOUSE, Phase::Down, btn::PRIMARY)
+        );
+    }
+
+    /// Frames that must not be lost or overtaken go on the reliable channel even when their
+    /// opcode is a fast one: locked motion queued at a press, and a chord.
+    #[test]
+    fn motion_ahead_of_a_press_and_a_chord_ride_the_ordered_channel() {
+        let (channel, bytes) = vector("mouse_delta_before_press");
+        assert_eq!(channel, "reliable");
+        let parsed = parse(&bytes).expect("mouse_delta_before_press");
+        assert_eq!(parsed.seq, None, "only the fast channel is sequenced");
+        match parsed.ev {
+            InputEvent::MouseDelta { dx, buttons, .. } => {
+                assert_eq!(dx, 6);
+                assert_eq!(buttons, 0, "sent before the press, with the word before it");
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+        let (channel, bytes) = vector("pointer_move_chord");
+        assert_eq!(channel, "reliable");
+        match parse(&bytes).expect("pointer_move_chord").ev {
+            InputEvent::Pointer { phase, buttons, .. } => {
+                assert_eq!(phase, Phase::Move);
+                assert_eq!(buttons, btn::PRIMARY | btn::SECONDARY);
             }
             other => panic!("parsed as {other:?}"),
         }

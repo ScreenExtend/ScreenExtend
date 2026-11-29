@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CGPoint;
 
+use super::buttons::{restated_buttons, transition_word, ClickCounter, DEFAULT_DOUBLE_CLICK_NS};
 use super::protocol::{
     btn, positions_cursor, InputEvent, Lifecycle, MoveSample, Phase, SRC_MOUSE, SRC_PEN, SRC_TOUCH,
 };
 use super::{ClientPlatform, ClientProfile, DisplayRect, PointerScope, SharedLiveInput};
+use crate::streamer::audio::host_now_ns;
 
 pub const NAME: &str = "macos-cgevent";
 
@@ -43,6 +45,7 @@ unsafe extern "C" {
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     fn CGEventKeyboardSetUnicodeString(
         event: CGEventRef,
         length: usize,
@@ -76,6 +79,8 @@ const MB_X1: u32 = 3;
 const MB_X2: u32 = 4;
 
 // CGEventField
+const FIELD_CLICK_STATE: u32 = 1;
+const FIELD_PRESSURE: u32 = 2;
 const FIELD_BUTTON_NUMBER: u32 = 3;
 const FIELD_DELTA_X: u32 = 4;
 const FIELD_DELTA_Y: u32 = 5;
@@ -311,6 +316,13 @@ pub struct Injector {
     /// Last probed injection tier. TCC can be granted or revoked at runtime, so it is
     /// re-probed with the geometry.
     tier: super::InputBackend,
+    /// When the last `POINTER_DOWN`/`UP`/`CANCEL` (or a focus-loss release) was injected; see
+    /// `buttons::RESTATE_GUARD`.
+    last_authoritative: Option<Instant>,
+    clicks: ClickCounter,
+    /// Per `CGMouseButton`: the click count its press carried, which its drags and its release
+    /// repeat.
+    click_state: [i64; 5],
 }
 
 impl Injector {
@@ -364,6 +376,9 @@ impl Injector {
             live,
             warned_drop: false,
             tier,
+            last_authoritative: None,
+            clicks: ClickCounter::new(double_click_interval_ns()),
+            click_state: [0; 5],
         }
     }
 
@@ -459,14 +474,30 @@ impl Injector {
         }
     }
 
+    /// The button word this injector has actually posted.
+    pub fn buttons(&self) -> u16 {
+        self.buttons
+    }
+
+    /// Drop `mask` from the button word without posting releases: a newer injector on this
+    /// display holds those buttons now (see `successor_buttons`).
+    pub fn forget_buttons(&mut self, mask: u16) {
+        self.buttons &= !mask;
+    }
+
     pub fn release_all(&mut self) {
         let pos = self.pos;
         self.button_transitions(self.buttons, 0, pos);
         self.buttons = 0;
-        let held: Vec<u16> = self.down_keys.drain().collect();
-        for kc in held {
+        // as authoritative as an Up: a fast frame sent before the blur must not press again
+        self.last_authoritative = Some(Instant::now());
+        // posted from a moved-out set and handed back: no allocation either way
+        let held = std::mem::take(&mut self.down_keys);
+        for &kc in &held {
             self.post_key(kc, false, 0);
         }
+        self.down_keys = held;
+        self.down_keys.clear();
         self.mods = 0;
     }
 
@@ -476,6 +507,7 @@ impl Injector {
             Phase::Cancel => {
                 self.button_transitions(self.buttons, 0, self.pos);
                 self.buttons = 0;
+                self.last_authoritative = Some(Instant::now());
                 return;
             }
             // an absolute move is proof the client is not locked, for clients that never send
@@ -491,8 +523,25 @@ impl Injector {
             self.pos = pos;
             self.motion(pos, self.buttons, dx, dy);
         }
+        let buttons = self.next_buttons(buttons, phase);
         self.button_transitions(self.buttons, buttons, self.pos);
         self.buttons = buttons;
+    }
+
+    /// The button word a frame leaves behind. A Down/Up owns the transition and is read for
+    /// what it means, not its literal word; anything else is a restatement from the unordered
+    /// fast channel and may not cross zero just after one.
+    fn next_buttons(&mut self, word: u16, phase: Phase) -> u16 {
+        if matches!(phase, Phase::Down | Phase::Up | Phase::Cancel) {
+            self.last_authoritative = Some(Instant::now());
+            transition_word(phase, word)
+        } else {
+            restated_buttons(
+                self.buttons,
+                word,
+                self.last_authoritative.map(|t| t.elapsed()),
+            )
+        }
     }
 
     /// The rectangle a pointer-locked cursor may not leave: this session's own screen for
@@ -516,74 +565,67 @@ impl Injector {
         let ny = (base.y + dy as f64).clamp(b.top as f64, (b.top + b.height as i32) as f64);
         let pos = CGPoint { x: nx, y: ny };
         self.motion(pos, self.buttons, dx as i64, dy as i64);
+        let buttons = self.next_buttons(buttons, Phase::Move);
         self.button_transitions(self.buttons, buttons, pos);
         self.buttons = buttons;
         self.pos = pos;
     }
 
     fn motion(&self, pos: CGPoint, buttons: u16, dx: i64, dy: i64) {
-        let (etype, button) = if buttons & btn::PRIMARY != 0 {
-            (ET_LEFT_DRAG, MB_LEFT)
-        } else if buttons & btn::SECONDARY != 0 {
-            (ET_RIGHT_DRAG, MB_RIGHT)
-        } else if buttons & btn::AUXILIARY != 0 {
-            (ET_OTHER_DRAG, MB_CENTER)
-        } else if buttons & btn::BACK != 0 {
-            (ET_OTHER_DRAG, MB_X1)
-        } else if buttons & btn::FORWARD != 0 {
-            (ET_OTHER_DRAG, MB_X2)
+        let (etype, button) = drag_kind(buttons);
+        // a drag carries its press's click count and pressure, as a hardware one does
+        let shape = if etype == ET_MOUSE_MOVED {
+            ClickShape::NONE
         } else {
-            (ET_MOUSE_MOVED, MB_LEFT)
+            ClickShape::pressed(self.click_state[button as usize])
         };
-        self.post_mouse(etype, pos, button, dx, dy);
+        self.post_mouse(etype, pos, button, dx, dy, shape);
     }
 
-    fn button_transitions(&self, old: u16, new: u16, pos: CGPoint) {
+    fn button_transitions(&mut self, old: u16, new: u16, pos: CGPoint) {
         let changed = old ^ new;
-        let down = |bit: u16| new & bit != 0;
-        if changed & btn::PRIMARY != 0 {
-            let t = if down(btn::PRIMARY) {
-                ET_LEFT_DOWN
+        for (bit, button) in BUTTON_MAP {
+            if changed & bit == 0 {
+                continue;
+            }
+            let i = button as usize;
+            let down = new & bit != 0;
+            let etype = transition_type(button, down);
+            if down {
+                let now = host_now_ns();
+                self.click_state[i] = self.clicks.press(button, now, pos.x, pos.y);
+                self.post_mouse(
+                    etype,
+                    pos,
+                    button,
+                    0,
+                    0,
+                    ClickShape::pressed(self.click_state[i]),
+                );
             } else {
-                ET_LEFT_UP
-            };
-            self.post_mouse(t, pos, MB_LEFT, 0, 0);
-        }
-        if changed & btn::SECONDARY != 0 {
-            let t = if down(btn::SECONDARY) {
-                ET_RIGHT_DOWN
-            } else {
-                ET_RIGHT_UP
-            };
-            self.post_mouse(t, pos, MB_RIGHT, 0, 0);
-        }
-        if changed & btn::AUXILIARY != 0 {
-            let t = if down(btn::AUXILIARY) {
-                ET_OTHER_DOWN
-            } else {
-                ET_OTHER_UP
-            };
-            self.post_mouse(t, pos, MB_CENTER, 0, 0);
-        }
-        if changed & btn::BACK != 0 {
-            let t = if down(btn::BACK) {
-                ET_OTHER_DOWN
-            } else {
-                ET_OTHER_UP
-            };
-            self.post_mouse(t, pos, MB_X1, 0, 0);
-        }
-        if changed & btn::FORWARD != 0 {
-            let t = if down(btn::FORWARD) {
-                ET_OTHER_DOWN
-            } else {
-                ET_OTHER_UP
-            };
-            self.post_mouse(t, pos, MB_X2, 0, 0);
+                // the minimum hold for a tap is the injector loop's (`ClickHold`), which defers
+                // the Up without stopping the thread
+                self.post_mouse(
+                    etype,
+                    pos,
+                    button,
+                    0,
+                    0,
+                    ClickShape::released(self.click_state[i]),
+                );
+            }
         }
     }
 
-    fn post_mouse(&self, etype: u32, pos: CGPoint, button: u32, dx: i64, dy: i64) {
+    fn post_mouse(
+        &self,
+        etype: u32,
+        pos: CGPoint,
+        button: u32,
+        dx: i64,
+        dy: i64,
+        shape: ClickShape,
+    ) {
         unsafe {
             let ev = CGEventCreateMouseEvent(self.source, etype, pos, button);
             if ev.is_null() {
@@ -591,6 +633,10 @@ impl Injector {
             }
             if button > MB_CENTER {
                 CGEventSetIntegerValueField(ev, FIELD_BUTTON_NUMBER, button as i64);
+            }
+            if shape.count > 0 {
+                CGEventSetIntegerValueField(ev, FIELD_CLICK_STATE, shape.count);
+                CGEventSetDoubleValueField(ev, FIELD_PRESSURE, shape.pressure);
             }
             if dx != 0 || dy != 0 {
                 CGEventSetIntegerValueField(ev, FIELD_DELTA_X, dx);
@@ -778,6 +824,7 @@ impl Injector {
                     (pos.x - prev.x).round() as i64,
                     (pos.y - prev.y).round() as i64,
                 );
+                let buttons = self.next_buttons(buttons, Phase::Move);
                 self.button_transitions(self.buttons, buttons, pos);
                 self.buttons = buttons;
             }
@@ -833,6 +880,89 @@ impl Drop for Injector {
         if !self.source.is_null() {
             unsafe { CFRelease(self.source) };
         }
+    }
+}
+
+/// The click fields a mouse event carries: `kCGMouseEventClickState` and `kCGMouseEventPressure`.
+/// A count of 0 leaves both as `CGEventCreateMouseEvent` made them (a plain move).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClickShape {
+    count: i64,
+    pressure: f64,
+}
+
+impl ClickShape {
+    const NONE: Self = Self {
+        count: 0,
+        pressure: 0.0,
+    };
+
+    /// A press or a drag: the press's count, full pressure, as a hardware mouse reports.
+    fn pressed(count: i64) -> Self {
+        Self {
+            count: count.max(1),
+            pressure: 1.0,
+        }
+    }
+
+    /// A release repeats its press's count, with the pressure gone.
+    fn released(count: i64) -> Self {
+        Self {
+            count: count.max(1),
+            pressure: 0.0,
+        }
+    }
+}
+
+/// `CGMouseButton` for each bit of the pointer button word, in posting order.
+const BUTTON_MAP: [(u16, u32); 5] = [
+    (btn::PRIMARY, MB_LEFT),
+    (btn::SECONDARY, MB_RIGHT),
+    (btn::AUXILIARY, MB_CENTER),
+    (btn::BACK, MB_X1),
+    (btn::FORWARD, MB_X2),
+];
+
+/// The event type and button of a motion with `buttons` held: a drag of the first held button,
+/// or a plain move.
+fn drag_kind(buttons: u16) -> (u32, u32) {
+    for (bit, button) in BUTTON_MAP {
+        if buttons & bit != 0 {
+            let etype = match button {
+                MB_LEFT => ET_LEFT_DRAG,
+                MB_RIGHT => ET_RIGHT_DRAG,
+                _ => ET_OTHER_DRAG,
+            };
+            return (etype, button);
+        }
+    }
+    (ET_MOUSE_MOVED, MB_LEFT)
+}
+
+fn transition_type(button: u32, down: bool) -> u32 {
+    match (button, down) {
+        (MB_LEFT, true) => ET_LEFT_DOWN,
+        (MB_LEFT, false) => ET_LEFT_UP,
+        (MB_RIGHT, true) => ET_RIGHT_DOWN,
+        (MB_RIGHT, false) => ET_RIGHT_UP,
+        (_, true) => ET_OTHER_DOWN,
+        (_, false) => ET_OTHER_UP,
+    }
+}
+
+/// `NSEvent.doubleClickInterval`, the user's own setting, so a remote double-click is as fast
+/// as a local one has to be.
+fn double_click_interval_ns() -> u64 {
+    use objc2::msg_send;
+    use objc2::runtime::AnyClass;
+    let Some(cls) = AnyClass::get(c"NSEvent") else {
+        return DEFAULT_DOUBLE_CLICK_NS;
+    };
+    let secs: f64 = unsafe { msg_send![cls, doubleClickInterval] };
+    if secs.is_finite() && secs > 0.0 {
+        (secs * 1e9) as u64
+    } else {
+        DEFAULT_DOUBLE_CLICK_NS
     }
 }
 
@@ -931,6 +1061,76 @@ mod tests {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+        fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
+    }
+
+    #[test]
+    fn a_held_button_drags_and_nothing_held_moves() {
+        assert_eq!(drag_kind(0), (ET_MOUSE_MOVED, MB_LEFT));
+        assert_eq!(drag_kind(btn::PRIMARY), (ET_LEFT_DRAG, MB_LEFT));
+        assert_eq!(drag_kind(btn::SECONDARY), (ET_RIGHT_DRAG, MB_RIGHT));
+        assert_eq!(drag_kind(btn::AUXILIARY), (ET_OTHER_DRAG, MB_CENTER));
+        assert_eq!(drag_kind(btn::FORWARD), (ET_OTHER_DRAG, MB_X2));
+        // the first held button names the drag, as a chord on hardware does
+        assert_eq!(
+            drag_kind(btn::PRIMARY | btn::SECONDARY),
+            (ET_LEFT_DRAG, MB_LEFT)
+        );
+        // the eraser flag is not a button
+        assert_eq!(drag_kind(btn::ERASER), (ET_MOUSE_MOVED, MB_LEFT));
+    }
+
+    #[test]
+    fn each_button_presses_and_releases_with_its_own_event_type() {
+        assert_eq!(transition_type(MB_LEFT, true), ET_LEFT_DOWN);
+        assert_eq!(transition_type(MB_LEFT, false), ET_LEFT_UP);
+        assert_eq!(transition_type(MB_RIGHT, true), ET_RIGHT_DOWN);
+        assert_eq!(transition_type(MB_RIGHT, false), ET_RIGHT_UP);
+        for b in [MB_CENTER, MB_X1, MB_X2] {
+            assert_eq!(transition_type(b, true), ET_OTHER_DOWN);
+            assert_eq!(transition_type(b, false), ET_OTHER_UP);
+        }
+    }
+
+    #[test]
+    fn a_click_always_carries_a_count_and_its_release_drops_the_pressure() {
+        assert_eq!(ClickShape::pressed(0).count, 1);
+        assert_eq!(
+            ClickShape::pressed(2),
+            ClickShape {
+                count: 2,
+                pressure: 1.0
+            }
+        );
+        assert_eq!(
+            ClickShape::released(2),
+            ClickShape {
+                count: 2,
+                pressure: 0.0
+            }
+        );
+        // a release with no recorded press (a focus-loss release) is still a click of one
+        assert_eq!(ClickShape::released(0).count, 1);
+        assert_eq!(ClickShape::NONE.count, 0);
+    }
+
+    /// The fields land on the event as set: nothing is posted.
+    #[test]
+    fn the_click_count_and_pressure_reach_the_event() {
+        unsafe {
+            let src = CGEventSourceCreate(SOURCE_STATE_HID);
+            let ev =
+                CGEventCreateMouseEvent(src, ET_LEFT_DOWN, CGPoint { x: 10.0, y: 10.0 }, MB_LEFT);
+            assert!(!ev.is_null());
+            CGEventSetIntegerValueField(ev, FIELD_CLICK_STATE, 2);
+            CGEventSetDoubleValueField(ev, FIELD_PRESSURE, 1.0);
+            assert_eq!(CGEventGetIntegerValueField(ev, FIELD_CLICK_STATE), 2);
+            assert_eq!(CGEventGetDoubleValueField(ev, FIELD_PRESSURE), 1.0);
+            CFRelease(ev);
+            if !src.is_null() {
+                CFRelease(src);
+            }
+        }
     }
 
     /// The command modifier has to land on Command for both, from opposite physical keys.

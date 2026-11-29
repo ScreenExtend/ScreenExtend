@@ -444,8 +444,8 @@ channels.reliable.onmessage({ data: pongSeq });
 if (!ctx.RemoteInput.hostCapability('INPUT_SEQUENCE')) fail('bit 5 did not decode as INPUT_SEQUENCE');
 else ok('bit 5 decodes as INPUT_SEQUENCE');
 
-// One counter, shared by every fast frame and advancing by exactly one per frame. The wheel is
-// the frame with no coalescing gate in front of it, so three in a row is a clean read.
+// The wheel is an increment that must arrive in order with the clicks around it: it goes on the
+// ordered channel, where nothing is sequenced.
 pump();
 sent.length = 0;
 now = 6500;
@@ -454,24 +454,54 @@ fire('wheel', wheelEvent);
 fire('wheel', wheelEvent);
 const wheels = sent.filter((s) => s.bytes[0] === OPI.WHEEL);
 if (wheels.length !== 3) fail('expected three WHEEL frames, got ' + wheels.length);
-else if (wheels[0].bytes.length !== 25) fail('sequenced WHEEL is ' + wheels[0].bytes.length + ' bytes, expected 25');
+else if (wheels.some((w) => w.label !== 'reliable')) fail('a WHEEL went out on ' + wheels.map((w) => w.label).join(','));
+else if (wheels[0].bytes.length !== 23) fail('WHEEL is ' + wheels[0].bytes.length + ' bytes on reliable, expected 23 (no sequence)');
+else ok('every WHEEL goes on the ordered channel, stamped and unsequenced');
+
+// One counter, shared by every fast frame and advancing by exactly one per frame: three hover
+// moves, each after the flush that reopens the gate.
+const fastMoves = [];
+for (let i = 0; i < 3; i++) {
+  pump();
+  sent.length = 0;
+  ctx.document.pointerLockElement = null;
+  firePointerMove(pointerEvent({ clientX: 200 + i, clientY: 200 }));
+  const m = lastOf(OPI.POINTER_MOVE);
+  if (m) fastMoves.push(m);
+}
+if (fastMoves.length !== 3 || fastMoves.some((m) => m.label !== 'fast')) fail('expected three fast POINTER_MOVE frames');
 else {
-  ok('a sequenced WHEEL is 25 bytes with the sequence at offset 23');
-  const s0 = seqAt(wheels[0], 23), s1 = seqAt(wheels[1], 23), s2 = seqAt(wheels[2], 23);
+  const s0 = seqAt(fastMoves[0], 48), s1 = seqAt(fastMoves[1], 48), s2 = seqAt(fastMoves[2], 48);
   if (!(s1 === ((s0 + 1) & 0xffff) && s2 === ((s1 + 1) & 0xffff))) {
     fail('the counter went ' + s0 + ', ' + s1 + ', ' + s2 + ': it must advance once per fast frame');
   } else ok('the counter advances by one per fast frame');
 }
 
+// Relative motion rides the unordered reliable `motion` channel once the host takes it, with no
+// sequence (nothing there is dropped for order); without it, the sequenced fast channel.
 pump();
 sent.length = 0;
 ctx.document.pointerLockElement = {};
 firePointerMove(pointerEvent({ movementX: 4, movementY: 4 }));
 ctx.document.pointerLockElement = null;
+const mdMotion = lastOf(OPI.MOUSE_DELTA);
+if (!channels.motion) fail('no motion channel was opened for a host advertising MOTION_CHANNEL');
+else if (!mdMotion || mdMotion.label !== 'motion') fail('MOUSE_DELTA went out on ' + (mdMotion && mdMotion.label) + ' with the motion channel open');
+else if (mdMotion.bytes.length !== 17) fail('MOUSE_DELTA on motion is ' + mdMotion.bytes.length + ' bytes, expected 17');
+else ok('MOUSE_DELTA rides the motion channel, unsequenced, once the host takes it');
+if (channels.motion) channels.motion.readyState = 'closed';
+pump();
+sent.length = 0;
+ctx.document.pointerLockElement = {};
+firePointerMove(pointerEvent({ movementX: 4, movementY: 4 }));
+ctx.document.pointerLockElement = null;
+if (channels.motion) channels.motion.readyState = 'open';
 const md3 = lastOf(OPI.MOUSE_DELTA);
-if (!md3 || md3.bytes.length !== 19) fail('sequenced MOUSE_DELTA is ' + (md3 && md3.bytes.length) + ' bytes, expected 19');
-else if (md3.bytes[8] !== 0) fail('the flags byte moved when the sequence was appended');
-else ok('a sequenced MOUSE_DELTA is 19 bytes with the sequence at offset 17');
+// with the motion channel closed, relative motion takes the ordered channel, never the lossy one
+if (!md3 || md3.label !== 'reliable') fail('MOUSE_DELTA went out on ' + (md3 && md3.label) + ' with the motion channel closed');
+else if (md3.bytes.length !== 17) fail('MOUSE_DELTA on reliable is ' + md3.bytes.length + ' bytes, expected 17 (no sequence)');
+else if (md3.bytes[8] !== 0) fail('the flags byte moved');
+else ok('MOUSE_DELTA falls back to the ordered channel, unsequenced, while motion is closed');
 
 pump();
 sent.length = 0;
@@ -493,11 +523,24 @@ else ok('POINTER_DOWN stays 48 bytes: reliable frames carry no sequence');
 // The batch tail is stamp + reserved + predicted, and the sequence sits past all three.
 sent.length = 0;
 now = 6600;
+pump();
 fire('pointerdown', touch(600, 300));
 firePointerMove(withCoalesced(touch(610, 310), [[605, 305], [610, 310]]));
 firePointerMove(withCoalesced(touch(620, 320), [[615, 315], [620, 320]]));
+// the second batch is still queued when the up lands; it goes ahead of the up, on its channel
+const fastBatches = sent.filter((f) => f.bytes[0] === 0x09 && f.label === 'fast');
 fire('pointerup', touch(620, 320));
-const batch2 = lastOf(0x09);
+const batch2 = fastBatches[fastBatches.length - 1];
+const tailBatch = lastOf(0x09);
+const upAt = sent.findIndex((f) => f.bytes[0] === 0x02);
+if (!tailBatch || tailBatch.label !== 'reliable') fail('the batch flushed by the up went out on ' + (tailBatch && tailBatch.label) + ', not ahead of it on reliable');
+else if (sent.indexOf(tailBatch) > upAt) fail('the stroke tail was sent after its up');
+else {
+  const td = new DataView(tailBatch.bytes.buffer, tailBatch.bytes.byteOffset, tailBatch.bytes.byteLength);
+  const tn = td.getUint16(8, true);
+  if (tailBatch.bytes.length !== 10 + tn * 24 + 10) fail('the reliable stroke tail is ' + tailBatch.bytes.length + ' bytes; a reliable frame carries no sequence');
+  else ok('the stroke tail goes ahead of its up on reliable, with no sequence');
+}
 if (!batch2) fail('no POINTER_MOVE_BATCH was sent with INPUT_SEQUENCE set');
 else {
   const bd = new DataView(batch2.bytes.buffer, batch2.bytes.byteOffset, batch2.bytes.byteLength);

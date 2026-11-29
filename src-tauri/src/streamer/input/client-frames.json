@@ -26,7 +26,7 @@
     },
     {
       "name": "wheel_lines",
-      "channel": "fast",
+      "channel": "reliable",
       "hex": "1000000048c10000f0420000000001"
     },
     {
@@ -50,8 +50,43 @@
       "hex": "5000"
     },
     {
+      "name": "tap_down_mouse",
+      "channel": "reliable",
+      "hex": "0100010000000000803e0000803e0000003f000000000000000000000000cdcc4c3a610bb63a0100"
+    },
+    {
+      "name": "tap_up_mouse",
+      "channel": "reliable",
+      "hex": "0200010000000000803e0000803e00000000000000000000000000000000cdcc4c3a610bb63a0000"
+    },
+    {
+      "name": "tap_down_no_buttons",
+      "channel": "reliable",
+      "hex": "0100010000000000803e0000803e0000003f000000000000000000000000cdcc4c3a610bb63a0100"
+    },
+    {
+      "name": "mouse_delta_before_press",
+      "channel": "reliable",
+      "hex": "540006000000000000"
+    },
+    {
+      "name": "click_only_down",
+      "channel": "reliable",
+      "hex": "0100010000000000803e0000803e0000003f000000000000000000000000cdcc4c3a610bb63a0100"
+    },
+    {
+      "name": "click_only_up",
+      "channel": "reliable",
+      "hex": "0200010000000000803e0000803e00000000000000000000000000000000cdcc4c3a610bb63a0000"
+    },
+    {
+      "name": "pointer_move_chord",
+      "channel": "reliable",
+      "hex": "0300010000000000843e0000803e0000003f000000000000000000000000cdcc4c3a610bb63a0300"
+    },
+    {
       "name": "mouse_delta_locked",
-      "channel": "fast",
+      "channel": "reliable",
       "hex": "5400fbff0300020000"
     },
     {

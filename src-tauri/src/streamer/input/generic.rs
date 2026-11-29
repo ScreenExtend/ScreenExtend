@@ -17,4 +17,5 @@ impl Injector {
     }
     pub fn dispatch(&mut self, _ev: &InputEvent) {}
     pub fn release_all(&mut self) {}
+    pub fn forget_buttons(&mut self, _mask: u16) {}
 }
