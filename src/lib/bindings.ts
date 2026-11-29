@@ -6,42 +6,37 @@
 
 
 export const commands = {
+/**
+ * `async` in the Tauri sense: it runs on the async runtime rather than the UI's main thread,
+ * which every probe below (the driver handshake (5 s deadline), WMI, DXGI duplication, the
+ * encoder sessions) used to freeze. Still a plain function for `doctor` and the tests.
+ */
 async checkSystemRequirements() : Promise<CompatibilityReport> {
     return await TAURI_INVOKE("check_system_requirements");
 },
 /**
- * A plain `fn` command runs on the main thread. Nothing here needs to: the window-list
- * read is CoreGraphics IPC and `AXIsProcessTrusted` is a syscall, so both belong on a
- * blocking thread even at well under a millisecond apiece.
- * 
- * Silent only: this is what the bootstrap gate and the lapse dialog poll.
+ * Off the main thread: the COM rule walk can take tens of milliseconds.
  */
 async checkPermissions() : Promise<PermissionStatus[]> {
     return await TAURI_INVOKE("check_permissions");
 },
 /**
- * `CGRequestScreenCaptureAccess` blocks until the user dismisses the OS prompt, which is
- * seconds of a frozen window if it runs on the main thread.
- * 
- * `key` is a permission key, or [`RETRY_PREFIX`] + a key for an explicit user Retry.
- * Everything goes through [`prompt_gate`]: the first request for a permission prompts,
- * a later automatic one returns the silent answer, and only a Retry prompts again.
+ * Only an explicit Retry for `firewall` changes anything; every automatic request returns
+ * the current answer without a prompt, so the app never raises UAC at launch.
  */
 async requestPermission(key: string) : Promise<boolean> {
     return await TAURI_INVOKE("request_permission", { key });
 },
+/**
+ * "Allow an app through Windows Firewall", where the user can tick ScreenExtend themselves.
+ */
 async openPermissionSettings(key: string) : Promise<void> {
     await TAURI_INVOKE("open_permission_settings", { key });
 },
 /**
- * Relaunch through LaunchServices rather than by spawning the executable.
- * 
- * TCC attributes a request to the *responsible* process, and a binary started by
- * another process inherits that process's attribution instead of establishing its
- * own: the documented reason an app launched from a terminal never appears in the
- * Screen Recording list. `open -n -a` hands the launch to LaunchServices, so the
- * new instance is its own responsible process and the grant the user just made
- * applies to it.
+ * Restart the app so it comes back as a fresh process. On macOS this is how a
+ * newly granted permission is picked up; here there is no per-process permission
+ * cache to escape, so the plain restart is enough.
  */
 async relaunchApp() : Promise<void> {
     await TAURI_INVOKE("relaunch_app");
@@ -84,6 +79,10 @@ async getAvatar() : Promise<string | null> {
 async removeAvatar() : Promise<boolean> {
     return await TAURI_INVOKE("remove_avatar");
 },
+/**
+ * Three WMI queries: on the blocking pool, not on the UI's main thread, where a sync command
+ * runs and where the pages polling it stalled the window.
+ */
 async getNetworkAdapters() : Promise<NetworkInfo[]> {
     return await TAURI_INVOKE("get_network_adapters");
 },
@@ -96,15 +95,17 @@ async startHostedNetwork(name: string, password: string) : Promise<boolean> {
 async stopHostedNetwork() : Promise<boolean> {
     return await TAURI_INVOKE("stop_hosted_network");
 },
+/**
+ * Whether the hosted network is up. Reads the platform object we already hold: it must not
+ * spawn a process, because the UI and the adapter list ask often.
+ */
 async isHostedNetwork() : Promise<boolean> {
     return await TAURI_INVOKE("is_hosted_network");
 },
 /**
- * Everything the network card can show without opening the log terminal: the tri-state,
- * the backend, the channel and band the ladder settled on, the `securityType` that was
- * accepted, and (the one that matters for consent) whether the AP carries encryption at
- * all. All of it was already logged on every start and reachable through
- * `hosted_network_status()`; none of it had a way to reach the UI.
+ * Everything the network card can show: the tri-state, the backend, the band and the
+ * authentication. It re-reads liveness through `is_hosted_network` first so a hotspot the
+ * OS took down on its own is not still reported as advertised.
  */
 async getHostedNetworkStatus() : Promise<HostedNetworkReport> {
     return await TAURI_INVOKE("get_hosted_network_status");
@@ -112,27 +113,56 @@ async getHostedNetworkStatus() : Promise<HostedNetworkReport> {
 async isWifiOn() : Promise<boolean> {
     return await TAURI_INVOKE("is_wifi_on");
 },
+/**
+ * Off the main thread: a sync command runs on the webview's thread, and a radio that is slow
+ * to answer froze the window for as long as it took.
+ */
 async turnOnWifi() : Promise<boolean> {
     return await TAURI_INVOKE("turn_on_wifi");
 },
+/**
+ * Install the driver elevated, wait for the install, and report whether the driver now answers.
+ * 
+ * `async` in the Tauri sense: it runs on the async runtime, not on the UI's main thread, which
+ * would otherwise be frozen for the whole elevated install. Still a plain function for the CLI.
+ */
 async installDrivers() : Promise<boolean> {
     return await TAURI_INVOKE("install_drivers");
 },
+/**
+ * Remove the driver elevated and wait for the removal, so an install that follows cannot race
+ * it. Runs off the UI's main thread, like [`install_drivers`].
+ */
 async removeDrivers() : Promise<boolean> {
     return await TAURI_INVOKE("remove_drivers");
 },
 /**
- * No virtual display driver process to leak on macOS: `CGVirtualDisplay` lives in WindowServer.
- * UNVERIFIED (not compiled): written on Windows, mirrors the Windows command's surface.
+ * How much the virtual display driver's host has leaked, read unelevated. The startup gate
+ * asks this before `setup` and offers [`restart_display_driver`] when it is over threshold.
  */
 async displayDriverHealth() : Promise<DisplayDriverHealth> {
     return await TAURI_INVOKE("display_driver_health");
 },
 /**
- * UNVERIFIED (not compiled).
+ * Run `ScreenExtend drivers restart` elevated (one UAC prompt), wait for it, and say how it
+ * went. Off the main thread: the prompt and the restart take seconds.
  */
 async restartDisplayDriver() : Promise<DriverRestartOutcome> {
     return await TAURI_INVOKE("restart_display_driver");
+},
+/**
+ * What needs an administrator before this host can start. Read-only; off the main thread,
+ * since certutil and the firewall's rule walk take a moment.
+ */
+async probeAdminGaps() : Promise<AdminGapReport> {
+    return await TAURI_INVOKE("probe_admin_gaps");
+},
+/**
+ * Fix everything [`probe_admin_gaps`] finds behind one UAC prompt. Only ever called from the
+ * bootstrap's button, so every prompt is one the user asked for.
+ */
+async runAdminRepair() : Promise<AdminRepairOutcome> {
+    return await TAURI_INVOKE("run_admin_repair");
 },
 /**
  * Ask the other ScreenExtend instance that is holding the display driver's pipe to quit.
@@ -181,10 +211,6 @@ async setDevicePointerScope(device: string, scope: string) : Promise<void> {
  * A separate command for the same reason as `set_device_pointer_scope` (`set_device_override`
  * is at specta's ten-argument ceiling) and read by the pipeline when the session is built, so
  * a change applies to the next connection.
- * 
- * **UNVERIFIED on macOS**: written to keep the command surface identical across the three
- * `*_utils` modules and never compiled on a Mac. The macOS pipeline does not read it yet:
- * its half is not implemented at all.
  */
 async setDeviceAutoFrameRate(device: string, enabled: boolean) : Promise<void> {
     await TAURI_INVOKE("set_device_auto_frame_rate", { device, enabled });
@@ -244,6 +270,10 @@ async setTurnConfig(urls: string, username: string, credential: string) : Promis
 async getTurnConfig() : Promise<TurnConfig> {
     return await TAURI_INVOKE("get_turn_config");
 },
+/**
+ * `async` so the restart below (up to 500 ms of graceful shutdown and 2 s waiting for the
+ * ports) runs on the async runtime, not on the UI's main thread.
+ */
 async setServerPorts(httpPort: number, httpsPort: number) : Promise<ServerPorts> {
     return await TAURI_INVOKE("set_server_ports", { httpPort, httpsPort });
 },
@@ -362,6 +392,45 @@ slowConnection: "slow-connection"
 
 /** user-defined types **/
 
+/**
+ * One thing that needs an administrator.
+ */
+export type AdminGap = { 
+/**
+ * One of the `GAP_*` keys; the desktop UI words it.
+ */
+key: string; 
+/**
+ * What the probe saw, for the log and the details line.
+ */
+detail: string }
+export type AdminGapReport = { 
+/**
+ * `false` where nothing needs an administrator at startup (macOS, Linux).
+ */
+supported: boolean; gaps: AdminGap[]; 
+/**
+ * Problems the repair cannot fix (the firewall blocking every app), for the log.
+ */
+notes: string[] }
+/**
+ * How one elevated repair went, read after the app has re-probed.
+ */
+export type AdminRepairOutcome = { 
+/**
+ * Nothing is left: `remaining` is empty.
+ */
+ok: boolean; 
+/**
+ * `repaired`, `nothing` (no gaps to begin with), `partial`, `declined` (UAC dismissed),
+ * `timeout`, `crashed` (the elevated process ended without a report), `notStarted`,
+ * `notElevated`, `busy`, `failed` or `unsupported`.
+ */
+reason: string; detail: string; fixes: FixResult[]; 
+/**
+ * What the re-probe still finds.
+ */
+remaining: AdminGap[] }
 /**
  * One display as the arrangement sees it.
  */
@@ -575,6 +644,7 @@ reason: string;
  * The subcommand's own sentence, when it wrote one.
  */
 detail: string; commit_mb_before: number | null; commit_mb_after: number | null }
+export type FixResult = { fix: string; ok: boolean; detail: string }
 export type HostedNetworkNoPassword = null
 /**
  * Everything the UI can say about the hosted network without opening the log terminal.

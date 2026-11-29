@@ -1291,3 +1291,25 @@ mod tests {
         assert!(servable_v6(&"fd00::1".parse::<Ipv6Addr>().unwrap()));
     }
 }
+
+/// Startup admin repair: nothing on macOS needs an administrator before the host starts (its
+/// permissions have their own gate).
+pub mod admin_repair {
+    use crate::repair_plan::{AdminGapReport, AdminRepairOutcome};
+
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn probe_admin_gaps() -> AdminGapReport {
+        AdminGapReport::default()
+    }
+
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn run_admin_repair() -> AdminRepairOutcome {
+        AdminRepairOutcome {
+            ok: true,
+            reason: "unsupported".into(),
+            ..Default::default()
+        }
+    }
+}

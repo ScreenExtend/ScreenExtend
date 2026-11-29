@@ -481,6 +481,32 @@
       "hint": "This can also be a ScreenExtend window you have already open, or one started from a terminal with `ScreenExtend serve`. Nothing is wrong with the driver and nothing needs reinstalling.",
       "quitOther": "Quit the Other Copy"
     },
+    "adminSetup": {
+      "title": "Additional Setup Required",
+      "body": "ScreenExtend needs administrator approval to finish setting up this PC.",
+      "missing": "Missing:",
+      "approve": "Approve and Set Up",
+      "working": "Finishing setup…",
+      "details": "Details",
+      "gap": {
+        "driverMissing": "Display driver: not installed",
+        "driverUnresponsive": "Display driver: not responding",
+        "driverRestart": "Display driver: needs a restart",
+        "certMissing": "Driver certificate: missing",
+        "firewall": "Firewall: incoming connections blocked",
+        "unknown": "Other system setup"
+      },
+      "failure": {
+        "declined": "The administrator prompt was dismissed, so nothing was changed.",
+        "partial": "Part of the setup did not finish.",
+        "timeout": "Setup is taking longer than expected. Wait a moment, then try again.",
+        "crashed": "Setup stopped before it finished.",
+        "notStarted": "Setup did not start.",
+        "notElevated": "Setup did not get administrator rights.",
+        "busy": "An earlier setup step is still running. Wait a moment, then try again.",
+        "failed": "Setup could not run."
+      }
+    },
     "driverRestart": {
       "title": "Display Driver Restart Required",
       "body": "The display driver has built up memory from earlier sessions and needs a restart before new displays can be created reliably. It takes a few seconds and needs administrator approval.",

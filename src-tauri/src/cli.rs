@@ -740,6 +740,9 @@ SUBCOMMANDS:
     drivers install | remove          Install/remove the virtual display driver
     drivers restart       Restart the virtual display driver to free the memory it has leaked
                           (Windows, Administrator; refuses while a host is connected)
+    repair [--driver install|reinstall|restart] [--cert] [--firewall] [--report <path>]
+                          Fix what needs an administrator in one elevated run (Windows):
+                          the display driver, its certificate, the firewall rule
     doctor                Check system requirements and permissions
     logs                  Print the running host's log backlog
     update check | install
@@ -2128,26 +2131,7 @@ mod desktop {
 
     #[cfg(windows)]
     fn windows_certificate_trusted() -> Option<bool> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // `certutil -store root <id>` matches the certificate's CN exactly: ask for the bundled
-        // subject "ScreenExtend App" first, then scan the store listing so a renamed
-        // certificate is still found
-        let exact = std::process::Command::new("certutil")
-            .args(["-store", "root", "ScreenExtend App"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if exact.status.success() {
-            return Some(true);
-        }
-        let listing = std::process::Command::new("certutil")
-            .args(["-store", "root"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&listing.stdout).to_ascii_lowercase();
-        Some(text.contains("screenextend"))
+        platform::admin_repair::cert_in_store("root")
     }
 
     fn driver_state(_app: &tauri::AppHandle) -> DriverState {
@@ -2325,6 +2309,7 @@ mod desktop {
             "account" => run_account(app, m),
             "autostart" => run_autostart(app, m),
             "drivers" => run_drivers(app, m),
+            "repair" => run_repair(app, m),
             "doctor" => run_doctor(app, m),
             "logs" => run_logs(app, m),
             "update" => run_update(app, m),
@@ -4506,23 +4491,30 @@ mod desktop {
     #[cfg(windows)]
     fn run_drivers_restart(app: &tauri::AppHandle, m: &Matches) -> ! {
         use crate::windows_utils::driver_health as dh;
+        let (code, outcome) = drivers_restart_in_process(app);
+        // every exit writes `--report` when given: the only channel back to a desktop app that
+        // started this via UAC
+        if let Some(path) = arg_str(m, "report") {
+            dh::write_report(std::path::Path::new(&path), &outcome);
+        }
+        if code == dh::EXIT_RESTARTED {
+            println!("{}", outcome.detail);
+        } else {
+            eprintln!("error: {}", outcome.detail);
+        }
+        exit(code);
+    }
+
+    /// The restart itself, for `drivers restart` and `repair --driver restart`.
+    ///
+    /// The order is deliberate: every refusal the user can fix (a host in the way) comes before
+    /// the elevation check, so the unelevated run tells the whole story, and the elevated run
+    /// checks the same things again because it is the one that acts.
+    #[cfg(windows)]
+    fn drivers_restart_in_process(app: &tauri::AppHandle) -> (i32, crate::DriverRestartOutcome) {
+        use crate::windows_utils::driver_health as dh;
         use crate::DriverRestartOutcome;
 
-        fn finish_with(
-            report: Option<&std::path::Path>,
-            code: i32,
-            outcome: DriverRestartOutcome,
-        ) -> ! {
-            if let Some(path) = report {
-                dh::write_report(path, &outcome);
-            }
-            if code == dh::EXIT_RESTARTED {
-                println!("{}", outcome.detail);
-            } else {
-                eprintln!("error: {}", outcome.detail);
-            }
-            exit(code);
-        }
         fn outcome(reason: &str, detail: String) -> DriverRestartOutcome {
             DriverRestartOutcome {
                 ok: false,
@@ -4531,23 +4523,21 @@ mod desktop {
                 ..Default::default()
             }
         }
-        let report = arg_str(m, "report").map(std::path::PathBuf::from);
-        let rep = report.as_deref();
 
         let devices = match dh::find_driver_devices() {
             Ok(d) => d,
-            Err(e) => finish_with(
-                rep,
-                dh::EXIT_FAILED,
-                outcome(
-                    "failed",
-                    format!("could not enumerate display devices: {e}"),
-                ),
-            ),
+            Err(e) => {
+                return (
+                    dh::EXIT_FAILED,
+                    outcome(
+                        "failed",
+                        format!("could not enumerate display devices: {e}"),
+                    ),
+                )
+            }
         };
         if devices.is_empty() {
-            finish_with(
-                rep,
+            return (
                 dh::EXIT_NOT_INSTALLED,
                 outcome(
                     "notInstalled",
@@ -4579,17 +4569,12 @@ mod desktop {
         let others = platform::virtual_display::sibling_processes();
         let monitors = platform::virtual_display::driver_monitor_count();
         if let Some(refusal) = dh::restart_refusal(stats.as_ref(), running_pid, monitors, &others) {
-            finish_with(
-                rep,
-                dh::EXIT_REFUSED,
-                outcome("refused", refusal.sentence()),
-            );
+            return (dh::EXIT_REFUSED, outcome("refused", refusal.sentence()));
         }
 
         // elevation only now: every refusal the user can fix has already been reported
         if !elevated_command::Command::is_elevated() {
-            finish_with(
-                rep,
+            return (
                 dh::EXIT_NOT_ELEVATED,
                 outcome(
                     "notElevated",
@@ -4607,15 +4592,12 @@ mod desktop {
                 ids.join(", ")
             ),
             Err(dh::RestartError::NeedsReboot(why)) => {
-                finish_with(rep, dh::EXIT_NEEDS_REBOOT, outcome("needsReboot", why))
+                return (dh::EXIT_NEEDS_REBOOT, outcome("needsReboot", why))
             }
-            Err(dh::RestartError::Api(why)) => {
-                finish_with(rep, dh::EXIT_FAILED, outcome("failed", why))
-            }
+            Err(dh::RestartError::Api(why)) => return (dh::EXIT_FAILED, outcome("failed", why)),
         }
         let Some(new_pid) = dh::wait_until_ready(before.pid, dh::READY_TIMEOUT) else {
-            finish_with(
-                rep,
+            return (
                 dh::EXIT_TIMEOUT,
                 outcome(
                     "timeout",
@@ -4629,8 +4611,7 @@ mod desktop {
         };
         let after = dh::read_health();
         println!("After:  {}", after.detail);
-        finish_with(
-            rep,
+        (
             dh::EXIT_RESTARTED,
             DriverRestartOutcome {
                 ok: true,
@@ -4650,7 +4631,200 @@ mod desktop {
                 commit_mb_before: Some(before.commit_mb),
                 commit_mb_after: Some(after.commit_mb),
             },
+        )
+    }
+
+    #[cfg(windows)]
+    fn repair_usage(msg: &str) -> ! {
+        eprintln!("error: {msg}");
+        eprintln!(
+            "usage: ScreenExtend repair [--driver install|reinstall|restart] [--cert] \
+             [--firewall] [--report <path>]"
         );
+        exit(crate::repair_plan::EXIT_USAGE);
+    }
+
+    /// Write `--report` (once, never over an existing file) and exit with the overall code.
+    #[cfg(windows)]
+    fn repair_finish(
+        report: Option<&std::path::Path>,
+        nonce: &str,
+        code: i32,
+        fixes: Vec<crate::repair_plan::FixResult>,
+    ) -> ! {
+        use std::io::Write;
+        if let Some(path) = report {
+            let body = crate::repair_plan::RepairReport {
+                nonce: nonce.to_string(),
+                pid: std::process::id(),
+                exit_code: code,
+                fixes,
+            };
+            let written = serde_json::to_vec(&body)
+                .map_err(|e| e.to_string())
+                .and_then(|json| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .and_then(|mut f| f.write_all(&json))
+                        .map_err(|e| e.to_string())
+                });
+            if let Err(e) = written {
+                eprintln!("error: could not write the report {}: {e}", path.display());
+            }
+        }
+        exit(code);
+    }
+
+    /// `repair`: everything at startup that needs an administrator, in one elevated process, so
+    /// the desktop app raises one UAC prompt for all of it. Each requested fix runs in order
+    /// (certificate, driver, firewall) with the same in-process code as `drivers install`,
+    /// `drivers restart` and the firewall Retry; nothing else is touched. The exit code is 0
+    /// only when every requested fix landed.
+    #[cfg(windows)]
+    fn run_repair(app: &tauri::AppHandle, m: &Matches) -> ! {
+        use crate::repair_plan::{self as rp, FixResult, RepairPlan, Simulate};
+        use crate::windows_utils::admin_repair as ar;
+
+        let simulate = match arg_str(m, "simulate") {
+            None => None,
+            Some(_) if !crate::envcfg::DEV_ENV => {
+                repair_usage("--simulate exists only in developer builds")
+            }
+            Some(s) => Some(
+                rp::parse_simulate(&s)
+                    .unwrap_or_else(|| repair_usage(&format!("unknown --simulate `{s}`"))),
+            ),
+        };
+        // a flag given twice is a caller that built its command line wrong; refuse it rather
+        // than guess
+        for flag in ["cert", "firewall"] {
+            if m.args.get(flag).is_some_and(|d| d.occurrences > 1) {
+                repair_usage(&format!("--{flag} given more than once"));
+            }
+        }
+        let plan = RepairPlan::from_cli(
+            arg_str(m, "driver").as_deref(),
+            arg_flag(m, "cert"),
+            arg_flag(m, "firewall"),
+        )
+        .unwrap_or_else(|e| repair_usage(&e));
+        let nonce = arg_str(m, "nonce").unwrap_or_default();
+        let report = arg_str(m, "report").map(std::path::PathBuf::from);
+
+        // the report is the desktop app's only view of this run, so a path it cannot be written
+        // to is refused before anything changes
+        if let Some(path) = &report {
+            let dir_ok = match path.parent() {
+                Some(d) if d.as_os_str().is_empty() => true,
+                Some(d) => d.is_dir(),
+                None => false,
+            };
+            if !dir_ok {
+                repair_usage(&format!(
+                    "the report's folder does not exist: {}",
+                    path.display()
+                ));
+            }
+            if path.exists() {
+                repair_usage(&format!(
+                    "the report file already exists: {}",
+                    path.display()
+                ));
+            }
+            let marker = ar::started_path(path);
+            let wrote = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    f.write_all(rp::started_marker(&nonce, std::process::id()).as_bytes())
+                });
+            if let Err(e) = wrote {
+                repair_usage(&format!("cannot write {}: {e}", marker.display()));
+            }
+        }
+
+        match simulate {
+            Some(Simulate::Crash) => {
+                eprintln!("simulated crash");
+                std::process::abort();
+            }
+            Some(Simulate::Hang) => loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            },
+            _ => {}
+        }
+        // a simulation never touches the machine: listed fixes fail, the rest succeed
+        let pretend = matches!(simulate, Some(Simulate::Ok | Simulate::Fail(_)));
+        let failing = match &simulate {
+            Some(Simulate::Fail(f)) => f.clone(),
+            _ => Vec::new(),
+        };
+
+        if !pretend && !elevated_command::Command::is_elevated() {
+            eprintln!(
+                "error: `repair` needs Administrator: run it from an elevated terminal, or let \
+                 the desktop app ask for it. Nothing was changed."
+            );
+            repair_finish(report.as_deref(), &nonce, rp::EXIT_NOT_ELEVATED, Vec::new());
+        }
+
+        let mut fixes = Vec::new();
+        for name in plan.fixes() {
+            println!("Repairing {name}…");
+            let result = if failing.iter().any(|f| f == name) {
+                FixResult {
+                    fix: name.to_string(),
+                    ok: false,
+                    detail: "simulated failure".to_string(),
+                }
+            } else if pretend {
+                FixResult {
+                    fix: name.to_string(),
+                    ok: true,
+                    detail: "simulated".to_string(),
+                }
+            } else {
+                match name {
+                    rp::FIX_CERT => ar::fix_cert(app),
+                    "driver-install" => ar::fix_driver_install(app, false),
+                    "driver-reinstall" => ar::fix_driver_install(app, true),
+                    "driver-restart" => {
+                        let (code, outcome) = drivers_restart_in_process(app);
+                        FixResult {
+                            fix: name.to_string(),
+                            ok: code == crate::windows_utils::driver_health::EXIT_RESTARTED,
+                            detail: outcome.detail,
+                        }
+                    }
+                    rp::FIX_FIREWALL => ar::fix_firewall(),
+                    other => FixResult {
+                        fix: other.to_string(),
+                        ok: false,
+                        detail: "unknown fix".to_string(),
+                    },
+                }
+            };
+            if result.ok {
+                println!("  ok: {}", result.detail);
+            } else {
+                eprintln!("  FAILED: {}", result.detail);
+            }
+            fixes.push(result);
+        }
+        let code = rp::exit_code_for(&fixes);
+        repair_finish(report.as_deref(), &nonce, code, fixes);
+    }
+
+    #[cfg(not(windows))]
+    fn run_repair(_app: &tauri::AppHandle, _m: &Matches) -> ! {
+        eprintln!(
+            "error: `repair` is Windows-only; nothing here needs an administrator at startup"
+        );
+        exit(2);
     }
 
     #[cfg(not(windows))]

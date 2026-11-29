@@ -7,6 +7,9 @@
 // host that cannot is stopped, and only after the app has tried to fix what it can.
 
 import type {
+  AdminGap,
+  AdminGapReport,
+  AdminRepairOutcome,
   CompatibilityReport,
   DisplayDriverHealth,
   DriverRestartOutcome,
@@ -240,4 +243,102 @@ export function skippablePermissions(
   const blocking = perms.filter(p => permissionBlocks(p, skipped));
   if (blocking.some(p => !SKIPPABLE_PERMISSIONS.includes(p.key))) return [];
   return blocking.map(p => p.key);
+}
+
+/// The one-prompt admin setup (Windows). `probe_admin_gaps` lists everything that needs an
+/// administrator before the host can start: the display driver, its certificate, the firewall
+/// rule. One dialog lists them and one button raises one UAC prompt that fixes them all.
+///
+/// Keys from `repair_plan.rs`'s `GAP_*`.
+export const ADMIN_GAP_LABELS: Readonly<Record<string, string>> = {
+  "driver-missing": "driverMissing",
+  "driver-unresponsive": "driverUnresponsive",
+  "driver-restart": "driverRestart",
+  "cert-missing": "certMissing",
+  firewall: "firewall",
+};
+
+export function adminGapLabelKey(key: string): string {
+  return `bootstrap.adminSetup.gap.${ADMIN_GAP_LABELS[key] ?? "unknown"}`;
+}
+
+/// `AdminRepairOutcome.reason` values with their own sentence; the rest read as `failed`.
+export const ADMIN_FAILURE_REASONS = [
+  "declined",
+  "partial",
+  "timeout",
+  "crashed",
+  "notStarted",
+  "notElevated",
+  "busy",
+  "failed",
+] as const;
+
+export function adminFailureKey(reason: string | null): string {
+  const known = (ADMIN_FAILURE_REASONS as readonly string[]).includes(reason ?? "");
+  return `bootstrap.adminSetup.failure.${known ? reason : "failed"}`;
+}
+
+/// The admin gate. `open` waits for the button; only a click raises UAC, and only from `open`,
+/// so a startup can never show two prompts without the user asking for the second.
+export type AdminGate =
+  | { phase: "closed" }
+  | { phase: "open"; gaps: AdminGap[]; failure: string | null; detail: string }
+  | { phase: "repairing"; gaps: AdminGap[] };
+
+export type AdminEvent =
+  | { type: "probed"; report: AdminGapReport | null }
+  | { type: "click" }
+  | { type: "repaired"; outcome: AdminRepairOutcome | null };
+
+/// `raiseUac`: run the one elevated repair now. `continue`: nothing (left) needs an
+/// administrator, so startup goes on.
+export type AdminEffect = "none" | "raiseUac" | "continue";
+
+export const ADMIN_CLOSED: AdminGate = { phase: "closed" };
+
+export function adminGateStep(
+  state: AdminGate,
+  event: AdminEvent,
+): { state: AdminGate; effect: AdminEffect } {
+  const stay = { state, effect: "none" as AdminEffect };
+  switch (event.type) {
+    case "probed": {
+      // a probe while a repair runs is stale by definition
+      if (state.phase === "repairing") return stay;
+      const gaps = event.report?.supported ? event.report.gaps : [];
+      // an unreadable probe stops nobody: `setup()` is the real test
+      if (gaps.length === 0) return { state: ADMIN_CLOSED, effect: "continue" };
+      return { state: { phase: "open", gaps, failure: null, detail: "" }, effect: "none" };
+    }
+    case "click":
+      if (state.phase !== "open") return stay;
+      return { state: { phase: "repairing", gaps: state.gaps }, effect: "raiseUac" };
+    case "repaired": {
+      if (state.phase !== "repairing") return stay;
+      const outcome = event.outcome;
+      if (outcome?.ok) return { state: ADMIN_CLOSED, effect: "continue" };
+      // the re-probe's list when there is one; a lost answer keeps what was shown
+      const gaps = outcome && outcome.remaining.length > 0 ? outcome.remaining : state.gaps;
+      return {
+        state: {
+          phase: "open",
+          gaps,
+          failure: outcome?.reason ?? "failed",
+          detail: outcome?.detail ?? "",
+        },
+        effect: "none",
+      };
+    }
+  }
+}
+
+/// A reinstalled driver that still does not answer is often one this process opened before the
+/// reinstall, so a fresh process may see it. Only then, and only within the relaunch budget.
+export function relaunchesAfterRepair(outcome: AdminRepairOutcome | null): boolean {
+  if (!outcome || outcome.ok) return false;
+  return (
+    outcome.fixes.some(f => f.fix === "driver-reinstall")
+    && outcome.remaining.some(g => g.key === "driver-unresponsive")
+  );
 }

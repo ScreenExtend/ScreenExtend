@@ -11,6 +11,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  ADMIN_CLOSED,
+  ADMIN_FAILURE_REASONS,
+  adminFailureKey,
+  adminGapLabelKey,
+  adminGateStep,
+  relaunchesAfterRepair,
   classifyCompat,
   classifyDriverHealth,
   classifySetupFailure,
@@ -421,6 +427,204 @@ test('a skipped row stops blocking, and the rest are still offered', () => {
   const skipped = new Set(['accessibility']);
   assert.deepEqual(skippablePermissions(rows, skipped), ['local_network']);
   assert.equal(rows.some(p => permissionBlocks(p, new Set(['accessibility', 'local_network']))), false);
+});
+
+console.log('=== the one-prompt admin setup (Windows) ===');
+
+const GAP_KEYS = ['driver-missing', 'driver-unresponsive', 'driver-restart', 'cert-missing', 'firewall'];
+const gap = key => ({ key, detail: key });
+const probe = (keys, supported = true) => ({ supported, gaps: keys.map(gap), notes: [] });
+const outcome = (ok, reason, remaining = [], fixes = []) => ({
+  ok,
+  reason,
+  detail: reason,
+  fixes: fixes.map(([fix, fixOk]) => ({ fix, ok: fixOk, detail: '' })),
+  remaining: remaining.map(gap),
+});
+
+// every subset of the five gaps, in plan order
+const subsets = [];
+for (let mask = 0; mask < 32; mask++) {
+  subsets.push(GAP_KEYS.filter((_, i) => mask & (1 << i)));
+}
+
+test('no gaps, an unsupported platform or an unreadable probe: no dialog, startup goes on', () => {
+  for (const report of [probe([]), probe(['firewall'], false), null]) {
+    const { state, effect } = adminGateStep(ADMIN_CLOSED, { type: 'probed', report });
+    assert.equal(effect, 'continue');
+    assert.equal(state.phase, 'closed');
+  }
+});
+
+test('any gap combination opens one dialog listing exactly those gaps, and raises nothing', () => {
+  for (const keys of subsets.filter(s => s.length > 0)) {
+    const { state, effect } = adminGateStep(ADMIN_CLOSED, { type: 'probed', report: probe(keys) });
+    assert.equal(effect, 'none', keys.join(','));
+    assert.equal(state.phase, 'open');
+    assert.deepEqual(state.gaps.map(g => g.key), keys);
+    assert.equal(state.failure, null);
+  }
+});
+
+test('every gap key has its own line, and an unknown one still reads as something', () => {
+  for (const key of GAP_KEYS) {
+    assert.notEqual(adminGapLabelKey(key), 'bootstrap.adminSetup.gap.unknown', key);
+  }
+  assert.equal(adminGapLabelKey('notifications'), 'bootstrap.adminSetup.gap.unknown');
+  assert.equal(new Set(GAP_KEYS.map(adminGapLabelKey)).size, GAP_KEYS.length);
+});
+
+test('every gap line and failure sentence exists in en.json', () => {
+  const en = JSON.parse(readFileSync(new URL('../src/i18n/locales/en.json', import.meta.url), 'utf8'));
+  const lookup = key => key.split('.').reduce((o, k) => (o == null ? undefined : o[k]), en);
+  for (const key of [...GAP_KEYS, 'unknown'].map(adminGapLabelKey)) {
+    assert.equal(typeof lookup(key), 'string', key);
+  }
+  for (const reason of ADMIN_FAILURE_REASONS) {
+    assert.equal(typeof lookup(adminFailureKey(reason)), 'string', reason);
+  }
+  for (const key of ['title', 'body', 'approve', 'working']) {
+    assert.equal(typeof lookup(`bootstrap.adminSetup.${key}`), 'string', key);
+  }
+});
+
+test('failure sentences: known reasons map to themselves, anything else to failed', () => {
+  for (const reason of ADMIN_FAILURE_REASONS) {
+    assert.equal(adminFailureKey(reason), `bootstrap.adminSetup.failure.${reason}`);
+  }
+  assert.equal(adminFailureKey('mystery'), 'bootstrap.adminSetup.failure.failed');
+  assert.equal(adminFailureKey(null), 'bootstrap.adminSetup.failure.failed');
+});
+
+test('only a click raises UAC, once, and a double click does not raise a second', () => {
+  let { state } = adminGateStep(ADMIN_CLOSED, { type: 'probed', report: probe(['driver-missing', 'firewall']) });
+  let r = adminGateStep(state, { type: 'click' });
+  assert.equal(r.effect, 'raiseUac');
+  assert.equal(r.state.phase, 'repairing');
+  const again = adminGateStep(r.state, { type: 'click' });
+  assert.equal(again.effect, 'none');
+  // a re-probe arriving mid-repair changes nothing
+  const reprobe = adminGateStep(r.state, { type: 'probed', report: probe([]) });
+  assert.equal(reprobe.effect, 'none');
+  assert.equal(reprobe.state.phase, 'repairing');
+});
+
+test('a click with nothing open raises nothing', () => {
+  assert.equal(adminGateStep(ADMIN_CLOSED, { type: 'click' }).effect, 'none');
+  assert.equal(adminGateStep(ADMIN_CLOSED, { type: 'repaired', outcome: outcome(true, 'repaired') }).effect, 'none');
+});
+
+test('a full repair closes the dialog and startup continues', () => {
+  const open = adminGateStep(ADMIN_CLOSED, { type: 'probed', report: probe(GAP_KEYS) }).state;
+  const repairing = adminGateStep(open, { type: 'click' }).state;
+  const done = adminGateStep(repairing, { type: 'repaired', outcome: outcome(true, 'repaired') });
+  assert.equal(done.effect, 'continue');
+  assert.equal(done.state.phase, 'closed');
+});
+
+test('UAC refused: the same dialog, same gaps, a reason, no new prompt until the next click', () => {
+  const keys = ['driver-restart', 'firewall'];
+  const open = adminGateStep(ADMIN_CLOSED, { type: 'probed', report: probe(keys) }).state;
+  const repairing = adminGateStep(open, { type: 'click' }).state;
+  const refused = adminGateStep(repairing, { type: 'repaired', outcome: outcome(false, 'declined', keys) });
+  assert.equal(refused.effect, 'none');
+  assert.equal(refused.state.phase, 'open');
+  assert.equal(refused.state.failure, 'declined');
+  assert.deepEqual(refused.state.gaps.map(g => g.key), keys);
+  // the retry is the same one button: one more click, one more prompt
+  assert.equal(adminGateStep(refused.state, { type: 'click' }).effect, 'raiseUac');
+});
+
+test('a partial fix lists only what is still missing', () => {
+  const open = adminGateStep(ADMIN_CLOSED, { type: 'probed', report: probe(['cert-missing', 'firewall']) }).state;
+  const repairing = adminGateStep(open, { type: 'click' }).state;
+  const partial = adminGateStep(repairing, {
+    type: 'repaired',
+    outcome: outcome(false, 'partial', ['firewall'], [['cert', true], ['firewall', false]]),
+  });
+  assert.equal(partial.state.phase, 'open');
+  assert.equal(partial.state.failure, 'partial');
+  assert.deepEqual(partial.state.gaps.map(g => g.key), ['firewall']);
+});
+
+test('timeout, crash, a lost answer: the dialog stays open with what it showed and a reason', () => {
+  const keys = ['driver-missing'];
+  for (const [o, reason] of [
+    [outcome(false, 'timeout', keys), 'timeout'],
+    [outcome(false, 'crashed', keys), 'crashed'],
+    [outcome(false, 'notStarted', keys), 'notStarted'],
+    // the IPC call itself threw
+    [null, 'failed'],
+    // an outcome that is not ok but lists nothing: keep the old list rather than an empty one
+    [outcome(false, 'failed', []), 'failed'],
+  ]) {
+    const open = adminGateStep(ADMIN_CLOSED, { type: 'probed', report: probe(keys) }).state;
+    const repairing = adminGateStep(open, { type: 'click' }).state;
+    const r = adminGateStep(repairing, { type: 'repaired', outcome: o });
+    assert.equal(r.effect, 'none', reason);
+    assert.equal(r.state.failure, reason);
+    assert.deepEqual(r.state.gaps.map(g => g.key), keys, reason);
+  }
+});
+
+test('one-prompt guarantee: across random event sequences, prompts never outnumber clicks', () => {
+  // a fixed-seed generator, so a failure reproduces
+  let seed = 12345;
+  const rand = n => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % n;
+  };
+  for (let run = 0; run < 2000; run++) {
+    let state = ADMIN_CLOSED;
+    let clicks = 0;
+    let prompts = 0;
+    let promptsSinceClick = 0;
+    for (let step = 0; step < 30; step++) {
+      let event;
+      switch (rand(3)) {
+        case 0: event = { type: 'probed', report: probe(subsets[rand(32)]) }; break;
+        case 1: event = { type: 'click' }; break;
+        default: event = {
+          type: 'repaired',
+          outcome: rand(2) ? outcome(true, 'repaired') : outcome(false, 'declined', ['firewall']),
+        };
+      }
+      if (event.type === 'click') {
+        clicks += 1;
+        promptsSinceClick = 0;
+      }
+      const r = adminGateStep(state, event);
+      if (r.effect === 'raiseUac') {
+        prompts += 1;
+        promptsSinceClick += 1;
+        assert.equal(event.type, 'click', 'a prompt came from something other than a click');
+      }
+      assert.ok(promptsSinceClick <= 1, 'two prompts without a click between them');
+      state = r.state;
+    }
+    assert.ok(prompts <= clicks);
+  }
+});
+
+test('relaunch only for a reinstall that still does not answer', () => {
+  assert.equal(relaunchesAfterRepair(null), false);
+  assert.equal(relaunchesAfterRepair(outcome(true, 'repaired', [], [['driver-reinstall', true]])), false);
+  assert.equal(
+    relaunchesAfterRepair(outcome(false, 'partial', ['driver-unresponsive'], [['driver-reinstall', false]])),
+    true,
+  );
+  // refused at UAC: nothing was reinstalled, so a fresh process would see the same thing
+  assert.equal(relaunchesAfterRepair(outcome(false, 'declined', ['driver-unresponsive'])), false);
+  assert.equal(
+    relaunchesAfterRepair(outcome(false, 'partial', ['firewall'], [['driver-reinstall', true], ['firewall', false]])),
+    false,
+  );
+});
+
+test('the relaunch budget still holds once per boot', () => {
+  const r = repairForBoot(null, 'boot-1');
+  assert.equal(mayAttempt(r, 'relaunch'), true);
+  assert.equal(mayAttempt(recordAttempt(r, 'relaunch'), 'relaunch'), false);
 });
 
 console.log(failed === 0 ? '\nall startup-gate assertions passed' : `\n${failed} failed`);

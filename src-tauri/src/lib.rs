@@ -20,6 +20,7 @@ mod display_layout;
 mod envcfg;
 mod exit_reason;
 mod firewall_policy;
+mod repair_plan;
 mod single_instance;
 mod streamer;
 #[cfg(test)]
@@ -921,10 +922,11 @@ fn legacy_resource_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Str
 const VDD_HARDWARE_ID: &str = "Root\\VirtualDisplayDriver";
 const VDD_CLASS_GUID: &str = "4D36E968-E325-11CE-BFC1-08002BE10318";
 
-async fn legacy_install_drivers(app: &tauri::AppHandle) -> Result<(), String> {
+/// Trust the driver's signing certificate: the machine root store and Trusted Publishers. Also
+/// the first step of [`legacy_install_drivers`], and `repair --cert` on its own.
+pub(crate) async fn legacy_install_cert(app: &tauri::AppHandle) -> Result<(), String> {
     let dir = legacy_resource_dir(app)?;
     let cert = legacy_resource(app, "resources/ScreenExtend.cer")?;
-    let inf = legacy_resource(app, "resources/VirtualDisplayDriver.inf")?;
     legacy_shell(app, "certutil", &["-addstore", "-f", "root", &cert], &dir).await?;
     legacy_shell(
         app,
@@ -932,7 +934,13 @@ async fn legacy_install_drivers(app: &tauri::AppHandle) -> Result<(), String> {
         &["-addstore", "-f", "TrustedPublisher", &cert],
         &dir,
     )
-    .await?;
+    .await
+}
+
+pub(crate) async fn legacy_install_drivers(app: &tauri::AppHandle) -> Result<(), String> {
+    let dir = legacy_resource_dir(app)?;
+    let inf = legacy_resource(app, "resources/VirtualDisplayDriver.inf")?;
+    legacy_install_cert(app).await?;
     legacy_shell(
         app,
         "nefconc",
@@ -970,7 +978,7 @@ async fn legacy_install_drivers(app: &tauri::AppHandle) -> Result<(), String> {
     .await
 }
 
-async fn legacy_remove_drivers(app: &tauri::AppHandle) -> Result<(), String> {
+pub(crate) async fn legacy_remove_drivers(app: &tauri::AppHandle) -> Result<(), String> {
     let dir = legacy_resource_dir(app)?;
     let inf = legacy_resource(app, "resources/VirtualDisplayDriver.inf")?;
     legacy_shell(
@@ -1116,6 +1124,8 @@ pub fn run() {
             remove_drivers,
             display_driver_health,
             restart_display_driver,
+            admin_repair::probe_admin_gaps,
+            admin_repair::run_admin_repair,
             quit_driver_holder,
             install_audio_driver,
             uninstall_audio_driver,

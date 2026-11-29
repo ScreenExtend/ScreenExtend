@@ -131,6 +131,53 @@ pub fn evaluate_firewall(exe: &str, profiles: &[FwProfile], rules: &[FwRule]) ->
     FwVerdict::Allowed
 }
 
+/// Why this exe's own rules leave Windows a reason to ask about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleGap {
+    /// A block rule for it (what a cancelled "allow access" prompt leaves behind).
+    Blocked { profile: i32 },
+    /// Nothing allows this protocol on this profile.
+    Uncovered { profile: i32, protocol: i32 },
+}
+
+/// Whether the rules naming `exe` allow it inbound on every profile, TCP and UDP, with no block
+/// rule. Stricter than [`evaluate_firewall`] on purpose: Windows raises its own "allow access"
+/// dialog when the app first listens and its rules do not cover it, whatever the profile
+/// switches say, and a profile that is off or inactive today is one network change away. The
+/// HTTP servers listen on TCP and WebRTC on UDP, so both count.
+pub fn rule_gap(exe: &str, rules: &[FwRule]) -> Option<RuleGap> {
+    let exe = normalize_program(exe);
+    let ours: Vec<&FwRule> = rules
+        .iter()
+        .filter(|r| r.enabled && r.inbound && normalize_program(&r.app) == exe)
+        .collect();
+    for bit in PROFILES {
+        let blocked = ours.iter().any(|r| {
+            !r.allow
+                && covers(r.profiles, bit)
+                && (matches_protocol(r.protocol, PROTO_UDP)
+                    || matches_protocol(r.protocol, PROTO_TCP))
+        });
+        if blocked {
+            return Some(RuleGap::Blocked { profile: bit });
+        }
+    }
+    for bit in PROFILES {
+        for protocol in [PROTO_UDP, PROTO_TCP] {
+            let allowed = ours.iter().any(|r| {
+                r.allow && covers(r.profiles, bit) && matches_protocol(r.protocol, protocol)
+            });
+            if !allowed {
+                return Some(RuleGap::Uncovered {
+                    profile: bit,
+                    protocol,
+                });
+            }
+        }
+    }
+    None
+}
+
 pub fn profile_name(bit: i32) -> &'static str {
     match bit {
         PROFILE_DOMAIN => "domain",
@@ -150,20 +197,39 @@ pub fn profile_name(bit: i32) -> &'static str {
 /// and `%` (cmd expands variables even inside quotes): such a path, or a control character, or
 /// a path that is not absolute, gets `None` and nothing runs.
 pub fn firewall_allow_params(system_dir: &str, exe: &str) -> Option<String> {
-    let safe = |s: &str| {
-        !s.is_empty()
-            && !s.chars().any(|c| c == '"' || c == '%' || c.is_control())
-            && (s.as_bytes().get(1..3) == Some(b":\\") || s.starts_with(r"\\"))
-    };
     let system_dir = system_dir.trim_end_matches('\\');
-    if !safe(system_dir) || !safe(exe) || exe.starts_with(r"\\?\") {
+    if !safe_path(system_dir) {
         return None;
     }
+    let (delete, add) = netsh_rule_args(exe)?;
     let netsh = format!(r"{system_dir}\netsh.exe");
     Some(format!(
-        "/d /v:off /s /c \"\"{netsh}\" advfirewall firewall delete rule name=\"{RULE_NAME}\" \
-         dir=in program=\"{exe}\" >nul 2>&1 & \"{netsh}\" advfirewall firewall add rule \
-         name=\"{RULE_NAME}\" dir=in action=allow program=\"{exe}\" enable=yes profile=any\""
+        "/d /v:off /s /c \"\"{netsh}\" {delete} >nul 2>&1 & \"{netsh}\" {add}\""
+    ))
+}
+
+/// Absolute, and nothing cmd or netsh would reinterpret inside double quotes.
+fn safe_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().any(|c| c == '"' || c == '%' || c.is_control())
+        && (s.as_bytes().get(1..3) == Some(b":\\") || s.starts_with(r"\\"))
+}
+
+/// netsh's own arguments for the two steps: drop this app's rule, then add the one allow rule.
+/// Raw command-line text (the `program="..."` quoting is netsh's), for `raw_arg` or for cmd.
+/// `None` for a path [`firewall_allow_params`] would refuse.
+pub fn netsh_rule_args(exe: &str) -> Option<(String, String)> {
+    if !safe_path(exe) || exe.starts_with(r"\\?\") {
+        return None;
+    }
+    Some((
+        // every inbound rule for this exe, whatever it is called: Windows names the block rules
+        // a cancelled prompt leaves after the file description, not after ours
+        format!("advfirewall firewall delete rule name=all dir=in program=\"{exe}\""),
+        format!(
+            "advfirewall firewall add rule name=\"{RULE_NAME}\" dir=in action=allow \
+             program=\"{exe}\" enable=yes profile=any"
+        ),
     ))
 }
 
@@ -381,12 +447,93 @@ mod tests {
     }
 
     #[test]
+    fn rule_gap_wants_every_profile_and_both_protocols() {
+        let first = Some(RuleGap::Uncovered {
+            profile: PROFILE_DOMAIN,
+            protocol: PROTO_UDP,
+        });
+        assert_eq!(rule_gap(EXE, &[]), first);
+        // the rule `repair --firewall` writes
+        assert_eq!(rule_gap(EXE, &[rule(EXE, true, ALL, PROTO_ANY)]), None);
+        // what Windows' own prompt leaves for "private networks": domain and public still ask
+        let private = [
+            rule(EXE, true, PROFILE_PRIVATE, PROTO_TCP),
+            rule(EXE, true, PROFILE_PRIVATE, PROTO_UDP),
+        ];
+        assert_eq!(rule_gap(EXE, &private), first);
+        // public-only rules, as this dev box's installed copy has
+        let public = [
+            rule(EXE, true, PROFILE_PUBLIC, PROTO_TCP),
+            rule(EXE, true, PROFILE_PUBLIC, PROTO_UDP),
+        ];
+        assert_eq!(rule_gap(EXE, &public), first);
+        // TCP everywhere but no UDP: WebRTC would still make Windows ask
+        assert_eq!(rule_gap(EXE, &[rule(EXE, true, ALL, PROTO_TCP)]), first);
+        assert_eq!(
+            rule_gap(EXE, &[rule(EXE, true, ALL, PROTO_UDP)]),
+            Some(RuleGap::Uncovered {
+                profile: PROFILE_DOMAIN,
+                protocol: PROTO_TCP
+            })
+        );
+        // per-profile pieces that add up are enough
+        let pieces: Vec<FwRule> = PROFILES
+            .iter()
+            .flat_map(|p| {
+                [
+                    rule(EXE, true, *p, PROTO_TCP),
+                    rule(EXE, true, *p, PROTO_UDP),
+                ]
+            })
+            .collect();
+        assert_eq!(rule_gap(EXE, &pieces), None);
+    }
+
+    #[test]
+    fn rule_gap_ignores_rules_that_do_not_apply_and_honours_blocks() {
+        let mut disabled = rule(EXE, true, ALL, PROTO_ANY);
+        disabled.enabled = false;
+        let mut outbound = rule(EXE, true, ALL, PROTO_ANY);
+        outbound.inbound = false;
+        let other = rule(r"D:\target\debug\ScreenExtend.exe", true, ALL, PROTO_ANY);
+        for r in [disabled, outbound, other] {
+            assert!(rule_gap(EXE, std::slice::from_ref(&r)).is_some(), "{r:?}");
+        }
+        // a block rule beats a full allow rule, on any profile
+        assert_eq!(
+            rule_gap(
+                EXE,
+                &[
+                    rule(EXE, true, ALL, PROTO_ANY),
+                    rule(EXE, false, PROFILE_PRIVATE, PROTO_UDP)
+                ]
+            ),
+            Some(RuleGap::Blocked {
+                profile: PROFILE_PRIVATE
+            })
+        );
+        // an ICMP block rule says nothing about the listeners
+        assert_eq!(
+            rule_gap(
+                EXE,
+                &[rule(EXE, true, ALL, PROTO_ANY), rule(EXE, false, ALL, 1)]
+            ),
+            None
+        );
+        // the path compares the way the firewall compares it
+        assert_eq!(
+            rule_gap(EXE, &[rule(&EXE.to_uppercase(), true, ALL, PROTO_ANY)]),
+            None
+        );
+    }
+
+    #[test]
     fn the_netsh_command_quotes_the_path_and_runs_once() {
         let params = firewall_allow_params(r"C:\Windows\system32", EXE).unwrap();
         assert_eq!(
             params,
             "/d /v:off /s /c \"\"C:\\Windows\\system32\\netsh.exe\" advfirewall firewall delete \
-             rule name=\"ScreenExtend\" dir=in program=\"C:\\Program Files\\ScreenExtend\\\
+             rule name=all dir=in program=\"C:\\Program Files\\ScreenExtend\\\
              ScreenExtend.exe\" >nul 2>&1 & \"C:\\Windows\\system32\\netsh.exe\" advfirewall \
              firewall add rule name=\"ScreenExtend\" dir=in action=allow program=\"C:\\Program \
              Files\\ScreenExtend\\ScreenExtend.exe\" enable=yes profile=any\""

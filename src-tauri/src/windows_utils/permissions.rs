@@ -33,7 +33,7 @@ const FIREWALL_CHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 static FIREWALL_READ: Mutex<Option<(Instant, Result<FwVerdict, String>)>> = Mutex::new(None);
 
 /// This executable's path, without the extended-length prefix the firewall never stores.
-fn exe_path() -> Option<String> {
+pub(crate) fn exe_path() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let s = exe.to_str()?.to_string();
     Some(s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s))
@@ -143,7 +143,15 @@ fn read_firewall(exe: &str) -> Result<(Vec<FwProfile>, Vec<FwRule>), String> {
     }
 }
 
-fn firewall_verdict_fresh() -> Result<FwVerdict, String> {
+/// Whether this exe's rules leave Windows a reason to raise its own "allow access" dialog:
+/// what the startup admin gate fixes (see [`firewall_policy::rule_gap`]).
+pub(crate) fn firewall_rule_gap_fresh() -> Result<Option<firewall_policy::RuleGap>, String> {
+    let exe = exe_path().ok_or_else(|| "this executable's path is unreadable".to_string())?;
+    let (_, rules) = read_firewall(&exe)?;
+    Ok(firewall_policy::rule_gap(&exe, &rules))
+}
+
+pub(crate) fn firewall_verdict_fresh() -> Result<FwVerdict, String> {
     let exe = exe_path().ok_or_else(|| "this executable's path is unreadable".to_string())?;
     let (profiles, rules) = read_firewall(&exe)?;
     Ok(firewall_policy::evaluate_firewall(&exe, &profiles, &rules))
@@ -168,7 +176,7 @@ fn firewall_verdict() -> Result<FwVerdict, String> {
     read
 }
 
-fn forget_firewall_read() {
+pub(crate) fn forget_firewall_read() {
     *FIREWALL_READ.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -257,7 +265,7 @@ pub async fn check_permissions() -> Vec<PermissionStatus> {
 }
 
 /// The system directory (`C:\Windows\System32`), from the API rather than the environment.
-fn system_dir() -> Option<String> {
+pub(crate) fn system_dir() -> Option<String> {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 512];
     // SAFETY: the buffer is valid for its whole length, which the call is given

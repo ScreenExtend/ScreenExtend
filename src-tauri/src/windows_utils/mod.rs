@@ -1,3 +1,4 @@
+pub mod admin_repair;
 pub mod audio;
 pub mod com;
 pub mod compatibility;

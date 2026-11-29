@@ -269,6 +269,17 @@
             }
           }
         },
+        "repair": {
+          "description": "Fix what needs an administrator in one elevated run (Windows): the display driver, its signing certificate and the firewall rule. Touches only what is requested. Exit 0 every fix landed, 1 a fix failed, 2 usage, 4 not elevated (nothing changed).",
+          "args": [
+            { "name": "driver", "takesValue": true, "possibleValues": ["install", "reinstall", "restart"], "description": "Install the display driver, remove and install it again, or restart it to free leaked memory." },
+            { "name": "cert", "description": "Trust the driver's signing certificate (Root and Trusted Publishers)." },
+            { "name": "firewall", "description": "Replace this app's Windows Firewall rule with one inbound allow rule." },
+            { "name": "report", "takesValue": true, "description": "Write the per-fix result as JSON to this new file (its folder must exist)." },
+            { "name": "nonce", "takesValue": true, "description": "Echoed into the report, so the caller can tell its own report from a stale one." },
+            { "name": "simulate", "takesValue": true, "description": "Developer builds only: ok, crash, hang or fail:<fix,...>." }
+          ]
+        },
         "doctor": {
           "description": "Check system requirements and permissions.",
           "args": [{ "name": "json", "description": "Output JSON." }]

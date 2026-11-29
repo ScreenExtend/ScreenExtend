@@ -145,3 +145,23 @@ pub fn get_display_capacity(_state: tauri::State<'_, AppState>) -> DisplayCapaci
         ..Default::default()
     }
 }
+
+pub mod admin_repair {
+    use crate::repair_plan::{AdminGapReport, AdminRepairOutcome};
+
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn probe_admin_gaps() -> AdminGapReport {
+        AdminGapReport::default()
+    }
+
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn run_admin_repair() -> AdminRepairOutcome {
+        AdminRepairOutcome {
+            ok: true,
+            reason: "unsupported".into(),
+            ..Default::default()
+        }
+    }
+}

@@ -30,6 +30,8 @@ import {
 import { useGlobalSetters, useLoaded } from "@/components/global-provider";
 import {
   commands,
+  type AdminGapReport,
+  type AdminRepairOutcome,
   type CompatibilityReport,
   type DisplayDriverHealth,
   type DriverRestartOutcome,
@@ -38,6 +40,13 @@ import {
 } from "@/lib/bindings";
 import { generateOtp, readQrValues } from "@/lib/utils";
 import {
+  ADMIN_CLOSED,
+  adminFailureKey,
+  adminGapLabelKey,
+  adminGateStep,
+  relaunchesAfterRepair,
+  type AdminEvent,
+  type AdminGate,
   classifyCompat,
   classifyDriverHealth,
   restartFailureKey,
@@ -189,6 +198,22 @@ export default function Bootstrap() {
   // rejected setting is no reason to refuse to start) but lets a later failure name the cause.
   const settingsFailed = useRef(false);
 
+  // the one-prompt admin setup (Windows): everything that needs an administrator in one dialog
+  // and one UAC prompt. `adminSupported` is the probe's word that this platform has such a
+  // gate, which also retires the permission, driver-install and driver-restart prompts here.
+  const [adminGate, setAdminGate] = useState<AdminGate>(ADMIN_CLOSED);
+  const adminRef = useRef<AdminGate>(ADMIN_CLOSED);
+  const adminSupported = useRef(false);
+  const adminCleared = useRef(false);
+  // what to run once the gate is passed: startup from the top, or the `setup()` that failed
+  const adminResume = useRef<() => Promise<void>>(() => Promise.resolve());
+  const stepAdmin = (event: AdminEvent) => {
+    const { state, effect } = adminGateStep(adminRef.current, event);
+    adminRef.current = state;
+    setAdminGate(state);
+    return effect;
+  };
+
   // Reads the saved configuration, creating one on the first run. Never throws: an unreadable
   // config is not allowed to stop the app (`startup-gate.ts`), so it starts on the defaults
   // and logs that it did.
@@ -324,7 +349,8 @@ export default function Bootstrap() {
   // the driver-memory gate: after the compatibility gate has installed a missing driver,
   // before `setup()` creates anything a restart would take away
   const driverHealthBlocks = async (tryInstall: boolean): Promise<boolean> => {
-    if (loaded || driverHealthCleared.current) return false;
+    // the admin gate already asked: a leaked driver host is one of its gaps
+    if (loaded || driverHealthCleared.current || adminSupported.current) return false;
     const gate = classifyDriverHealth(await readDriverHealth());
     if (gate.kind === "restart") {
       pendingTryInstall.current = tryInstall;
@@ -430,9 +456,12 @@ export default function Bootstrap() {
         void loadDevices();
         void loadSettings();
       } else {
-        // the last place an install can still help. No report says what went wrong here, so
-        // the repair budget decides: without it this is a second elevation prompt.
-        if (tryInstall && (await spendRepair("install"))) {
+        // the last place an install can still help. On Windows that is the admin gate again,
+        // which only prompts on a click. Elsewhere no report says what went wrong, so the
+        // repair budget decides: without it this is a second elevation prompt.
+        if (adminSupported.current) {
+          if (!(await openAdminGate(() => runSetup(false)))) setFailure("setup");
+        } else if (tryInstall && (await spendRepair("install"))) {
           await commands.installDrivers();
           await new Promise(resolve => setTimeout(resolve, 5000));
           await runSetup(false);
@@ -691,9 +720,59 @@ export default function Bootstrap() {
     await proceed();
   };
 
+  // Probes what needs an administrator. `true`: the dialog is open and `resume` runs once it
+  // is passed. `false`: nothing needs one (or the probe could not tell, which stops nobody).
+  const openAdminGate = async (resume: () => Promise<void>): Promise<boolean> => {
+    let report: AdminGapReport | null = null;
+    try {
+      report = await commands.probeAdminGaps();
+    } catch (e) {
+      console.error("[bootstrap] the admin probe failed; starting without it", e);
+    }
+    adminSupported.current = report?.supported === true;
+    for (const note of report?.notes ?? []) console.log(`[bootstrap] ${note}`);
+    adminResume.current = resume;
+    return stepAdmin({ type: "probed", report }) !== "continue";
+  };
+
+  // The dialog's one button, and the only caller of `run_admin_repair`: one click, one prompt.
+  const runAdminRepair = async () => {
+    if (stepAdmin({ type: "click" }) !== "raiseUac") return;
+    let outcome: AdminRepairOutcome | null = null;
+    try {
+      outcome = await commands.runAdminRepair();
+    } catch (e) {
+      console.error("[bootstrap] the admin repair failed", e);
+    }
+    if (outcome) {
+      console.log(`[bootstrap] admin repair: ${outcome.reason}: ${outcome.detail}`);
+    }
+    if (stepAdmin({ type: "repaired", outcome }) === "continue") {
+      adminCleared.current = true;
+      try {
+        await adminResume.current();
+      } catch {
+        failStartup();
+      }
+      return;
+    }
+    // a reinstalled driver this process opened before the reinstall: try a fresh process,
+    // bounded twice over so it cannot become a relaunch loop
+    if (relaunchesAfterRepair(outcome) && !relaunchAlreadyTried() && (await spendRepair("relaunch"))) {
+      rememberRelaunch();
+      console.log("[bootstrap] relaunching so the reinstalled display driver is opened fresh");
+      commands.relaunchApp().catch((e: unknown) => { console.error("relaunch failed", e); });
+    }
+  };
+
   const proceed = async (remediated = false) => {
     try {
-      if ((await ensurePermissions()) === "blocked") return;
+      if (!adminCleared.current) {
+        if (await openAdminGate(() => proceed(remediated))) return;
+        adminCleared.current = true;
+      }
+      // the Windows permission row (the firewall) is one of the admin gate's gaps
+      if (!adminSupported.current && (await ensurePermissions()) === "blocked") return;
       let report: CompatibilityReport;
       try {
         report = await commands.checkSystemRequirements();
@@ -706,7 +785,12 @@ export default function Bootstrap() {
       setLastReport(report);
       bootId.current = report.boot_id;
       const dontShowAgain = (await getConfig())?.dontShowAgain?.compatibility === true;
-      const gate = classifyCompat(report, { remediated, dontShowAgain });
+      // on Windows the admin gate is the remediation: an installable row past it is not
+      // installed again behind a second prompt
+      const gate = classifyCompat(report, {
+        remediated: remediated || adminSupported.current,
+        dontShowAgain,
+      });
       switch (gate.kind) {
         case "busy":
           setBusyHolder(report.display_driver_holder_pid);
@@ -884,8 +968,76 @@ export default function Bootstrap() {
           ? t("bootstrap.installingDriver")
           : driverRestart?.phase === "restarting"
             ? t("bootstrap.driverRestart.restarting")
-            : t("bootstrap.starting")}
+            : adminGate.phase === "repairing"
+              ? t("bootstrap.adminSetup.working")
+              : t("bootstrap.starting")}
       </p>
+      {/* everything that needs an administrator, fixed behind one UAC prompt. Both kinds (the
+          driver and network access) are required, so there is no way past it but the button */}
+      <AlertDialog open={adminGate.phase !== "closed"}>
+        <AlertDialogContent className="max-w-lg">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("bootstrap.adminSetup.title")}</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-3 text-left">
+                <div>{t("bootstrap.adminSetup.body")}</div>
+                {adminGate.phase !== "closed" && (
+                  <div>
+                    <div className="font-medium text-foreground">{t("bootstrap.adminSetup.missing")}</div>
+                    <ul className="list-disc pl-5 mt-1 space-y-1" data-testid="admin-gaps">
+                      {adminGate.gaps.map(g => (
+                        <li key={g.key}>{t(adminGapLabelKey(g.key))}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {adminGate.phase === "open" && adminGate.failure && (
+                  <div className="flex items-start space-x-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+                    <Info className="mt-0.5 shrink-0 text-amber-600" size={16} />
+                    <div>{t(adminFailureKey(adminGate.failure))}</div>
+                  </div>
+                )}
+                {adminGate.phase !== "closed" && (
+                  <details className="text-xs">
+                    <summary className="cursor-pointer select-none">{t("bootstrap.adminSetup.details")}</summary>
+                    <ul className="mt-1 space-y-0.5">
+                      {adminGate.gaps.map(g => <li key={g.key}>{g.detail}</li>)}
+                      {adminGate.phase === "open" && adminGate.detail && <li>{adminGate.detail}</li>}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogAction
+              className="bg-secondary hover:bg-secondary/80 text-secondary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={adminGate.phase === "repairing"}
+              onClick={() => {
+                commands.exitApp().catch(() => {
+                  toast({
+                    variant: "destructive",
+                    title: t("toasts.exitApp.failureTitle"),
+                    description: t("toasts.exitApp.failureDescription"),
+                  });
+                });
+              }}
+            >
+              {t("common.quit")}
+            </AlertDialogAction>
+            {/* a plain button: AlertDialogAction would close the dialog, and it must stay up
+                until the re-probe says nothing is left */}
+            <button
+              className="inline-flex h-10 items-center justify-center rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:select-none disabled:opacity-50"
+              disabled={adminGate.phase === "repairing"}
+              onClick={() => { void runAdminRepair(); }}
+            >
+              {adminGate.phase === "repairing" && <Loader2 className="animate-spin mr-2" size={16} />}
+              {t("bootstrap.adminSetup.approve")}
+            </button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       {/* the driver leaked past its threshold. No "continue anyway": every join would time out */}
       <AlertDialog open={driverRestart !== null}>
         <AlertDialogContent className="max-w-2xl">
@@ -950,7 +1102,7 @@ export default function Bootstrap() {
             {/* only the sentence naming the cause varies: a bad config.json must not blame the driver */}
             <AlertDialogDescription>
               {t(setupErrorBodyKey(failure ?? "setup"))}
-              {offersDriverInstallFor(failure ?? "setup", lastReport) && <b>{t("bootstrap.setupError.installPrompt")}</b>}
+              {!adminSupported.current && offersDriverInstallFor(failure ?? "setup", lastReport) && <b>{t("bootstrap.setupError.installPrompt")}</b>}
               {t("bootstrap.setupError.bodyAfterPrompt")}<a href={`mailto:${t("common.supportEmail")}`} target="_blank" style={{ textDecoration: "underline" }}>{t("common.supportEmail")}</a>{t("bootstrap.setupError.contactSuffix")}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -974,6 +1126,16 @@ export default function Bootstrap() {
             <AlertDialogAction
               className="bg-blue-600 hover:bg-blue-700 text-white disabled:cursor-not-allowed disabled:select-none disabled:opacity-50"
               onClick={async () => {
+                // Windows: anything an administrator can fix goes through the one admin dialog
+                if (adminSupported.current) {
+                  setFailure(null);
+                  try {
+                    if (!(await openAdminGate(() => runSetup(false)))) await runSetup(false);
+                  } catch {
+                    failStartup();
+                  }
+                  return;
+                }
                 setLoading(true);
                 try {
                   if (offersDriverInstallFor(failure ?? "setup", lastReport)) {
@@ -996,7 +1158,7 @@ export default function Bootstrap() {
               }}
               disabled={loading}
             >
-              {offersDriverInstallFor(failure ?? "setup", lastReport)
+              {!adminSupported.current && offersDriverInstallFor(failure ?? "setup", lastReport)
                 ? t("bootstrap.setupError.install")
                 : t("bootstrap.setupError.retry")}
             </AlertDialogAction>
@@ -1127,6 +1289,7 @@ export default function Bootstrap() {
                 className="inline-flex h-10 items-center justify-center rounded-md bg-secondary px-4 py-2 text-sm font-medium text-secondary-foreground hover:bg-secondary/80"
                 onClick={() => {
                   setCompatReport(null);
+                  adminCleared.current = false;
                   proceed().catch(() => failStartup());
                 }}
               >
