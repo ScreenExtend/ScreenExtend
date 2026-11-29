@@ -3285,7 +3285,12 @@
 
                 if (results[0]) {
                     audioCaps = results[0];
-                    if (!results[1]) { audioCaps.worklet = false; degrade(DEG.AUDIO_PREPARE_FAILED); }
+                    // a worklet the probe never saw (every plain-HTTP page) did not fail: the
+                    // standard track is the expected path there
+                    if (!results[1]) {
+                        if (audioCaps.worklet) degrade(DEG.AUDIO_PREPARE_FAILED);
+                        audioCaps.worklet = false;
+                    }
                     audioFast = audioCaps.webcodecsOpus && audioCaps.worklet;
                     if (!audioCaps.webcodecsOpus) degrade(DEG.AUDIO_OPUS_UNSUPPORTED);
                     // verifyCapabilities() assumed the worklet would load; if it did not, the host

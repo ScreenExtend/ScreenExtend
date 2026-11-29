@@ -4054,7 +4054,11 @@ mod tests {
         let mut second = Config::default();
         apply_join_quality(&mut second, Some(&seeded), true, 120, true);
         assert_eq!(quality(&first), quality(&second));
-        assert_eq!(first.qp, Some(15), "constant QP 15, not the adaptive tier");
+        assert_eq!(
+            first.qp,
+            Some(session::DEFAULT_VIDEO_QUALITY),
+            "constant QP at the default, not the adaptive tier"
+        );
         assert_eq!(first.quality_qp, None);
         assert_eq!(first.max_fps, 120);
         // no override map (the probe harness): untouched, its --scale included

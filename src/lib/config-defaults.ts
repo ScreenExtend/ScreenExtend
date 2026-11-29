@@ -11,6 +11,24 @@ export const DEFAULT_AUTO_FRAME_RATE = false;
 export const DEFAULT_ADAPTIVE_QUALITY = false;
 export const DEFAULT_NATIVE_DPR = true;
 export const DEFAULT_AUTO_ORIENTATION = true;
+/**
+ * System audio is on for a device with nothing saved, played on the device's default output
+ * (an empty `audioOutputDeviceId`). A saved `false` is kept: it cannot be told apart from a
+ * deliberate off. `session.rs` (`DeviceOverride::join_defaults`) holds the same value.
+ */
+export const DEFAULT_SYSTEM_AUDIO = true;
+/**
+ * The quality slider is the H.264 QP itself, so higher is a smaller stream. 25, not the 15 it
+ * was: 15 is ~3x the bits and drops frames on ordinary Wi-Fi. `session.rs` holds the same value.
+ */
+export const DEFAULT_VIDEO_QUALITY = 25;
+/** Earlier shipped defaults: a saved device still at one of them moves once (`CONFIG_VERSION`). */
+export const OLD_VIDEO_QUALITY_DEFAULTS: readonly number[] = [15, 23];
+/**
+ * What `configVersion` a config written by this build carries. 1: devices still at an old
+ * default quality moved to `DEFAULT_VIDEO_QUALITY` (`migrateConfig`). `cli.rs` mirrors it.
+ */
+export const CONFIG_VERSION = 1;
 
 export type Device = {
   /**
@@ -90,6 +108,8 @@ export type Config = {
   zoomFactor: number,
   disableGpuEncode: boolean,
   disableLinkGovernor: boolean,
+  // absent on a config from before versions existed, which `migrateConfig` treats as 0
+  configVersion: number,
   legacyVolumeKeyProxy: boolean,
   walkthroughCompleted: boolean,
   // seconds a display survives a device dropping off. Kept in config.json, not localStorage:
@@ -150,6 +170,7 @@ export const defaultConfig: Config = {
   zoomFactor: 1,
   disableGpuEncode: false,
   disableLinkGovernor: false,
+  configVersion: CONFIG_VERSION,
   legacyVolumeKeyProxy: false,
   walkthroughCompleted: false,
   disconnectGraceSecs: 3,

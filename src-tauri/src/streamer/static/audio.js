@@ -155,6 +155,9 @@
         redundantDiscarded: 0,
         decoderFailed: false,
         prepareFailed: false,
+        // the track element's play() was refused (autoplay policy); it plays muted until a gesture
+        playBlocked: false,
+        autoMuted: false,
     };
 
     const SE_LOUDSPEAKER = 'se:loudspeaker';
@@ -762,7 +765,18 @@
 
         try {
             if (state.path === 'netEQ' && state.audioEl) {
-                if (typeof state.audioEl.setSinkId !== 'function') return false;
+                // already on the default output: nothing to call (plain HTTP hides setSinkId, and
+                // a call there could only throw)
+                if (id === '' && !state.audioEl.sinkId) {
+                    speakers.appliedSink = '';
+                    postOutputs();
+                    return true;
+                }
+                if (typeof state.audioEl.setSinkId !== 'function') {
+                    speakers.refusedSink = id;
+                    return false;
+                }
+                // a refusal lands in the catch below; the element keeps playing where it was
                 await state.audioEl.setSinkId(id);
                 speakers.appliedSink = id;
                 postOutputs();
@@ -983,7 +997,8 @@
     function setMuted(m) {
         state.muted = m;
         if (state.gain) state.gain.gain.value = m ? 0 : 1;
-        if (state.audioEl) state.audioEl.muted = m;
+        // an element muted by the autoplay fallback stays muted until a gesture lets it play aloud
+        if (state.audioEl) state.audioEl.muted = m || state.autoMuted;
     }
 
     // WebKit only honours resume() inside the running user gesture, and awaiting
@@ -1002,6 +1017,14 @@
         initSpeakers();
         const AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return Promise.resolve(false);
+        // No worklet (Chrome hides it outside a secure context, so every plain-HTTP page): nothing
+        // could play through this graph, and the track path does not need it.
+        if (!(AC.prototype && 'audioWorklet' in AC.prototype)) {
+            // on plain HTTP the track is the expected path, not a failure; a secure page without
+            // a worklet (an old engine) still reports it
+            if (window.isSecureContext !== false) state.prepareFailed = true;
+            return Promise.resolve(false);
+        }
         try {
             state.ctx = new AC({ latencyHint: 'interactive', sampleRate: SR });
         } catch (e) {
@@ -1281,12 +1304,101 @@
             state.audioEl = a;
         }
         state.audioEl.srcObject = stream;
-        state.audioEl.muted = state.muted;
-        const p = state.audioEl.play();
-        if (p && p.catch) p.catch(() => {});
         state.path = 'netEQ';
-        setMuted(playbackMutedHere());
+        state.muted = playbackMutedHere();
+        // each attach asks to play aloud again; only a refusal of this attempt mutes it
+        state.autoMuted = false;
+        state.audioEl.muted = state.muted;
+        playTrackElement();
         console.log('[audio] fallback path active: standard Opus track (NetEQ)');
+        // a sink commanded before there was anything to route
+        try { const p = applyPendingSink(); if (p && p.catch) p.catch(note); } catch (_) { note(); }
+    }
+
+    // The track element starts in `ontrack`, after the WHEP round trip, so the Connect click's
+    // transient activation is long gone and only sticky activation lets it play aloud. An engine
+    // that still refuses (Chrome's autoplay policy, a page restored without a click) gets muted
+    // playback, which is always allowed and keeps NetEQ fed, and is unmuted by the next gesture.
+    const GESTURES = ['pointerdown', 'keydown', 'touchend', 'click'];
+    let gestureRetry = null;
+    let playRefusalLogged = false;
+
+    // bumped by every play attempt, so a rejection that a newer attempt overtook is ignored
+    let playGen = 0;
+
+    function playTrackElement() {
+        const el = state.audioEl;
+        if (!el) return;
+        const gen = ++playGen;
+        let p;
+        try { p = el.play(); } catch (e) { onPlayRefused(el, e, gen); return; }
+        if (p && typeof p.then === 'function') {
+            p.then(function () {
+                if (gen !== playGen || state.audioEl !== el || el.muted) return;
+                // playing aloud: whatever an earlier refusal set up no longer applies
+                state.playBlocked = false;
+                state.autoMuted = false;
+                disarmGestureRetry();
+            }, function (e) { onPlayRefused(el, e, gen); });
+        }
+    }
+
+    function onPlayRefused(el, e, gen) {
+        if (gen !== playGen || state.audioEl !== el || !el.srcObject) return;
+        // a load interrupted by a new `srcObject` or a pause is not the autoplay policy: the
+        // attach that interrupted it plays on its own
+        if (e && e.name === 'AbortError') return;
+        note();
+        state.playBlocked = true;
+        if (!playRefusalLogged) {
+            playRefusalLogged = true;
+            console.warn('[audio] the browser refused to start the audio track (' +
+                ((e && e.name) || 'error') + '); playing muted until the next tap or key');
+        }
+        if (!el.muted) {
+            el.muted = true;
+            state.autoMuted = true;
+            try {
+                const p = el.play();
+                if (p && p.catch) p.catch(note);
+            } catch (_) { note(); }
+        }
+        armGestureRetry();
+    }
+
+    function armGestureRetry() {
+        if (gestureRetry || typeof document === 'undefined' || !document.addEventListener) return;
+        gestureRetry = function () {
+            const el = state.audioEl;
+            if (!el || !state.playBlocked) { disarmGestureRetry(); return; }
+            state.autoMuted = false;
+            el.muted = state.muted;
+            const gen = ++playGen;
+            let p;
+            try { p = el.play(); } catch (e) { onPlayRefused(el, e, gen); return; }
+            if (p && typeof p.then === 'function') {
+                p.then(function () {
+                    if (gen !== playGen || state.audioEl !== el) return;
+                    state.playBlocked = false;
+                    disarmGestureRetry();
+                    console.log('[audio] audio track playing after a gesture');
+                }, function (e) { onPlayRefused(el, e, gen); });
+            } else {
+                state.playBlocked = false;
+                disarmGestureRetry();
+            }
+        };
+        for (let i = 0; i < GESTURES.length; i++) {
+            try { document.addEventListener(GESTURES[i], gestureRetry, true); } catch (_) { note(); }
+        }
+    }
+
+    function disarmGestureRetry() {
+        if (!gestureRetry) return;
+        for (let i = 0; i < GESTURES.length; i++) {
+            try { document.removeEventListener(GESTURES[i], gestureRetry, true); } catch (_) { note(); }
+        }
+        gestureRetry = null;
     }
 
     function activePath() {
@@ -1297,6 +1409,9 @@
         stopWorker();
         if (state.dc) { try { state.dc.onmessage = null; } catch (_) { note(); } state.dc = null; }
         if (state.audioEl) { try { state.audioEl.srcObject = null; } catch (_) { note(); } }
+        disarmGestureRetry();
+        state.playBlocked = false;
+        state.autoMuted = false;
         if (state.node) { try { state.node.port.postMessage({ type: 'reset' }); } catch (_) { note(); } }
         state.path = null;
         state.preEnqueueEmaMs = null;
@@ -1354,6 +1469,7 @@
             outputLatencySource: state.outputLatencySource,
             contextState: state.ctx ? state.ctx.state : null,
             decoderFailed: state.decoderFailed,
+            playBlocked: state.playBlocked,
             labelsUnavailable: !!speakers.labelsUnavailable,
             sinkTier: sinkTier,
             currentSink: speakers.appliedSink,
@@ -1367,7 +1483,8 @@
         let f = 0;
         if (!DEG) return f;
         if (state.decoderFailed || (verified && !verified.webcodecsOpus)) f |= DEG.AUDIO_OPUS_UNSUPPORTED;
-        if (state.ctx && state.ctx.state === 'suspended') f |= DEG.AUDIO_CONTEXT_SUSPENDED;
+        // the track element waiting on a gesture is the same condition on the other path
+        if ((state.ctx && state.ctx.state === 'suspended') || state.playBlocked) f |= DEG.AUDIO_CONTEXT_SUSPENDED;
         if (state.outputLatencySource !== 'measured') f |= DEG.AUDIO_OUTPUT_LATENCY_ESTIMATED;
         if (speakers.labelsUnavailable) f |= DEG.AUDIO_OUTPUT_LABELS_UNAVAILABLE;
         // latched: preparePromise is cleared on failure so a later attempt can retry

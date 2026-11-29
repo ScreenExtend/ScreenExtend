@@ -54,6 +54,15 @@ pub struct DeviceInfo {
     pub dpr: f64,
 }
 
+/// The quality slider's default: the constant H.264 QP a device with nothing saved runs at.
+/// 25, not 15: 15 is ~3x the bits, and on ordinary Wi-Fi that is dropped frames.
+/// `src/lib/config-defaults.ts` holds the same value.
+pub const DEFAULT_VIDEO_QUALITY: u8 = 25;
+
+/// System audio for a device with nothing saved: on, played on the device's default output.
+/// `DEFAULT_SYSTEM_AUDIO` in `src/lib/config-defaults.ts` holds the same value.
+pub const DEFAULT_AUDIO_ENABLED: bool = true;
+
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceOverride {
     pub scale: u32,
@@ -152,10 +161,10 @@ impl DeviceOverride {
             orientation_portrait: false,
             refresh_rate: 60,
             video_scale: 100,
-            video_quality: 15,
+            video_quality: DEFAULT_VIDEO_QUALITY,
             control_enabled: true,
             dpr: 1.0,
-            audio_enabled: false,
+            audio_enabled: DEFAULT_AUDIO_ENABLED,
             pointer_scope: crate::streamer::input::PointerScope::default(),
             auto_frame_rate: false,
             adaptive_quality: false,

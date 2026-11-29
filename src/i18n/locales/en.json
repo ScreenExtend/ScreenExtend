@@ -522,13 +522,15 @@
         "accessibility": "Accessibility: not allowed (needed for remote control)",
         "audioDriver": "System audio: driver not installed",
         "systemAudio": "System Audio Recording: not allowed",
+        "systemAudioUndecided": "System Audio Recording: not yet allowed",
         "unknown": "Other system setup"
       },
       "proceedShort": "Proceed",
       "proceed": {
         "audio": "Proceed without audio",
         "remoteControl": "Proceed without remote control",
-        "audioAndRemoteControl": "Proceed without audio and remote control"
+        "audioAndRemoteControl": "Proceed without audio and remote control",
+        "systemAudioViaScreenCapture": "Proceed: system audio still streams, through Screen Recording"
       },
       "note": {
         "stillMissing": "Some items are still missing. Turn them on in System Settings; this window updates by itself.",

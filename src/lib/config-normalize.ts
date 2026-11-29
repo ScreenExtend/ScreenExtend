@@ -4,7 +4,14 @@
 // The shape comes from `configJsonSchema`, not a second table that could drift. `cli.rs`
 // mirrors its container types for the writer; `scripts/test-config-editor.mjs` checks the two.
 // Imports only the two plain-data modules, with `.ts` extensions, so bare `node` can load it.
-import { defaultConfig, type Config } from "./config-defaults.ts";
+import {
+  CONFIG_VERSION,
+  DEFAULT_SYSTEM_AUDIO,
+  DEFAULT_VIDEO_QUALITY,
+  OLD_VIDEO_QUALITY_DEFAULTS,
+  defaultConfig,
+  type Config,
+} from "./config-defaults.ts";
 import { configJsonSchema } from "./config-schema.ts";
 
 type JsonSchema = Record<string, unknown>;
@@ -227,4 +234,65 @@ export function normalizeConfig(raw: Record<string, unknown>): NormalizedConfig 
   }
 
   return { config: config as Config, notes, repaired };
+}
+
+export interface MigratedConfig {
+  config: Config;
+  notes: string[];
+  /**
+   * What to write back, by top-level key: `configVersion`, and `devices` as the stored rows with
+   * only the migrated fields changed. Empty when the file is already at `CONFIG_VERSION`.
+   */
+  writes: Record<string, unknown>;
+}
+
+/** The fields version 1 moves on one row, given what the row holds. */
+function version1(row: Record<string, unknown>): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  if (typeof row.videoQuality === "number" && OLD_VIDEO_QUALITY_DEFAULTS.includes(row.videoQuality)) {
+    patch.videoQuality = DEFAULT_VIDEO_QUALITY;
+  }
+  // every row the UI ever saved carries `systemAudio: false`, the old default
+  if (row.systemAudio === false && DEFAULT_SYSTEM_AUDIO) patch.systemAudio = true;
+  return patch;
+}
+
+/**
+ * One-time upgrades for a config written by an older build, keyed on the stored `configVersion`
+ * (`raw`, not the normalised value, which fills an absent key with the current version).
+ *
+ * Version 1: a saved device still at an old default moves to the new one: `videoQuality` 15 or
+ * 23 to 25, `systemAudio` false to true. A saved row cannot say whether the user chose its
+ * value, because every save writes the whole row, defaults included. So an old default is taken
+ * as untouched, and anything else as chosen. A deliberate off is flipped once; writing
+ * `configVersion` back is what keeps a later deliberate 15 or off from being moved again.
+ *
+ * The write-back touches only the migrated fields of the stored rows, never the defaults the
+ * normaliser filled in: an older config is not rewritten wholesale for a key it does not carry.
+ */
+export function migrateConfig(raw: Record<string, unknown>, config: Config): MigratedConfig {
+  const stored = raw.configVersion;
+  const version = typeof stored === "number" && Number.isFinite(stored) ? stored : 0;
+  if (version >= CONFIG_VERSION) return { config, notes: [], writes: {} };
+  const notes: string[] = [];
+  const patches = config.devices.map(d => {
+    const patch = version1(d as unknown as Record<string, unknown>);
+    for (const [key, value] of Object.entries(patch)) {
+      const was = (d as unknown as Record<string, unknown>)[key];
+      notes.push(`[migrate] device ${d.token || d.ip}: ${key} ${String(was)} was a default, now ${String(value)}`);
+    }
+    return patch;
+  });
+  const devices = config.devices.map((d, i) => ({ ...d, ...patches[i] }));
+  const writes: Record<string, unknown> = { configVersion: CONFIG_VERSION };
+  if (notes.length > 0) {
+    // the normaliser keeps rows in order and drops only malformed ones, and a dropped row makes
+    // `devices` a repaired key, which the caller writes whole
+    const rows = raw.devices;
+    writes.devices =
+      Array.isArray(rows) && rows.length === devices.length
+        ? rows.map((row, i) => ({ ...(row as Record<string, unknown>), ...patches[i] }))
+        : devices;
+  }
+  return { config: { ...config, devices, configVersion: CONFIG_VERSION }, notes, writes };
 }

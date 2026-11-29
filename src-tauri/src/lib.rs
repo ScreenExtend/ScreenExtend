@@ -24,6 +24,7 @@ mod macos_policy;
 mod repair_plan;
 mod single_instance;
 mod streamer;
+mod system_awake;
 #[cfg(test)]
 mod test_support;
 
@@ -493,7 +494,7 @@ impl Device {
             .to_string(),
             refresh_rate,
             video_scale: 100,
-            video_quality: 15,
+            video_quality: crate::streamer::session::DEFAULT_VIDEO_QUALITY as u32,
             control_enabled: true,
             pointer_scope: streamer::input::PointerScope::default()
                 .as_str()
@@ -502,7 +503,7 @@ impl Device {
             adaptive_quality: false,
             native_dpr: true,
             auto_orientation: true,
-            audio_enabled: false,
+            audio_enabled: crate::streamer::session::DEFAULT_AUDIO_ENABLED,
             os: info.os,
             screen_size: info.screen_size,
             dpr: native_dpr,
@@ -1351,6 +1352,8 @@ pub fn run() {
                     }
 
                     logbus::attach(app.handle().clone());
+                    // the desktop app; `serve` takes its own
+                    system_awake::hold();
                     let window = tauri::WebviewWindowBuilder::new(
                         app,
                         "main".to_string(),
@@ -1408,8 +1411,11 @@ pub fn run() {
                      route of ours having named a reason"
                 ));
             }
-            #[cfg(windows)]
-            tauri::RunEvent::Exit => windows_exit_teardown(_app),
+            tauri::RunEvent::Exit => {
+                system_awake::release();
+                #[cfg(windows)]
+                windows_exit_teardown(_app);
+            }
             _ => {}
         });
 }

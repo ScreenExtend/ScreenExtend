@@ -257,11 +257,15 @@ eq('a truncated redundant frame decodes nothing', decoded.length, 0);
   //   gum:          'grant' | 'refuse' | 'none' | 'timeout'
   //   sinkApi:      false removes setSinkId from both prototypes; mediaDevices: false removes it
   //   ua/platform/touch shape the device; audioSession: true adds navigator.audioSession
-  // Every `/audio-outputs` body is in `_st.posts`.
+  //   noWorklet: the context has no audioWorklet (Chrome outside a secure context)
+  //   elementPlay(el): what a media element's play() returns; elementSink: 'throw' | 'ok' gives
+  //   elements a setSinkId that rejects or works (absent: none, as on plain HTTP)
+  // Every `/audio-outputs` body is in `_st.posts`; created elements are in `_st.elements`.
   function page(o) {
-    const st = { granted: o.mic === 'granted', gumCalls: 0, pickerCalls: 0, posts: [], tracksStopped: 0, intervals: new Set(), dcListeners: 0, ctx: null };
-    const win = { AudioContext: function () {}, isSecureContext: o.secure !== false, localStorage: null };
+    const st = { granted: o.mic === 'granted', gumCalls: 0, pickerCalls: 0, posts: [], tracksStopped: 0, intervals: new Set(), dcListeners: 0, ctx: null, ctxBuilt: 0, elements: [], docListeners: {} };
+    const win = { AudioContext: function () { st.ctxBuilt++; }, isSecureContext: o.secure !== false, localStorage: null };
     win.AudioContext.prototype = o.sinkApi === false ? { audioWorklet: {} } : { audioWorklet: {}, setSinkId() {} };
+    if (o.noWorklet) delete win.AudioContext.prototype.audioWorklet;
     if (o.liveCtx) {
       // a context whose worklet loads, so `beginFromGesture` builds the whole graph and the
       // suspend/resume pair can be watched
@@ -273,6 +277,8 @@ eq('a truncated redundant frame decodes nothing', decoded.length, 0);
         this.audioWorklet = { addModule: () => Promise.resolve() };
       };
       win.AudioContext.prototype = {
+        // where a real engine exposes it (BaseAudioContext.prototype); each context shadows it
+        audioWorklet: null,
         setSinkId() { return Promise.resolve(); },
         resume() { this.calls.push('resume'); this.state = 'running'; return Promise.resolve(); },
         suspend() { this.calls.push('suspend'); this.state = 'suspended'; return Promise.resolve(); },
@@ -341,7 +347,23 @@ eq('a truncated redundant frame decodes nothing', decoded.length, 0);
       Promise, Float32Array, Int32Array, Uint8Array, ArrayBuffer, DataView, JSON, Math, Date,
       fetch: async (url, init) => { if (/^\/audio-outputs/.test(url)) st.posts.push(JSON.parse(init.body)); return { ok: true }; },
       navigator: nav,
-      document: { visibilityState: 'visible', createElement: () => ({ setAttribute() {}, play: () => Promise.resolve(), style: {} }), body: { appendChild() {} } },
+      document: {
+        visibilityState: 'visible',
+        createElement: () => {
+          const el = {
+            setAttribute() {}, style: {}, muted: false, srcObject: null, paused: true, playCalls: [],
+            play() { el.playCalls.push(el.muted); const r = o.elementPlay ? o.elementPlay(el) : Promise.resolve(); r.then(() => { el.paused = false; }, () => {}); return r; },
+            pause() { el.paused = true; },
+          };
+          if (o.elementSink === 'throw') el.setSinkId = () => Promise.reject(err('NotAllowedError', 'setSinkId needs a secure context'));
+          if (o.elementSink === 'ok') el.setSinkId = (id) => { el.sinkId = id; return Promise.resolve(); };
+          st.elements.push(el);
+          return el;
+        },
+        body: { appendChild() {} },
+        addEventListener(t, f) { (st.docListeners[t] = st.docListeners[t] || []).push(f); },
+        removeEventListener(t, f) { const a = st.docListeners[t]; if (a) { const i = a.indexOf(f); if (i >= 0) a.splice(i, 1); } },
+      },
       HTMLMediaElement: function () {},
     };
     c.HTMLMediaElement.prototype = o.sinkApi === false ? {} : { setSinkId() {} };
@@ -538,6 +560,118 @@ eq('a truncated redundant frame decodes nothing', decoded.length, 0);
     const pick = A.startPicker();
     await A.prepareOutputsForJoin(() => {}, pick);
     eq('and its discovery starts the device watch again', st.intervals.size + '/' + st.dcListeners, '1/1');
+    A.endSession();
+  }
+
+  // 8. Plain HTTP, as on a Chromebook joining by its LAN address: no secure context, so Chrome
+  //    exposes no AudioWorklet, no AudioDecoder, no SharedArrayBuffer and no setSinkId. The one
+  //    path left is the host's standard Opus track in a media element, which must play even when
+  //    the autoplay policy refuses it and must not stop when a sink call throws.
+  {
+    const DEG = { AUDIO_PREPARE_FAILED: 1 << 5, AUDIO_OPUS_UNSUPPORTED: 1 << 6, AUDIO_CONTEXT_SUSPENDED: 1 << 7, AUDIO_OUTPUT_LATENCY_ESTIMATED: 1 << 8, AUDIO_OUTPUT_LABELS_UNAVAILABLE: 1 << 9 };
+    const HTTP = { enumerate: chromium, picker: 'missing', secure: false, sinkApi: false, mediaDevices: false, noWorklet: true };
+    let refuse = true;
+    const notAllowed = () => Promise.reject(err('NotAllowedError', "play() failed because the user didn't interact with the document first"));
+    const A = page(Object.assign({}, HTTP, { elementPlay: (el) => (refuse && !el.muted ? notAllowed() : Promise.resolve()) }));
+    const st = A._st;
+    const caps = await A.verifyCapabilities();
+    eq('HTTP: neither the WebCodecs decoder nor the worklet is claimed', caps.webcodecsOpus + '/' + caps.worklet, 'false/false');
+    eq('HTTP: no spare track is asked for (the host feeds the only one)', caps.wantsFallbackTrack, false);
+    const ready = await A.beginFromGesture();
+    eq('HTTP: no worklet, so no AudioContext is built only to be closed', ready + '/' + st.ctxBuilt, 'false/0');
+    eq('HTTP: the track path is expected there, so no "worklet failed" bit', A.degradeFlags(DEG) & DEG.AUDIO_PREPARE_FAILED, 0);
+    // the reconfig poll can command the default output before the track exists
+    const early = await A.setSpeaker('');
+    eq('a sink commanded before the track is remembered, not refused', early, null);
+    const stream = { id: 'host-audio' };
+    A.noteFallbackStream(stream);
+    await flush();
+    const el = st.elements[st.elements.length - 1];
+    eq('the track plays through a media element', A.activePath() + '/' + (el.srcObject === stream), 'netEQ/true');
+    eq('an autoplay refusal falls back to muted playback', el.playCalls.join(',') + '/' + el.muted + '/' + el.paused, 'false,true/true/false');
+    eq('reported in the STATS frame: degraded bit 7 and a suppressed count', ((A.degradeFlags(DEG) & DEG.AUDIO_CONTEXT_SUSPENDED) !== 0) + '/' + (A.suppressedCount() > 0), 'true/true');
+    eq('and in getSyncInfo', A.getSyncInfo().playBlocked, true);
+    eq('the remembered default output is applied without a sink call', A.getSyncInfo().currentSink, '');
+    eq('the default output is not a refusal', await A.setSpeaker(''), true);
+    eq('a named output cannot be reached without setSinkId', await A.setSpeaker('abc'), false);
+    eq('and playback carries on where it was', (el.srcObject === stream) + '/' + el.paused + '/' + A.activePath(), 'true/false/netEQ');
+    eq('a gesture listener waits for the next tap or key', (st.docListeners.pointerdown || []).length + '/' + (st.docListeners.keydown || []).length, '1/1');
+    refuse = false;
+    st.docListeners.pointerdown[0]({ type: 'pointerdown' });
+    await flush();
+    eq('the next gesture unmutes it', el.muted + '/' + A.getSyncInfo().playBlocked, 'false/false');
+    eq('degraded bit 7 clears', (A.degradeFlags(DEG) & DEG.AUDIO_CONTEXT_SUSPENDED) !== 0, false);
+    eq('and the listeners are gone', (st.docListeners.pointerdown || []).length + '/' + (st.docListeners.keydown || []).length, '0/0');
+    A.endSession();
+  }
+  {
+    // an engine that has setSinkId and rejects it (Chrome without a secure context, a device gone)
+    const A = page({ enumerate: chromium, picker: 'missing', secure: false, sinkApi: false, mediaDevices: false, noWorklet: true, elementSink: 'throw' });
+    const st = A._st;
+    await A.verifyCapabilities();
+    A.noteFallbackStream({ id: 'host-audio' });
+    await flush();
+    const el = st.elements[st.elements.length - 1];
+    eq('setSinkId present: the default output still needs no call', await A.setSpeaker(''), true);
+    const before = A.suppressedCount();
+    let threw = false;
+    let r = null;
+    try { r = await A.setSpeaker('abc'); } catch (_) { threw = true; }
+    eq('a rejecting setSinkId is a refusal, not a throw', threw + '/' + r, 'false/false');
+    eq('counted as a suppressed failure', A.suppressedCount() > before, true);
+    eq('and playback is untouched', el.paused + '/' + el.muted + '/' + A.activePath(), 'false/false/netEQ');
+    eq('autoplay allowed: nothing is waiting on a gesture', A.getSyncInfo().playBlocked + '/' + (st.docListeners.pointerdown || []).length, 'false/0');
+    A.endSession();
+  }
+
+  {
+    // a secure page whose engine has no worklet did lose the fast path: that is still reported
+    const A = page({ enumerate: chromium, picker: 'missing', noWorklet: true });
+    eq('secure page without a worklet: beginFromGesture fails', await A.beginFromGesture(), false);
+    eq('and degraded bit 5 is set', (A.degradeFlags({ AUDIO_PREPARE_FAILED: 1 << 5 }) & (1 << 5)) !== 0, true);
+  }
+  {
+    // AbortError: a pending play() interrupted by a new srcObject is not the autoplay policy
+    let calls = 0;
+    const abort = () => Promise.reject(err('AbortError', 'The play() request was interrupted by a new load request.'));
+    const A = page({ enumerate: chromium, picker: 'missing', secure: false, sinkApi: false, mediaDevices: false, noWorklet: true,
+      elementPlay: () => (++calls === 1 ? abort() : Promise.resolve()) });
+    const st = A._st;
+    await A.verifyCapabilities();
+    A.noteFallbackStream({ id: 'one' });
+    await flush();
+    const el = st.elements[st.elements.length - 1];
+    eq('AbortError: not muted, not blocked, no gesture wait', el.muted + '/' + A.getSyncInfo().playBlocked + '/' + (st.docListeners.pointerdown || []).length, 'false/false/0');
+    eq('AbortError: nothing counted as suppressed', A.suppressedCount(), 0);
+    A.endSession();
+  }
+  {
+    // a refusal that a newer attach overtook is stale, and a later aloud play clears the mute
+    const pending = [];
+    const A = page({ enumerate: chromium, picker: 'missing', secure: false, sinkApi: false, mediaDevices: false, noWorklet: true,
+      elementPlay: (el) => (el.muted ? Promise.resolve() : new Promise((res, rej) => pending.push({ res, rej }))) });
+    const st = A._st;
+    await A.verifyCapabilities();
+    const notAllowed = () => err('NotAllowedError', 'autoplay');
+    A.noteFallbackStream({ id: 'first' });
+    A.noteFallbackStream({ id: 'second' });
+    const el = st.elements[st.elements.length - 1];
+    pending[1].res();
+    await flush();
+    pending[0].rej(notAllowed());
+    await flush();
+    eq('a superseded refusal does not mute the newer attach', el.muted + '/' + A.getSyncInfo().playBlocked, 'false/false');
+    // this attach is refused for real: muted playback and a gesture wait
+    A.noteFallbackStream({ id: 'third' });
+    pending[2].rej(notAllowed());
+    await flush();
+    eq('a real refusal mutes it', el.muted + '/' + A.getSyncInfo().playBlocked, 'true/true');
+    // a renegotiation re-attaches, and this time the engine lets it play aloud
+    A.noteFallbackStream({ id: 'fourth' });
+    eq('the next attach asks to play aloud again', el.muted, false);
+    pending[3].res();
+    await flush();
+    eq('and its success clears the auto-mute and the gesture wait', el.muted + '/' + A.getSyncInfo().playBlocked + '/' + (st.docListeners.pointerdown || []).length, 'false/false/0');
     A.endSession();
   }
 

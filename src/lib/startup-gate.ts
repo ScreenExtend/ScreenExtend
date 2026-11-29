@@ -359,14 +359,18 @@ export const SETUP_GAP_LABELS: Readonly<Record<string, string>> = {
   system_audio: "systemAudio",
 };
 
-export function setupGapLabelKey(key: string): string {
+/// `fix` picks the wording where one key has two states: System Audio Recording offered as a
+/// prompt has never been asked ("not yet allowed"); as a pane it was refused ("not allowed").
+export function setupGapLabelKey(key: string, fix?: string): string {
+  if (key === "system_audio" && fix === "prompt") return "bootstrap.macSetup.gap.systemAudioUndecided";
   return `bootstrap.macSetup.gap.${SETUP_GAP_LABELS[key] ?? "unknown"}`;
 }
 
-// what each optional gap costs, for the proceed button's name
-const SKIP_COSTS: Readonly<Record<string, "audio" | "remoteControl">> = {
+// what each optional gap costs, for the proceed button's name. Skipping System Audio Recording
+// loses no audio: sessions capture it through ScreenCaptureKit on the Screen Recording grant
+const SKIP_COSTS: Readonly<Record<string, "audio" | "remoteControl" | "none">> = {
   audio_driver: "audio",
-  system_audio: "audio",
+  system_audio: "none",
   accessibility: "remoteControl",
 };
 
@@ -374,10 +378,11 @@ export type SetupLine = { key: string; labelKey: string; optional: boolean };
 
 /// One plain line per missing item, in the probe's order (mandatory first).
 export function setupLines(gaps: readonly SetupGap[]): SetupLine[] {
-  return gaps.map(g => ({ key: g.key, labelKey: setupGapLabelKey(g.key), optional: g.optional }));
+  return gaps.map(g => ({ key: g.key, labelKey: setupGapLabelKey(g.key, g.fix), optional: g.optional }));
 }
 
-export type SetupProceed = "audio" | "remoteControl" | "audioAndRemoteControl";
+/// `systemAudioViaScreenCapture`: only System Audio Recording is skipped, which costs nothing.
+export type SetupProceed = "audio" | "remoteControl" | "audioAndRemoteControl" | "systemAudioViaScreenCapture";
 
 /// The proceed button, named after exactly what it skips, or null when anything mandatory is
 /// missing (or nothing is). An optional gap with no known cost means no button rather than one
@@ -391,7 +396,8 @@ export function setupProceed(gaps: readonly SetupGap[]): SetupProceed | null {
     costs.add(cost);
   }
   if (costs.has("audio") && costs.has("remoteControl")) return "audioAndRemoteControl";
-  return costs.has("audio") ? "audio" : "remoteControl";
+  if (costs.has("audio")) return "audio";
+  return costs.has("remoteControl") ? "remoteControl" : "systemAudioViaScreenCapture";
 }
 
 export function setupProceedKey(proceed: SetupProceed): string {
@@ -408,8 +414,9 @@ export type SetupStep =
   | { do: "openSettings"; key: string }
   | { do: "relaunch" };
 
-// Screen Recording first: macOS shows one alert at a time
-const PROMPT_ORDER = ["screen_recording", "local_network", "accessibility"];
+// Screen Recording first: macOS shows one alert at a time. System Audio Recording is an in-place
+// prompt only while it has never been asked (`TCCAccessRequest`), and comes last as optional
+const PROMPT_ORDER = ["screen_recording", "local_network", "accessibility", "system_audio"];
 
 /// The one pass, in order: the driver install (its one admin prompt), the in-place permission
 /// prompts, the panes macOS offers instead of a prompt, and at most one restart, last because it

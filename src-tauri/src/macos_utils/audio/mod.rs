@@ -170,6 +170,16 @@ pub(crate) fn rank_capable_backends(probes: AudioProbes) -> Vec<AudioBackend> {
     v
 }
 
+/// The ladder in the order a session tries it, given TCC's System Audio Recording answer. Pure;
+/// the rule is `macos_policy::order_for_system_audio`. `rank_backend` keeps reporting the
+/// capability tier.
+pub(crate) fn consent_order(
+    ladder: Vec<AudioBackend>,
+    system_audio: Option<crate::macos_policy::TccAnswer>,
+) -> Vec<AudioBackend> {
+    crate::macos_policy::order_for_system_audio(ladder, &AudioBackend::ProcessTap, system_audio)
+}
+
 pub fn probe_audio_backend() -> AudioBackend {
     rank_backend(AudioProbes::probe())
 }
@@ -194,7 +204,39 @@ fn native_backends() -> &'static [AudioBackend] {
 }
 
 fn capable_backends() -> Vec<AudioBackend> {
-    rank_capable_backends(AudioProbes::probe())
+    let ladder = rank_capable_backends(AudioProbes::probe());
+    if !ladder.contains(&AudioBackend::ProcessTap) {
+        return ladder;
+    }
+    let consent = crate::macos_utils::permissions::system_audio_consent();
+    let ordered = consent_order(ladder.clone(), consent);
+    if ordered != ladder {
+        crate::tprintln!(
+            "audio: System Audio Recording is {consent:?} for this copy, so the Process Tap is \
+             left out (it would record silence{}); trying {:?}",
+            if consent == Some(crate::macos_policy::TccAnswer::NotDetermined) {
+                " and raise its prompt over the stream"
+            } else {
+                ""
+            },
+            ordered
+        );
+    }
+    ordered
+}
+
+/// The tier name the per-session audio log line reads (`AudioDiagnostics::tier`).
+fn tier_label(kind: AudioBackend) -> &'static &'static str {
+    static PROCESS_TAP: &str = "process_tap";
+    static SCK: &str = "screencapturekit";
+    static VIRTUAL_DEVICE: &str = "virtual_device";
+    static OTHER: &str = "unknown";
+    match kind {
+        AudioBackend::ProcessTap => &PROCESS_TAP,
+        AudioBackend::ScreenCaptureKitAudio => &SCK,
+        AudioBackend::VirtualDevice => &VIRTUAL_DEVICE,
+        AudioBackend::NeedsDriverInstall | AudioBackend::Unsupported => &OTHER,
+    }
 }
 
 fn make_backend(kind: AudioBackend) -> Box<dyn AudioSource> {
@@ -230,8 +272,9 @@ pub fn start_capture(pkt_sink: AudioSink) -> Result<AudioCapture> {
     let candidates = capable_backends();
     if candidates.is_empty() {
         bail!(
-            "system audio on macOS {} needs the ScreenExtend Audio driver installed; \
-             enable it from the device's audio toggle to run the one-time install",
+            "system audio on macOS {} needs the ScreenExtend Audio driver; the session goes on \
+             without audio. The setup dialog or the device's audio settings run the one-time \
+             install",
             os_version()
         );
     }
@@ -331,6 +374,7 @@ fn worker(
             match b.start(sink.clone()) {
                 Ok(()) => {
                     crate::tprintln!("audio: capture backend = {}", b.backend_name());
+                    diagnostics.set_tier(tier_label(*kind));
                     break 'pick b;
                 }
                 Err(e) => crate::teprintln!(

@@ -133,7 +133,11 @@ struct LinkSim {
 
 impl LinkSim {
     fn new(arm: Arm, cap: Box<dyn Fn(u64) -> f64>) -> Self {
-        let mut g = Governors::new(15, None, FPS as u32, true);
+        Self::at_qp(15, arm, cap)
+    }
+
+    fn at_qp(q_user: u8, arm: Arm, cap: Box<dyn Fn(u64) -> f64>) -> Self {
+        let mut g = Governors::new(q_user, None, FPS as u32, true);
         g.hold_frames(true);
         g.last_resort(true);
         g.set_pacing(arm == Arm::After);
@@ -1005,6 +1009,52 @@ fn an_encoder_spending_twice_the_bits_at_low_caps() {
         );
         eprintln!("{line}");
         if fps[1] < 0.5 * fps[0] {
+            failed.push(line);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The shipped default QP, paced as shipped. At 5 Mbit/s the QP range carries the stream and the
+/// frame rate is untouched; at 1.5 frames wait at the sender only with the QP at its bound. Once
+/// the cap lifts, frames stop waiting before the QP leaves the bound, and the episode ends at the
+/// user's QP with nothing paced.
+#[test]
+fn at_the_default_qp_paced_frames_go_last_and_come_back_first() {
+    let q_user = crate::streamer::session::DEFAULT_VIDEO_QUALITY;
+    let mut failed = Vec::new();
+    for bps in [5e6, 1.5e6] {
+        let mut sim = LinkSim::at_qp(q_user, Arm::After, capped_between(5_000, 30_000, bps));
+        sim.run_to(30_000);
+        let held = sim.quality();
+        let onset = sim.skips_below_bound(5_000, 8_000);
+        let squeezed = sim.skips_below_bound(8_000, 30_000);
+        let fps = sim.median_sent_fps(8, 30);
+        sim.run_to(50_000);
+        let recovering = sim.skips_below_bound(30_000, 50_000);
+        let end = (sim.quality(), sim.pace_mbps());
+        let line = format!(
+            "{:.1} Mbps: quality {held:?} at 30 s, median sent fps {fps:.0}, skips below the bound \
+             {:.1} % at onset, {:.1} % squeezed, {:.1} % recovering, end {end:?}",
+            bps / 1e6,
+            onset * 100.0,
+            squeezed * 100.0,
+            recovering * 100.0
+        );
+        eprintln!("{line}\n{}", sim.seconds());
+        let frames_ok = if bps > 2e6 {
+            fps >= 56.0 && held.0 < QP_LINK_MAX
+        } else {
+            held.0 >= QP_LINK_MAX
+        };
+        // the onset's three seconds hold the engagement itself and the raise behind it: a few
+        // frames may wait there, never a tenth
+        if !frames_ok
+            || onset >= 0.1
+            || squeezed >= 0.03
+            || recovering >= 0.03
+            || end != ((q_user, 1), 0.0)
+        {
             failed.push(line);
         }
     }

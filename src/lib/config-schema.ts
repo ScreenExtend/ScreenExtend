@@ -1,6 +1,6 @@
 // the plain-data module, not `@/components/config-provider`: scripts/test-config-editor.mjs
 // imports this file under bare `node`, which strips types but cannot parse JSX or resolve React
-import { DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT } from "./config-defaults.ts";
+import { CONFIG_VERSION, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_SYSTEM_AUDIO, DEFAULT_VIDEO_QUALITY } from "./config-defaults.ts";
 
 type JsonSchema = Record<string, unknown>;
 
@@ -46,7 +46,7 @@ const deviceSchema: JsonSchema = {
     },
     refreshRate: int("Refresh rate of the virtual display, in Hz. Higher is smoother but costs more bandwidth and CPU/GPU.", 15, 550, 60),
     videoScale: int("Percentage of the display resolution actually encoded and streamed. Lower values trade sharpness for bandwidth.", 10, 100, 100),
-    videoQuality: int("H.264 quantiser (QP). Lower means better quality and a larger stream; 1 is near-lossless, 51 is worst.", 1, 51, 23),
+    videoQuality: int("H.264 quantiser (QP), the number the quality slider shows. Lower means better quality and a larger stream; 1 is near-lossless, 51 is worst. 25 by default.", 1, 51, DEFAULT_VIDEO_QUALITY),
     remoteControl: bool("Let this device control the host with its keyboard, mouse and touch input.", false),
     pointerScope: {
       type: "string",
@@ -62,7 +62,7 @@ const deviceSchema: JsonSchema = {
     adaptiveQuality: bool("Treat videoQuality as a floor under an adaptive bitrate that follows the connection, instead of coding every frame at that constant quality. Off, the default, is the fixed form.", false),
     nativeDpr: bool("Render at the pixel ratio the device reports on each join instead of dpr. On by default.", true),
     autoOrientation: bool("Always follow the way the device is held instead of orientation. Off, the default, keeps orientation for the life of a session (a physical rotation is still followed). On by default.", true),
-    systemAudio: bool("Stream the host's system audio to this device.", false),
+    systemAudio: bool("Stream the host's system audio to this device, on its default output unless audioOutputDeviceId names another. On by default.", DEFAULT_SYSTEM_AUDIO),
     audioOutputDeviceId: str("Identifier of the audio output on the device that system audio is played through. Empty means the device's default output."),
     audioOutputDeviceLabel: str("Human-readable label for audioOutputDeviceId, shown in the device settings."),
     os: str("Operating system the device reported when it joined."),
@@ -130,6 +130,7 @@ export const configJsonSchema: JsonSchema = {
     "zoomFactor",
     "disableGpuEncode",
     "disableLinkGovernor",
+    "configVersion",
     "legacyVolumeKeyProxy",
     "walkthroughCompleted",
     "disconnectGraceSecs",
@@ -178,6 +179,7 @@ export const configJsonSchema: JsonSchema = {
     },
     disableGpuEncode: bool("Force CPU-only (software) H.264 encoding instead of the GPU encoder. Not recommended: it raises CPU usage and can cost quality or frame rate.", false),
     disableLinkGovernor: bool("Highest quality and frame rate no matter what: never lower the picture to fit a slow network or a bitrate ceiling (the link governor on Windows, the bitrate ceiling on macOS). On a slow link the stream may stall instead. Applies from the next join.", false),
+    configVersion: int("Which one-time upgrades this file has had. The app sets it; lowering it runs them again (1: devices still at an old default video quality move to 25).", 0, 1000, CONFIG_VERSION),
     legacyVolumeKeyProxy: bool("macOS 10.15-12.x only. Keeps the hardware volume keys working while the ScreenExtend virtual audio device is the system output.", false),
     walkthroughCompleted: bool("Whether the onboarding walkthrough has been finished. Set this to false to see it again on the next launch.", false),
     disconnectGraceSecs: int("How long a device's virtual display survives after it drops off, in seconds. 0 removes the display immediately; the host clamps this to 0-600.", 0, 600, 3),

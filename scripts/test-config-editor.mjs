@@ -18,14 +18,14 @@ import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
-import { defaultConfig } from '../src/lib/config-defaults.ts';
+import { CONFIG_VERSION, DEFAULT_VIDEO_QUALITY, defaultConfig } from '../src/lib/config-defaults.ts';
 import {
   configJsonSchema,
   validateConfig,
   blockingErrors,
   MASKED_CONFIG_PATHS,
 } from '../src/lib/config-schema.ts';
-import { normalizeConfig } from '../src/lib/config-normalize.ts';
+import { migrateConfig, normalizeConfig } from '../src/lib/config-normalize.ts';
 import { scanJson, maskedSpans, isMaskedPath } from '../src/lib/json-structure.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -475,6 +475,75 @@ test("the owner's own config survives normalisation unchanged", () => {
     for (const [key, value] of Object.entries(was)) unchanged(value, now[key], path + '.' + key);
   };
   for (const key of Object.keys(defaultConfig)) unchanged(fixtureConfig[key], config[key], key);
+});
+
+console.log('=== old device defaults move once ===');
+
+// a config from before `configVersion`: the rows' 15, 23 and `systemAudio: false` were
+// defaults, the 30 and the `true` were chosen
+const unversioned = (() => {
+  const raw = structuredClone(fixtureConfig);
+  delete raw.configVersion;
+  raw.devices = [
+    { ...raw.devices[0], videoQuality: 15, systemAudio: false },
+    { ...raw.devices[1], videoQuality: 23, systemAudio: false },
+    { ...raw.devices[0], token: 'c'.repeat(32), videoQuality: 30, systemAudio: true },
+    { ip: '10.0.0.9', token: 'd'.repeat(32) },
+  ];
+  return raw;
+})();
+const upgrade = raw => migrateConfig(raw, normalizeConfig(raw).config);
+
+test('the default is 25 and audio on, in the schema and for a row that has neither', () => {
+  assert.equal(DEFAULT_VIDEO_QUALITY, 25);
+  assert.equal(properties.devices.items.properties.videoQuality.default, 25);
+  assert.equal(properties.devices.items.properties.systemAudio.default, true);
+  assert.equal(properties.configVersion.default, CONFIG_VERSION);
+  assert.equal(defaultConfig.configVersion, CONFIG_VERSION);
+});
+
+test('an unversioned config: old defaults move, chosen values stay, the version is written', () => {
+  const { config, notes, writes } = upgrade(unversioned);
+  assert.deepEqual(config.devices.map(d => d.videoQuality), [25, 25, 30, 25]);
+  assert.deepEqual(config.devices.map(d => d.systemAudio), [true, true, true, true]);
+  assert.equal(notes.length, 4);
+  assert.deepEqual(Object.keys(writes).sort(), ['configVersion', 'devices']);
+  assert.equal(writes.configVersion, CONFIG_VERSION);
+  assert.equal(config.configVersion, CONFIG_VERSION);
+  assert.deepEqual(validateConfig(config), []);
+});
+
+test('the write-back changes only the migrated fields of the stored rows', () => {
+  const { writes } = upgrade(unversioned);
+  assert.deepEqual(writes.devices, [
+    { ...unversioned.devices[0], videoQuality: 25, systemAudio: true },
+    { ...unversioned.devices[1], videoQuality: 25, systemAudio: true },
+    unversioned.devices[2],
+    // a row missing fields is not filled in on disk: absent already reads as the new default
+    unversioned.devices[3],
+  ]);
+  assert.equal('pointerScope' in writes.devices[0], false, 'a filled-in default was written');
+});
+
+test('a migrated config keeps a 15 and an audio off set afterwards', () => {
+  const { config, writes } = upgrade({ ...unversioned, configVersion: CONFIG_VERSION });
+  assert.deepEqual(config.devices.map(d => d.videoQuality), [15, 23, 30, 25]);
+  assert.deepEqual(config.devices.map(d => d.systemAudio), [false, false, true, true]);
+  assert.deepEqual(writes, {});
+  // the fixture is at the current version: nothing to write
+  assert.deepEqual(upgrade(fixtureConfig).writes, {});
+  // a newer version is never migrated or lowered
+  assert.deepEqual(upgrade({ ...unversioned, configVersion: CONFIG_VERSION + 1 }).writes, {});
+});
+
+test('nothing to move still writes the version, and a malformed one reads as unversioned', () => {
+  const none = { ...unversioned, devices: [] };
+  assert.deepEqual(upgrade(none).writes, { configVersion: CONFIG_VERSION });
+  for (const bad of ['1', null, [], {}]) {
+    const { config } = upgrade({ ...unversioned, configVersion: bad });
+    assert.equal(config.devices[0].videoQuality, 25, JSON.stringify(bad));
+    assert.equal(config.devices[0].systemAudio, true, JSON.stringify(bad));
+  }
 });
 
 console.log('=== the Rust writer agrees about what is an array ===');

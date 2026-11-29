@@ -701,11 +701,12 @@ test('mac: proceed only when every missing item is optional, naming exactly what
   for (const keys of macSubsets) {
     const gaps = keys.map(k => mgap(k));
     const got = setupProceed(gaps);
-    const audio = keys.includes('audio_driver') || keys.includes('system_audio');
+    // skipping System Audio Recording loses no audio: ScreenCaptureKit carries it
+    const audio = keys.includes('audio_driver');
     const remote = keys.includes('accessibility');
     let want = null;
     if (keys.length > 0 && !keys.some(k => MANDATORY.has(k))) {
-      want = audio && remote ? 'audioAndRemoteControl' : audio ? 'audio' : 'remoteControl';
+      want = audio && remote ? 'audioAndRemoteControl' : audio ? 'audio' : remote ? 'remoteControl' : 'systemAudioViaScreenCapture';
     }
     assert.equal(got, want, keys.join() || '(none)');
   }
@@ -747,6 +748,12 @@ test('mac: the pass order: install, in-place prompts, panes (the mandatory one l
     { do: 'request', permission: 'retry:accessibility' },
     { do: 'openSettings', key: 'system_audio' },
     { do: 'request', permission: 'retry:local_network' },
+  ]);
+  // never-asked System Audio Recording is an in-place prompt too, after the mandatory ones
+  assert.deepEqual(setupPassSteps([mgap('system_audio', { fix: 'prompt' }), mgap('accessibility'), mgap('screen_recording')]), [
+    { do: 'request', permission: 'screen_recording' },
+    { do: 'request', permission: 'accessibility' },
+    { do: 'request', permission: 'system_audio' },
   ]);
   // never-asked Local Network is an in-place prompt, ahead of Accessibility
   assert.deepEqual(setupPassSteps([mgap('accessibility'), mgap('local_network')]), [
@@ -909,13 +916,22 @@ test('mac: every line, button, note and the title exist in en.json', () => {
   const keys = [
     ...MAC_KEYS.map(setupGapLabelKey),
     setupGapLabelKey('nonsense'),
-    ...['audio', 'remoteControl', 'audioAndRemoteControl'].map(setupProceedKey),
+    ...['audio', 'remoteControl', 'audioAndRemoteControl', 'systemAudioViaScreenCapture'].map(setupProceedKey),
+    setupGapLabelKey('system_audio', 'prompt'),
     ...[...Object.values(SETUP_INSTALL_NOTES), 'stillMissing'].map(setupNoteKey),
     ...['title', 'body', 'missing', 'optional', 'approve', 'working', 'details', 'autoChecking'].map(k => `bootstrap.macSetup.${k}`),
     'common.quit',
   ];
   for (const key of keys) assert.equal(typeof at(key), 'string', key + ' is missing from en.json');
   for (const k of MAC_KEYS) assert.ok(SETUP_GAP_LABELS[k], k);
+});
+
+test('mac: System Audio Recording reads "not yet allowed" undecided and "not allowed" refused', () => {
+  const undecided = setupLines([mgap('system_audio', { fix: 'prompt' })])[0];
+  const refused = setupLines([mgap('system_audio', { fix: 'pane' })])[0];
+  assert.equal(undecided.labelKey, 'bootstrap.macSetup.gap.systemAudioUndecided');
+  assert.equal(refused.labelKey, 'bootstrap.macSetup.gap.systemAudio');
+  assert.equal(setupProceed([mgap('system_audio', { fix: 'prompt' })]), 'systemAudioViaScreenCapture');
 });
 
 test('mac: the gap keys match macos_policy.rs', () => {

@@ -42,7 +42,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 
-import { updateConfig, getConfig, useConfig, saveDeviceSettings, removeSavedDevice, DEFAULT_ADAPTIVE_QUALITY, DEFAULT_AUTO_FRAME_RATE, DEFAULT_AUTO_ORIENTATION, DEFAULT_NATIVE_DPR, DEFAULT_POINTER_SCOPE, type Device, type ConnectedDevice } from "@/components/config-provider";
+import { updateConfig, getConfig, useConfig, saveDeviceSettings, removeSavedDevice, DEFAULT_ADAPTIVE_QUALITY, DEFAULT_AUTO_FRAME_RATE, DEFAULT_AUTO_ORIENTATION, DEFAULT_NATIVE_DPR, DEFAULT_POINTER_SCOPE, DEFAULT_SYSTEM_AUDIO, type Device, type ConnectedDevice } from "@/components/config-provider";
 import { useAudioOutputs, useGlobalSetters } from "@/components/global-provider";
 import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
@@ -278,7 +278,7 @@ function DeviceDetailsBody({
       adaptiveQuality: device.adaptiveQuality ?? DEFAULT_ADAPTIVE_QUALITY,
       nativeDpr: device.nativeDpr ?? DEFAULT_NATIVE_DPR,
       autoOrientation: device.autoOrientation ?? DEFAULT_AUTO_ORIENTATION,
-      systemAudio: device.systemAudio ?? false,
+      systemAudio: device.systemAudio ?? DEFAULT_SYSTEM_AUDIO,
       audioOutputDeviceId: device.audioOutputDeviceId ?? "",
       audioOutputDeviceLabel: device.audioOutputDeviceLabel ?? "",
     }),

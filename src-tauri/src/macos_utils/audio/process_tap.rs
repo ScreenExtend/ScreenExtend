@@ -355,7 +355,8 @@ impl ProcessTapCapture {
             Ok(a) => a,
             Err(e) => {
                 crate::teprintln!(
-                    "audio: could not re-read the tap format after building the aggregate ({e});                      continuing with the format read before it"
+                    "audio: could not re-read the tap format after building the aggregate ({e}); \
+                     continuing with the format read before it"
                 );
                 asbd
             }
@@ -364,7 +365,8 @@ impl ProcessTapCapture {
             Ok(d) => d,
             Err(e) => {
                 crate::teprintln!(
-                    "audio: post-aggregate tap ASBD unusable ({e}); continuing with the format                      read before it"
+                    "audio: post-aggregate tap ASBD unusable ({e}); continuing with the format \
+                     read before it"
                 );
                 desc
             }

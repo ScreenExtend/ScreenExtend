@@ -94,7 +94,7 @@ pub const KEY_ACCESSIBILITY: &str = "accessibility";
 pub const KEY_SCREEN_RECORDING: &str = "screen_recording";
 pub const KEY_LOCAL_NETWORK: &str = "local_network";
 /// System Audio Recording (the process tap). No row in `check_permissions`: only the setup gate
-/// and `open_permission_settings` name it.
+/// (its prompt, through `request_permission`) and `open_permission_settings` name it.
 pub const KEY_SYSTEM_AUDIO: &str = "system_audio";
 
 // background-refreshed probe slot: `get` never blocks and never invents an answer, and a probe
@@ -743,9 +743,12 @@ fn request_by_capturing_a_pixel(_permit: PromptPermit) -> bool {
 static ASKED_UNDECIDABLE: AtomicBool = AtomicBool::new(false);
 static TCC_ALERT_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// The process that draws macOS's own permission alert ("would like to record this computer's
-/// screen") on 10.15. Window owner names are readable without any grant.
-const TCC_ALERT_OWNER: &str = "universalAccessAuthWarn";
+/// The processes that draw macOS's own permission alerts. Window owner names are readable without
+/// any grant. `universalAccessAuthWarn` draws Screen Recording and Accessibility (measured on
+/// 10.15). `UserNotificationCenter` draws tccd's consent alerts on later releases (System Audio
+/// Recording among them); that one is unverified here, and it draws other system alerts too,
+/// which only makes a waiter wait a little longer.
+const TCC_ALERT_OWNERS: [&str; 2] = ["universalAccessAuthWarn", "UserNotificationCenter"];
 
 /// Whether macOS's permission alert is on screen now. It only reads the window list, so it
 /// never prompts.
@@ -768,7 +771,7 @@ fn tcc_alert_on_screen() -> bool {
             continue;
         }
         let name = unsafe { &*(v as *const CFString) }.to_string();
-        if name == TCC_ALERT_OWNER {
+        if TCC_ALERT_OWNERS.contains(&name.as_str()) {
             found = true;
             break;
         }
@@ -999,6 +1002,7 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
         KEY_ACCESSIBILITY => KEY_ACCESSIBILITY,
         KEY_SCREEN_RECORDING => KEY_SCREEN_RECORDING,
         KEY_LOCAL_NETWORK => KEY_LOCAL_NETWORK,
+        KEY_SYSTEM_AUDIO => return request_system_audio(explicit_retry, PromptPermit(())),
         _ => return false,
     };
     if key == KEY_LOCAL_NETWORK {
@@ -1021,12 +1025,14 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
             // macOS shows one permission alert at a time, and a request made while another is
             // up is dropped (measured on 10.15: the Screen Recording request then never put the
             // app in its list). Wait until no alert is on screen, then ask.
+            AX_PROMPTS_PENDING.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(600);
                 while tcc_alert_on_screen() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 prompt_accessibility(permit);
+                AX_PROMPTS_PENDING.fetch_sub(1, Ordering::SeqCst);
             });
             return false;
         }
@@ -1066,12 +1072,14 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
         KEY_ACCESSIBILITY if tcc_alert_on_screen() => {
             // the setup pass asks back to back, and macOS drops a request made while another
             // permission's alert is up: wait for it, as the first request does
+            AX_PROMPTS_PENDING.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(600);
                 while tcc_alert_on_screen() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 prompt_accessibility(permit);
+                AX_PROMPTS_PENDING.fetch_sub(1, Ordering::SeqCst);
             });
             false
         }
@@ -1081,6 +1089,9 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
 }
 
 static AX_ASKED_THIS_LAUNCH: AtomicBool = AtomicBool::new(false);
+/// Accessibility requests waiting on their own thread for the screen to clear. The System Audio
+/// Recording request waits for them: macOS drops a request made while another alert is up.
+static AX_PROMPTS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RESET_TRIED_SCREEN_RECORDING: AtomicBool = AtomicBool::new(false);
 static RESET_TRIED_ACCESSIBILITY: AtomicBool = AtomicBool::new(false);
 
@@ -1218,47 +1229,175 @@ fn forget_permission_state(key: &'static str) {
     tprintln!("[permissions] {key}: forgot the earlier request; the next one asks macOS afresh");
 }
 
-/// System Audio Recording (the process tap, 14.2+) has no row in the modal, and the startup
-/// flow makes no request for it: the tap's own prompt comes at the first audio join. A reset
-/// here would move that prompt onto a live stage, so a denied row is only logged, once.
+/// System Audio Recording (the process tap, 14.2+) has no row in the modal. The setup pass asks
+/// for it once, before any stream ([`request_system_audio`]); a refusal on record is logged here
+/// and never reset, because a reset would put the prompt back over a live session.
 fn log_system_audio_denied() {
     if !crate::macos_utils::audio::process_tap::runtime_available() {
         return;
     }
     if tcc_preflight(TccService::SystemAudio) == Some(TccAnswer::Denied) {
         tprintln!(
-            "[permissions] system audio: TCC reports this copy denied, so the process tap will              record silence. Not reset: nothing before the stream asks for it, and a reset would              put its prompt over a live session. Turn ScreenExtend on under Privacy & Security ->              System Audio Recording"
+            "[permissions] system audio: TCC reports this copy denied, so system audio uses \
+             ScreenCaptureKit instead of the process tap. Not reset: a reset would put its \
+             prompt over a live session. Turn ScreenExtend on under Privacy & Security -> \
+             System Audio Recording"
         );
     }
 }
 
-type TccPreflightFn = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+/// TCC's System Audio Recording answer for this process, without prompting. `None` where the
+/// private read is unavailable. Read at each capture start, so a grant made while running counts.
+pub fn system_audio_consent() -> Option<TccAnswer> {
+    tcc_preflight(TccService::SystemAudio)
+}
 
-/// `TCCAccessPreflight` from the private TCC framework, loaded at runtime (never linked). It
-/// reads without prompting: 0 allowed, 1 denied, otherwise undecided.
+/// Whether the setup pass can still raise the System Audio Recording prompt itself: the request
+/// call resolves, this process owns its TCC identity (otherwise the prompt names the terminal),
+/// and it has not asked before. After one request the tap's ordering falls back on SCK instead.
+pub fn system_audio_askable() -> bool {
+    tcc_request_fn().is_some()
+        && owns_tcc_identity()
+        && first_requested_ms(KEY_SYSTEM_AUDIO).is_none()
+}
+
+/// The System Audio Recording prompt, raised from the setup pass so it never lands on a live
+/// stream (the tap would otherwise raise it at the first audio join). Once ever without a Retry,
+/// like Accessibility. Blocks until the user answers, so it runs off the main thread.
+fn request_system_audio(explicit_retry: bool, _permit: PromptPermit) -> bool {
+    match tcc_preflight(TccService::SystemAudio) {
+        Some(TccAnswer::Granted) => return true,
+        // macOS will not ask over a refusal on record: the setup pass opens the pane for that
+        Some(TccAnswer::Denied) => return false,
+        _ => {}
+    }
+    if first_requested_ms(KEY_SYSTEM_AUDIO).is_some() && !explicit_retry {
+        tprintln!("[permissions] system_audio: already requested once; not prompting again");
+        return false;
+    }
+    let Some(request) = tcc_request_fn() else {
+        tprintln!(
+            "[permissions] system_audio: TCCAccessRequest is not available; the prompt comes \
+             from the process tap at the first audio join"
+        );
+        return false;
+    };
+    // one alert at a time: after the Accessibility request (its own thread) has asked and its
+    // alert is gone. The user may be reading that alert, so this waits up to the pass's patience
+    let deadline = Instant::now() + SYSTEM_AUDIO_WAIT;
+    let mut quiet_polls = 0u32;
+    loop {
+        let since_ax = AX_REQUESTED_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed());
+        quiet_polls = if tcc_alert_on_screen() {
+            0
+        } else {
+            quiet_polls + 1
+        };
+        let ax_pending = AX_PROMPTS_PENDING.load(Ordering::SeqCst) > 0;
+        if crate::macos_policy::system_audio_prompt_clear(ax_pending, since_ax, quiet_polls) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            tprintln!(
+                "[permissions] system_audio: another permission alert is still up; not asking \
+                 now (the next setup pass asks)"
+            );
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let done = block2::RcBlock::new(move |granted: u8| {
+        let _ = tx.send(granted != 0);
+    });
+    let name = CFString::from_str(TccService::SystemAudio.tcc_constant());
+    // SAFETY: `TCCAccessRequest(CFStringRef, CFDictionaryRef, void (^)(Boolean))`; the block is
+    // copied by the callee, and `name` outlives the call
+    unsafe {
+        request(
+            (&*name as *const CFString).cast(),
+            ptr::null(),
+            block2::RcBlock::as_ptr(&done).cast(),
+        )
+    };
+    let callback = rx.recv_timeout(SYSTEM_AUDIO_CALLBACK).ok();
+    let after = tcc_preflight(TccService::SystemAudio);
+    // asked once it was seen; an unanswered one is retried by the next pass, but only up to
+    // MAX_SYSTEM_AUDIO_TIMEOUTS, counted across launches
+    let earlier_timeouts = request_count(KEY_SYSTEM_AUDIO_TIMEOUTS);
+    if crate::macos_policy::system_audio_stop_asking(callback, after, earlier_timeouts) {
+        record_request(KEY_SYSTEM_AUDIO);
+    } else {
+        record_request(KEY_SYSTEM_AUDIO_TIMEOUTS);
+    }
+    tprintln!(
+        "[permissions] system_audio: request {} (TCC now {after:?})",
+        match callback {
+            Some(g) => format!("answered, granted={g}"),
+            None => format!("unanswered after {SYSTEM_AUDIO_CALLBACK:?}"),
+        }
+    );
+    callback.unwrap_or(false) || after == Some(TccAnswer::Granted)
+}
+
+/// How long the request waits for another permission's alert to clear before giving up. Short:
+/// the pass shows "Setting up…" meanwhile, and a skipped request is asked by the next pass.
+const SYSTEM_AUDIO_WAIT: Duration = Duration::from_secs(30);
+/// The marker row counting System Audio Recording requests that got no callback.
+const KEY_SYSTEM_AUDIO_TIMEOUTS: &str = "system_audio_timeout";
+/// How long it waits for TCC's callback: the pass shows "Setting up…" until then.
+const SYSTEM_AUDIO_CALLBACK: Duration = Duration::from_secs(60);
+
+type TccPreflightFn = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+type TccRequestFn = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void);
+
+/// A symbol from the private TCC framework, loaded at runtime (never linked). 0 when absent.
+fn tcc_symbol(name: &std::ffi::CStr) -> usize {
+    for path in [
+        c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC",
+        c"/System/Library/PrivateFrameworks/TCC.framework/TCC",
+    ] {
+        let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if h.is_null() {
+            continue;
+        }
+        let sym = unsafe { libc::dlsym(h, name.as_ptr()) };
+        if !sym.is_null() {
+            return sym as usize;
+        }
+    }
+    0
+}
+
+/// `TCCAccessPreflight`. It reads without prompting: 0 allowed, 1 denied, otherwise undecided.
 fn tcc_preflight_fn() -> Option<TccPreflightFn> {
     static PTR: OnceLock<usize> = OnceLock::new();
     let p = *PTR.get_or_init(|| {
-        for path in [
-            c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC",
-            c"/System/Library/PrivateFrameworks/TCC.framework/TCC",
-        ] {
-            let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if h.is_null() {
-                continue;
-            }
-            let sym = unsafe { libc::dlsym(h, c"TCCAccessPreflight".as_ptr()) };
-            if !sym.is_null() {
-                return sym as usize;
-            }
+        let p = tcc_symbol(c"TCCAccessPreflight");
+        if p == 0 {
+            tprintln!(
+                "[permissions] TCCAccessPreflight is not available; resets go by our own reads"
+            );
         }
-        tprintln!("[permissions] TCCAccessPreflight is not available; resets go by our own reads");
-        0
+        p
     });
     if p == 0 {
         return None;
     }
     Some(unsafe { std::mem::transmute::<usize, TccPreflightFn>(p) })
+}
+
+/// `TCCAccessRequest`, the call that raises a service's consent prompt.
+fn tcc_request_fn() -> Option<TccRequestFn> {
+    static PTR: OnceLock<usize> = OnceLock::new();
+    let p = *PTR.get_or_init(|| tcc_symbol(c"TCCAccessRequest"));
+    if p == 0 {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute::<usize, TccRequestFn>(p) })
 }
 
 fn tcc_preflight(service: TccService) -> Option<TccAnswer> {
@@ -1375,6 +1514,10 @@ fn with_marker_for<R>(
 
 fn first_requested_ms(key: &str) -> Option<u64> {
     with_marker(|m| m.get(key).map(|r| r.first_requested_ms))
+}
+
+fn request_count(key: &str) -> u32 {
+    with_marker(|m| m.get(key).map(|r| r.count).unwrap_or(0))
 }
 
 fn record_request(key: &str) {
@@ -1984,6 +2127,7 @@ pub fn observe_setup(audio_driver_package: bool) -> crate::macos_policy::SetupOb
             == crate::macos_utils::audio::AudioBackend::NeedsDriverInstall,
         audio_driver_package,
         system_audio,
+        system_audio_askable: system_audio.is_some() && system_audio_askable(),
     }
 }
 

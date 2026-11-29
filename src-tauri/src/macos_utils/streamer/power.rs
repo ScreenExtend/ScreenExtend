@@ -76,6 +76,35 @@ impl Drop for KeepAwake {
     }
 }
 
+/// The app-lifetime hold (`crate::system_awake`): idle system sleep only, so an idle host's
+/// display may still turn off. `KeepAwake` adds the display while a session streams.
+pub struct SystemAwake(IOPMAssertionID);
+
+impl SystemAwake {
+    pub fn begin(reason: &str) -> Option<Self> {
+        let ty = CFString::from_str("PreventUserIdleSystemSleep");
+        let reason = CFString::from_str(reason);
+        let mut id: IOPMAssertionID = 0;
+        let rc = unsafe {
+            IOPMAssertionCreateWithName(
+                cfstr_ptr(&ty),
+                ASSERTION_LEVEL_ON,
+                cfstr_ptr(&reason),
+                &mut id,
+            )
+        };
+        (rc == IO_RETURN_SUCCESS).then_some(SystemAwake(id))
+    }
+}
+
+impl Drop for SystemAwake {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = IOPMAssertionRelease(self.0);
+        }
+    }
+}
+
 #[inline]
 fn cfstr_ptr(s: &CFString) -> CFStringRef {
     (s as *const CFString).cast()

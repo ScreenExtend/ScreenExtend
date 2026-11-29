@@ -108,6 +108,29 @@ fn the_driver_stays_in_the_ladder_behind_a_native_tier() {
 }
 
 #[test]
+fn the_tap_without_system_audio_recording_is_not_the_first_rung() {
+    use crate::macos_policy::TccAnswer;
+    use crate::macos_utils::audio::consent_order;
+    let full = || rank_capable_backends(probes(true, true, true));
+    assert_eq!(consent_order(full(), Some(TccAnswer::Granted)), full());
+    assert_eq!(
+        consent_order(full(), Some(TccAnswer::NotDetermined)),
+        vec![
+            AudioBackend::ScreenCaptureKitAudio,
+            AudioBackend::VirtualDevice
+        ],
+        "undecided, the tap would prompt over the stream: it is no rung at all"
+    );
+    assert_eq!(
+        consent_order(full(), Some(TccAnswer::Denied)),
+        vec![
+            AudioBackend::ScreenCaptureKitAudio,
+            AudioBackend::VirtualDevice
+        ]
+    );
+}
+
+#[test]
 fn a_machine_with_nothing_offers_no_candidate_to_start() {
     // `start_capture` bails with the install prompt here: `make_backend` treats the two
     // non-startable variants as unreachable and would panic

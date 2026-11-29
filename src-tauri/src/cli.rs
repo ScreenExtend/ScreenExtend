@@ -994,7 +994,7 @@ The self-test prints its per-stage telemetry summary on exit; `--whep-selftest` 
             virtual_display: Some(state.virtual_display.clone()),
             session_auth: Some(state.session_auth.clone()),
             // no override map: the probe runs exactly what its flags say (`apply_join_quality`
-            // gives a device with no row the join defaults, QP 15 and scale 100)
+            // gives a device with no row the join defaults, `DEFAULT_VIDEO_QUALITY` and scale 100)
             device_overrides: None,
             sessions: Some(state.sessions.clone()),
             disconnect_grace: Some(state.disconnect_grace.clone()),
@@ -1416,7 +1416,7 @@ mod desktop {
     use crate::streamer::config::EncoderVendor;
     use crate::streamer::lock::LockExt;
     use crate::streamer::session::{
-        DEFAULT_DISCONNECT_GRACE_SECS, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
+        DEFAULT_DISCONNECT_GRACE_SECS, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT, DEFAULT_VIDEO_QUALITY,
     };
 
     #[cfg(target_os = "windows")]
@@ -1580,6 +1580,7 @@ mod desktop {
         ("zoomFactor", NUM),
         ("disableGpuEncode", BOOL),
         ("disableLinkGovernor", BOOL),
+        ("configVersion", INT),
         ("legacyVolumeKeyProxy", BOOL),
         ("walkthroughCompleted", BOOL),
         ("disconnectGraceSecs", INT),
@@ -1721,9 +1722,37 @@ mod desktop {
             return Err(format!("`{key}` has an empty path segment"));
         }
         let head = parts[0];
-        let root = plan_set(store.get(head), &parts, value)?;
+        let version = store.get("configVersion");
+        let (root, stamp) = plan_set_migrated(store.get(head), version.as_ref(), &parts, value)?;
         store.set(head, root);
+        if let Some(v) = stamp {
+            store.set("configVersion", Value::from(v));
+        }
         Ok(())
+    }
+
+    /// [`plan_set`] for a store that may predate `configVersion`. A write under `devices` there
+    /// lands on the rows as the desktop UI would read them (`migrated_device_rows`) and stamps the
+    /// version, or the next reader would migrate the value just written (a deliberate 15) away.
+    /// Returns the new value for `path[0]` and the version to store, if any.
+    fn plan_set_migrated(
+        existing: Option<Value>,
+        version: Option<&Value>,
+        path: &[&str],
+        value: Value,
+    ) -> Result<(Value, Option<u64>), String> {
+        if path[0] != "devices" || version_is_current(version) {
+            return Ok((plan_set(existing, path, value)?, None));
+        }
+        let existing = match existing {
+            Some(Value::Array(rows)) => Some(Value::Array(migrated_device_rows(None, &rows))),
+            // the wrong container is `plan_set`'s to refuse
+            other => other,
+        };
+        Ok((
+            plan_set(existing, path, value)?,
+            Some(version_to_write(version)),
+        ))
     }
 
     /// The pure half of [`set_nested`]: given whatever the store currently holds for `path[0]`,
@@ -2442,6 +2471,7 @@ mod desktop {
         }
         // logged so a hang in the replay above does not sit between two silent steps
         tprintln!("[serve] saved configuration applied");
+        crate::system_awake::hold();
 
         let session_id = match read_credential(m, "session-id", "SCREENEXTEND_SESSION_ID", None) {
             Ok(Some(id)) => id,
@@ -2572,6 +2602,7 @@ mod desktop {
             crate::BYE_FLUSH_TIMEOUT,
         );
         platform::remove_all_displays(&state.virtual_display);
+        crate::system_awake::release();
         #[cfg(windows)]
         crate::logbus::flush_async_echo(std::time::Duration::from_millis(500));
         exit(0);
@@ -2826,11 +2857,12 @@ mod desktop {
         crate::display_arrange::replace_placements(crate::display_arrange::placements_from_rows(
             saved_rows(saved, "devices"),
         ));
+        let rows = migrated_device_rows(saved.get("configVersion"), saved_rows(saved, "devices"));
         // Windows `serve`: a RELOAD replays only the rows that changed since the last replay,
         // and forgets the live override of a row that is gone (`win_host::plan_replay`)
         #[cfg(windows)]
         let plan = win_host::replay_plan(
-            &parse_saved_devices(saved_rows(saved, "devices"))
+            &parse_saved_devices(&rows)
                 .iter()
                 .filter_map(|d| Some((d.token.clone()?, format!("{d:?}"))))
                 .collect::<Vec<_>>(),
@@ -2852,7 +2884,7 @@ mod desktop {
                 );
             }
         }
-        for d in parse_saved_devices(saved_rows(saved, "devices")) {
+        for d in parse_saved_devices(&rows) {
             // keyed by the device token: a row saved before tokens existed waits until that
             // device joins again and is minted one, because replaying it onto an address
             // would reach whoever holds that address now
@@ -2895,6 +2927,58 @@ mod desktop {
                 platform::set_device_audio_output(app.state(), key, output);
             }
         }
+    }
+
+    /// The `configVersion` this build writes (`CONFIG_VERSION` in `src/lib/config-defaults.ts`).
+    const CONFIG_VERSION: u64 = 1;
+    /// `videoQuality` defaults earlier builds shipped (`OLD_VIDEO_QUALITY_DEFAULTS` there).
+    const OLD_VIDEO_QUALITY_DEFAULTS: [u64; 2] = [15, 23];
+
+    /// A stored `configVersion` at or past this build's. Anything not a number reads as none.
+    fn version_is_current(version: Option<&Value>) -> bool {
+        version.and_then(Value::as_f64).unwrap_or(0.0) >= CONFIG_VERSION as f64
+    }
+
+    /// What a write stores as `configVersion`: never lower than what a newer build left there.
+    fn version_to_write(version: Option<&Value>) -> u64 {
+        version
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(CONFIG_VERSION)
+    }
+
+    /// The device rows as the desktop UI's reader leaves them (`migrateConfig`): in a config older
+    /// than `CONFIG_VERSION`, a row still at an old default reads as the current one (`videoQuality`
+    /// 15 or 23, `systemAudio` false). `serve` only reads, so the move stays in memory until the UI
+    /// or a write under `devices` stores it.
+    fn migrated_device_rows(version: Option<&Value>, rows: &[Value]) -> Vec<Value> {
+        let mut rows = rows.to_vec();
+        if version_is_current(version) {
+            return rows;
+        }
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            let old = row
+                .get("videoQuality")
+                .and_then(Value::as_u64)
+                .is_some_and(|q| OLD_VIDEO_QUALITY_DEFAULTS.contains(&q));
+            if old {
+                row.insert("videoQuality".into(), Value::from(DEFAULT_VIDEO_QUALITY));
+            }
+            // every row the desktop UI ever saved carries `systemAudio: false`, the old default
+            let audio = crate::streamer::session::DEFAULT_AUDIO_ENABLED;
+            if audio && row.get("systemAudio") == Some(&Value::Bool(false)) {
+                row.insert("systemAudio".into(), Value::Bool(true));
+            }
+        }
+        rows
+    }
+
+    /// `saved_device_rows` through `migrated_device_rows`, for a `devices` command.
+    fn current_device_rows(store: &Cfg) -> Vec<Value> {
+        migrated_device_rows(
+            get_nested(store, "configVersion").as_ref(),
+            &saved_device_rows(store),
+        )
     }
 
     #[derive(Debug, PartialEq)]
@@ -2959,16 +3043,17 @@ mod desktop {
                         .to_string(),
                     refresh_rate: num("refreshRate", 60),
                     video_scale: num("videoScale", 100),
-                    video_quality: num("videoQuality", 15),
+                    video_quality: num("videoQuality", DEFAULT_VIDEO_QUALITY as u32),
                     control: device
                         .get("remoteControl")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true),
                     dpr: device.get("dpr").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                    // absent is the default (on); a saved `false` is kept as the user's
                     audio: device
                         .get("systemAudio")
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                        .unwrap_or(crate::streamer::session::DEFAULT_AUDIO_ENABLED),
                     // absent means the default, the unrestricted reach: a device saved before
                     // the setting existed must not be fenced in by the upgrade. The host reads
                     // it through `PointerScope::from_str`, so an unknown string is the default too
@@ -3601,7 +3686,7 @@ mod desktop {
         let store = open_store(app);
         match name {
             "list" => {
-                let devices = saved_device_rows(&store);
+                let devices = current_device_rows(&store);
                 let joins = live_joins(app);
                 if wants_json(sm) {
                     let out = serde_json::json!({
@@ -3642,9 +3727,13 @@ mod desktop {
                     let orient = s("orientation").as_str().unwrap_or("Landscape").to_string();
                     let refresh = s("refreshRate").as_u64().unwrap_or(60);
                     let vscale = s("videoScale").as_u64().unwrap_or(100);
-                    let vqual = s("videoQuality").as_u64().unwrap_or(15);
+                    let vqual = s("videoQuality")
+                        .as_u64()
+                        .unwrap_or(DEFAULT_VIDEO_QUALITY as u64);
                     let control = s("remoteControl").as_bool().unwrap_or(true);
-                    let audio = s("systemAudio").as_bool().unwrap_or(false);
+                    let audio = s("systemAudio")
+                        .as_bool()
+                        .unwrap_or(crate::streamer::session::DEFAULT_AUDIO_ENABLED);
                     let pointer = s("pointerScope").as_str().unwrap_or("all").to_string();
                     let auto_fps = s("autoFrameRate").as_bool().unwrap_or(false);
                     println!(
@@ -3675,7 +3764,7 @@ mod desktop {
                         exit(2);
                     }
                 };
-                let mut existing = saved_device_rows(&store);
+                let mut existing = current_device_rows(&store);
                 let Some(token) = resolve_device_key(app, &existing, &key) else {
                     eprintln!(
                         "error: `{key}` names no device. Pass a device token from `devices list`, \
@@ -3691,8 +3780,10 @@ mod desktop {
                         serde_json::json!({
                             "token": token, "ip": "", "name": "", "scale": 100,
                             "orientation": "Landscape",
-                            "refreshRate": 60, "videoScale": 100, "videoQuality": 15,
-                            "remoteControl": true, "systemAudio": false,
+                            "refreshRate": 60, "videoScale": 100,
+                            "videoQuality": DEFAULT_VIDEO_QUALITY,
+                            "remoteControl": true,
+                            "systemAudio": crate::streamer::session::DEFAULT_AUDIO_ENABLED,
                             "pointerScope": "all", "autoFrameRate": false,
                             "adaptiveQuality": false, "nativeDpr": true,
                             "autoOrientation": true,
@@ -3742,6 +3833,9 @@ mod desktop {
                     .retain(|d| d.get("token").and_then(|v| v.as_str()) != Some(token.as_str()));
                 existing.push(device.clone());
                 store.set("devices", Value::Array(existing));
+                // the rows went through `current_device_rows`: say so, or a 15 set here moves
+                let version = version_to_write(get_nested(&store, "configVersion").as_ref());
+                store.set("configVersion", Value::from(version));
                 if let Err(e) = store.save() {
                     eprintln!("error: failed to save config: {e}");
                     exit(1);
@@ -3755,7 +3849,7 @@ mod desktop {
                     eprintln!("usage: ScreenExtend devices reset <device>");
                     exit(2);
                 };
-                let mut existing = saved_device_rows(&store);
+                let mut existing = current_device_rows(&store);
                 let Some(ip) = resolve_device_key(app, &existing, &key) else {
                     eprintln!("error: `{key}` names no device.");
                     exit(1);
@@ -3763,6 +3857,8 @@ mod desktop {
                 let before = existing.len();
                 existing.retain(|d| d.get("token").and_then(|v| v.as_str()) != Some(ip.as_str()));
                 store.set("devices", Value::Array(existing.clone()));
+                let version = version_to_write(get_nested(&store, "configVersion").as_ref());
+                store.set("configVersion", Value::from(version));
                 if let Err(e) = store.save() {
                     eprintln!("error: failed to save config: {e}");
                     exit(1);
@@ -5767,6 +5863,117 @@ mod desktop {
             );
         }
 
+        /// The desktop UI's `migrateConfig`, as `serve` and `devices` read it.
+        #[test]
+        fn an_unversioned_config_reads_old_device_defaults_as_the_new_ones() {
+            let rows = serde_json::json!([
+                { "token": "a", "videoQuality": 15, "systemAudio": false },
+                { "token": "b", "videoQuality": 23, "systemAudio": false },
+                { "token": "c", "videoQuality": 30, "systemAudio": true },
+                { "token": "d" },
+            ]);
+            let rows = rows.as_array().unwrap();
+            let read = |rows: &[Value]| -> Vec<(u32, bool)> {
+                parse_saved_devices(rows)
+                    .iter()
+                    .map(|d| (d.video_quality, d.audio))
+                    .collect()
+            };
+            let d = DEFAULT_VIDEO_QUALITY as u32;
+            let on = crate::streamer::session::DEFAULT_AUDIO_ENABLED;
+            assert!(
+                on,
+                "the audio half of version 1 assumes audio on by default"
+            );
+            let moved = [(d, true), (d, true), (30, true), (d, true)];
+            assert_eq!(read(&migrated_device_rows(None, rows)), moved);
+            assert_eq!(
+                read(&migrated_device_rows(Some(&Value::from("1")), rows)),
+                moved,
+                "a malformed version reads as none"
+            );
+            let current = Value::from(CONFIG_VERSION);
+            assert_eq!(
+                read(&migrated_device_rows(Some(&current), rows)),
+                [(15, false), (23, false), (30, true), (d, true)],
+                "a 15 or an off written after the move is a choice"
+            );
+        }
+
+        #[test]
+        fn a_write_never_lowers_the_config_version() {
+            assert_eq!(version_to_write(None), CONFIG_VERSION);
+            assert_eq!(version_to_write(Some(&Value::from("x"))), CONFIG_VERSION);
+            assert_eq!(version_to_write(Some(&Value::from(0))), CONFIG_VERSION);
+            assert_eq!(
+                version_to_write(Some(&Value::from(CONFIG_VERSION + 4))),
+                CONFIG_VERSION + 4
+            );
+        }
+
+        /// `config set devices.N.…` on an unversioned config: the other rows are migrated, the
+        /// value written lands on top and survives, and the version is stamped.
+        #[test]
+        fn a_dotted_device_write_on_an_unversioned_config_survives_the_migration() {
+            let stored = serde_json::json!([
+                { "token": "a", "videoQuality": 15, "systemAudio": false },
+                { "token": "b", "videoQuality": 15, "systemAudio": false },
+            ]);
+            let (rows, stamp) = plan_set_migrated(
+                Some(stored.clone()),
+                None,
+                &["devices", "1", "videoQuality"],
+                Value::from(15),
+            )
+            .unwrap();
+            assert_eq!(stamp, Some(CONFIG_VERSION));
+            let (rows, stamp2) = plan_set_migrated(
+                Some(rows),
+                stamp.map(Value::from).as_ref(),
+                &["devices", "1", "systemAudio"],
+                Value::Bool(false),
+            )
+            .unwrap();
+            assert_eq!(stamp2, None, "already current");
+            let d = DEFAULT_VIDEO_QUALITY as u64;
+            assert_eq!(
+                rows,
+                serde_json::json!([
+                    { "token": "a", "videoQuality": d, "systemAudio": true },
+                    { "token": "b", "videoQuality": 15, "systemAudio": false },
+                ])
+            );
+            // what the next reader makes of it: the written 15 and off stay
+            let version = Value::from(CONFIG_VERSION);
+            let reread = migrated_device_rows(Some(&version), rows.as_array().unwrap());
+            assert_eq!(reread[1]["videoQuality"], 15);
+            assert_eq!(reread[1]["systemAudio"], false);
+            // a key outside `devices` stamps nothing, and a newer version is not lowered
+            let (_, none) = plan_set_migrated(None, None, &["stunUrls"], Value::from("")).unwrap();
+            assert_eq!(none, None);
+            let newer = Value::from(CONFIG_VERSION + 1);
+            let (same, none) = plan_set_migrated(
+                Some(stored.clone()),
+                Some(&newer),
+                &["devices", "0", "videoQuality"],
+                Value::from(20),
+            )
+            .unwrap();
+            assert_eq!(none, None);
+            assert_eq!(
+                same[1]["videoQuality"], 15,
+                "a current config is not migrated"
+            );
+            // the wrong container is still refused
+            assert!(plan_set_migrated(
+                Some(serde_json::json!({ "0": {} })),
+                None,
+                &["devices", "0", "videoQuality"],
+                Value::from(15)
+            )
+            .is_err());
+        }
+
         #[test]
         fn saved_devices_fill_gaps_and_carry_the_audio_output_pin() {
             let devices = serde_json::json!([
@@ -5796,10 +6003,11 @@ mod desktop {
                     orientation: "Landscape".into(),
                     refresh_rate: 60,
                     video_scale: 100,
-                    video_quality: 15,
+                    video_quality: DEFAULT_VIDEO_QUALITY as u32,
                     control: true,
                     dpr: 1.0,
-                    audio: false,
+                    // absent is the default: on
+                    audio: true,
                     pointer_scope: "all".into(),
                     auto_frame_rate: false,
                     adaptive_quality: false,

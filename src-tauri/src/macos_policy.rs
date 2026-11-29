@@ -147,6 +147,72 @@ pub fn tccutil_refused(stderr: &str) -> bool {
     s.contains("not permitted") || s.contains("permission") || s.contains("authoriz")
 }
 
+/// The audio capture ladder reordered by TCC's System Audio Recording answer, which the Core
+/// Audio process tap (`tap`) needs. Generic so it is tested on every host.
+///
+/// A tap without the grant starts cleanly and records digital silence, so it never falls through
+/// to the next rung, and while undecided creating it raises the consent prompt over the live
+/// stream. So the tap is a rung only when TCC says granted, or cannot be read (`None`, the old
+/// behaviour): denied or undecided it is dropped, and ScreenCaptureKit (on the Screen Recording
+/// grant the video already holds) carries the audio. The setup pass asks for the grant before a
+/// stream. A ladder whose only rung is the tap is left alone: nothing else could play.
+pub fn order_for_system_audio<T: PartialEq>(
+    mut ladder: Vec<T>,
+    tap: &T,
+    system_audio: Option<TccAnswer>,
+) -> Vec<T> {
+    let Some(i) = ladder.iter().position(|b| b == tap) else {
+        return ladder;
+    };
+    if ladder.len() == 1 {
+        return ladder;
+    }
+    if matches!(
+        system_audio,
+        Some(TccAnswer::Denied) | Some(TccAnswer::NotDetermined)
+    ) {
+        ladder.remove(i);
+    }
+    ladder
+}
+
+/// Whether the setup pass may raise the System Audio Recording prompt now. macOS drops a
+/// request made while another permission's alert is up, and the Accessibility request runs on
+/// its own thread: wait until that thread has asked, its alert has had time to appear
+/// (`since_ax_request`), and no alert has been seen for two consecutive polls.
+pub fn system_audio_prompt_clear(
+    ax_pending: bool,
+    since_ax_request: Option<std::time::Duration>,
+    quiet_polls: u32,
+) -> bool {
+    const AX_ALERT_APPEARS: std::time::Duration = std::time::Duration::from_secs(2);
+    !ax_pending && since_ax_request.is_none_or(|d| d >= AX_ALERT_APPEARS) && quiet_polls >= 2
+}
+
+/// Whether a System Audio Recording request counts as asked: its callback arrived, or TCC now
+/// has an answer on record. A request that timed out with nothing decided was not seen by the
+/// user (dropped behind another alert), so it is left for the next pass.
+pub fn system_audio_request_settled(callback: Option<bool>, after: Option<TccAnswer>) -> bool {
+    callback.is_some() || matches!(after, Some(TccAnswer::Granted) | Some(TccAnswer::Denied))
+}
+
+/// Unanswered requests, across launches, after which the setup pass stops offering the prompt.
+pub const MAX_SYSTEM_AUDIO_TIMEOUTS: u32 = 2;
+
+/// Whether this request ends the asking: it settled, or it is the last of
+/// [`MAX_SYSTEM_AUDIO_TIMEOUTS`] unanswered ones (`earlier_timeouts` persisted from previous
+/// passes). A macOS whose `TCCAccessRequest` shows nothing would otherwise put the optional item
+/// and a 60 s wait in front of every launch; with the asking ended the tap stays out of the
+/// ladder and ScreenCaptureKit keeps carrying the audio.
+pub fn system_audio_stop_asking(
+    callback: Option<bool>,
+    after: Option<TccAnswer>,
+    earlier_timeouts: u32,
+) -> bool {
+    system_audio_request_settled(callback, after)
+        || earlier_timeouts + 1 >= MAX_SYSTEM_AUDIO_TIMEOUTS
+}
+
 /// The macOS startup setup gate: what the one unelevated probe found missing, and how the one
 /// pass fixes each item. The desktop UI words the keys and runs the steps
 /// (`src/lib/startup-gate.ts`); the side effects stay behind the existing commands.
@@ -235,6 +301,9 @@ pub struct SetupObserved {
     pub audio_driver_package: bool,
     /// TCC's System Audio Recording answer, `None` where there is no process tap.
     pub system_audio: Option<TccAnswer>,
+    /// The setup pass can raise the System Audio Recording prompt itself (`TCCAccessRequest`
+    /// resolves, the process owns its TCC identity, and it has not asked before).
+    pub system_audio_askable: bool,
 }
 
 fn gap(key: &str, optional: bool, fix: &str, retry: bool, detail: &str) -> SetupGap {
@@ -250,8 +319,10 @@ fn gap(key: &str, optional: bool, fix: &str, retry: bool, detail: &str) -> Setup
 /// Every gap that applies, mandatory first. Only a definite `denied` row is a gap: `unknown` is
 /// a read that could not conclude, and the stream reports a real refusal itself.
 ///
-/// System Audio Recording is a gap only when TCC has a refusal on record. Undecided, its prompt
-/// still comes at the first audio join: no silent call can raise it before that.
+/// System Audio Recording, which audio being on by default makes the common case: a refusal on
+/// record opens its pane; undecided, the pass raises its prompt (`TCCAccessRequest`) when it
+/// still can, so the prompt never lands on a live stream. Undecided and no longer askable, it is
+/// no gap: sessions take ScreenCaptureKit audio instead of a tap that would prompt.
 pub fn setup_gaps(o: &SetupObserved) -> SetupGapReport {
     let mut gaps = Vec::new();
     let mut notes = Vec::new();
@@ -309,14 +380,22 @@ pub fn setup_gaps(o: &SetupObserved) -> SetupGapReport {
             );
         }
     }
-    if o.system_audio == Some(TccAnswer::Denied) {
-        gaps.push(gap(
+    match o.system_audio {
+        Some(TccAnswer::Denied) => gaps.push(gap(
             GAP_SYSTEM_AUDIO,
             true,
             FIX_PANE,
             false,
             "TCC reports System Audio Recording off for this copy of ScreenExtend.",
-        ));
+        )),
+        Some(TccAnswer::NotDetermined) if o.system_audio_askable => gaps.push(gap(
+            GAP_SYSTEM_AUDIO,
+            true,
+            FIX_PROMPT,
+            false,
+            "System Audio Recording has not been asked for yet; system audio is on by default.",
+        )),
+        _ => {}
     }
     let screen_recording_relaunch = sr.seen == PermSeen::Granted && sr.relaunch;
     SetupGapReport {
@@ -703,16 +782,123 @@ mod tests {
     }
 
     #[test]
-    fn system_audio_only_on_a_refusal_on_record() {
-        for (answer, gap) in [
-            (None, false),
-            (Some(TccAnswer::Granted), false),
-            (Some(TccAnswer::NotDetermined), false),
-            (Some(TccAnswer::Denied), true),
+    fn system_audio_on_a_refusal_on_record_or_while_it_can_still_be_asked() {
+        for (answer, askable, fix) in [
+            (None, false, None),
+            (None, true, None),
+            (Some(TccAnswer::Granted), false, None),
+            (Some(TccAnswer::Granted), true, None),
+            (Some(TccAnswer::NotDetermined), false, None),
+            (Some(TccAnswer::NotDetermined), true, Some(FIX_PROMPT)),
+            (Some(TccAnswer::Denied), false, Some(FIX_PANE)),
+            (Some(TccAnswer::Denied), true, Some(FIX_PANE)),
         ] {
             let mut o = ready();
             o.system_audio = answer;
-            assert_eq!(!setup_gaps(&o).gaps.is_empty(), gap, "{answer:?}");
+            o.system_audio_askable = askable;
+            let r = setup_gaps(&o);
+            let got = r.gaps.first().map(|g| g.fix.as_str());
+            assert_eq!(got, fix, "{answer:?} askable={askable}");
+            if let Some(g) = r.gaps.first() {
+                assert_eq!((g.key.as_str(), g.optional), (GAP_SYSTEM_AUDIO, true));
+            }
+        }
+    }
+
+    #[test]
+    fn the_tap_goes_first_only_with_the_grant_or_no_answer() {
+        let ladder = || vec!["tap", "sck", "driver"];
+        assert_eq!(
+            order_for_system_audio(ladder(), &"tap", Some(TccAnswer::Granted)),
+            ["tap", "sck", "driver"]
+        );
+        assert_eq!(
+            order_for_system_audio(ladder(), &"tap", None),
+            ["tap", "sck", "driver"]
+        );
+        // undecided: the tap would prompt over the stream (and record silence), so it is no rung
+        assert_eq!(
+            order_for_system_audio(ladder(), &"tap", Some(TccAnswer::NotDetermined)),
+            ["sck", "driver"]
+        );
+        // denied: the tap would only ever record silence
+        assert_eq!(
+            order_for_system_audio(ladder(), &"tap", Some(TccAnswer::Denied)),
+            ["sck", "driver"]
+        );
+    }
+
+    #[test]
+    fn the_system_audio_prompt_waits_for_the_accessibility_alert() {
+        use std::time::Duration;
+        let s = |n| Some(Duration::from_millis(n));
+        // the AX thread has not asked yet
+        assert!(!system_audio_prompt_clear(true, None, 10));
+        // it asked a moment ago: its alert may not be on screen yet
+        assert!(!system_audio_prompt_clear(false, s(500), 10));
+        // an alert was seen on the last poll
+        assert!(!system_audio_prompt_clear(false, s(5000), 1));
+        assert!(system_audio_prompt_clear(false, s(5000), 2));
+        // no AX request this launch
+        assert!(system_audio_prompt_clear(false, None, 2));
+        assert!(!system_audio_prompt_clear(false, None, 0));
+    }
+
+    #[test]
+    fn a_system_audio_request_counts_as_asked_only_once_answered() {
+        assert!(system_audio_request_settled(Some(false), None));
+        assert!(system_audio_request_settled(
+            Some(true),
+            Some(TccAnswer::Granted)
+        ));
+        assert!(system_audio_request_settled(None, Some(TccAnswer::Denied)));
+        assert!(system_audio_request_settled(None, Some(TccAnswer::Granted)));
+        // timed out with nothing on record: dropped, so the next pass asks again
+        assert!(!system_audio_request_settled(
+            None,
+            Some(TccAnswer::NotDetermined)
+        ));
+        assert!(!system_audio_request_settled(None, None));
+    }
+
+    #[test]
+    fn a_prompt_that_never_answers_is_offered_twice_then_dropped() {
+        // the first unanswered request leaves the item for the next launch
+        assert!(!system_audio_stop_asking(
+            None,
+            Some(TccAnswer::NotDetermined),
+            0
+        ));
+        assert!(!system_audio_stop_asking(None, None, 0));
+        // the second one ends it, whatever TCC still says
+        assert!(system_audio_stop_asking(
+            None,
+            Some(TccAnswer::NotDetermined),
+            1
+        ));
+        assert!(system_audio_stop_asking(None, None, 5));
+        // an answer ends it at once
+        assert!(system_audio_stop_asking(Some(false), None, 0));
+        assert!(system_audio_stop_asking(None, Some(TccAnswer::Denied), 0));
+    }
+
+    #[test]
+    fn a_ladder_without_a_tap_or_with_only_the_tap_is_left_alone() {
+        for answer in [
+            None,
+            Some(TccAnswer::Granted),
+            Some(TccAnswer::Denied),
+            Some(TccAnswer::NotDetermined),
+        ] {
+            assert_eq!(
+                order_for_system_audio(vec!["sck", "driver"], &"tap", answer),
+                ["sck", "driver"]
+            );
+            assert_eq!(
+                order_for_system_audio(vec!["tap"], &"tap", answer),
+                ["tap"],
+                "{answer:?}: nothing to fall back to, so the tap stays"
+            );
         }
     }
 

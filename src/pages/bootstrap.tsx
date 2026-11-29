@@ -25,6 +25,7 @@ import {
   DEFAULT_AUTO_ORIENTATION,
   DEFAULT_NATIVE_DPR,
   DEFAULT_POINTER_SCOPE,
+  DEFAULT_SYSTEM_AUDIO,
   type Config,
 } from "@/components/config-provider";
 import { useGlobalSetters, useLoaded } from "@/components/global-provider";
@@ -344,7 +345,7 @@ export default function Bootstrap() {
         device.videoQuality,
         device.remoteControl ?? false,
         device.dpr ?? device.maxDpr ?? 1,
-        device.systemAudio ?? false
+        device.systemAudio ?? DEFAULT_SYSTEM_AUDIO
       ));
       step(`devices[${device.token}].pointerScope`, () =>
         commands.setDevicePointerScope(device.token, device.pointerScope ?? DEFAULT_POINTER_SCOPE));

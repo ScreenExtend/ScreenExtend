@@ -7,7 +7,7 @@ import {
   type Device,
   type KnownDevice,
 } from "@/lib/config-defaults";
-import { normalizeConfig } from "@/lib/config-normalize";
+import { migrateConfig, normalizeConfig } from "@/lib/config-normalize";
 import { firstRunGaps } from "@/lib/startup-gate";
 
 // the shape and its defaults live in a module with no imports so the Settings editor's
@@ -20,6 +20,8 @@ export {
   DEFAULT_NATIVE_DPR,
   DEFAULT_POINTER_SCOPE,
   DEFAULT_STUN_URL,
+  DEFAULT_VIDEO_QUALITY,
+  DEFAULT_SYSTEM_AUDIO,
   DEFAULT_HTTP_PORT,
   DEFAULT_HTTPS_PORT,
   defaultConfig,
@@ -57,11 +59,11 @@ let reading: Promise<Config | undefined> | null = null;
 
 // Writes the corrected values back so the next reader (the Settings editor, `ScreenExtend
 // config get`, the host's own replay) sees a file in the declared shape. Only the malformed
-// keys are written; the rest, unknown keys included, is left as found. Never call this after a
+// keys and what a migration moved are written; the rest, unknown keys included, is left as found. Never call this after a
 // failed read: defaults written over a file that could not be parsed are a lost configuration.
-const rewriteRepaired = async (db: Store, config: Config, keys: string[]): Promise<void> => {
+const rewriteRepaired = async (db: Store, values: Record<string, unknown>): Promise<void> => {
   try {
-    await Promise.all(keys.map(key => db.set(key, (config as Record<string, unknown>)[key])));
+    await Promise.all(Object.entries(values).map(([key, value]) => db.set(key, value)));
     await db.save();
   } catch (e) {
     // not fatal: the in-memory config is correct, and the file stays wrong until the next
@@ -83,7 +85,8 @@ const readStore = async (): Promise<Config | undefined> => {
   // The one place a stored value of the wrong container type becomes the declared one. Every
   // consumer downstream reads `config.devices.map(...)` and `config.serverPorts.http`
   // directly, so an object under `devices` would otherwise take startup down.
-  const { config, notes, repaired } = normalizeConfig(raw);
+  const normalized = normalizeConfig(raw);
+  const { notes, repaired } = normalized;
   for (const note of notes) console.log(note);
   if (repaired.length > 0) {
     // `console.error` is the only console channel wired to the Rust log bus
@@ -92,8 +95,13 @@ const readStore = async (): Promise<Config | undefined> => {
       `[migrate] config.json had ${notes.length} malformed value(s) under ${repaired.join(", ")}; ` +
       `the declared defaults were used and the file corrected`
     );
-    await rewriteRepaired(db, config, repaired);
   }
+  const { config, notes: upgrades, writes } = migrateConfig(raw, normalized.config);
+  for (const note of upgrades) console.log(note);
+  // a repaired key is written whole, migrated or not; otherwise only what the migration moved
+  const out: Record<string, unknown> = { ...writes };
+  for (const key of repaired) out[key] = (config as Record<string, unknown>)[key];
+  if (Object.keys(out).length > 0) await rewriteRepaired(db, out);
   publish(config);
   return config;
 };

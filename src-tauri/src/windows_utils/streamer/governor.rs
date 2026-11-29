@@ -4866,6 +4866,78 @@ mod tests {
         }
     }
 
+    /// At the shipped default QP, a squeeze the QP range cannot carry (40 Mbps of content at QP 15
+    /// is 2.2 at QP 40, into 1.5) and then the cap lifting: every frame-rate cut comes with the QP
+    /// at the bound, and on the way back the frame rate is whole again before the QP comes down
+    /// from it.
+    #[test]
+    fn at_the_default_qp_quality_goes_first_and_comes_back_last() {
+        let q_user = crate::streamer::session::DEFAULT_VIDEO_QUALITY;
+        for (seed, last_resort) in [(71u64, true), (72, false)] {
+            let mut g = Governors::new(q_user, Some(qp_ceiling_bps(1920, 1080, 60)), 60, true);
+            g.last_resort(last_resort);
+            let squeeze = |t| {
+                if (10_000 * MS..40_000 * MS).contains(&t) {
+                    1.5e6
+                } else {
+                    1e9
+                }
+            };
+            let mut sim = Sim::new(capped(squeeze), seed);
+            sim.run(&mut g, 90, &steady(40.0));
+            report("default QP, 1.5 Mbps for 30 s", &sim, 10_000);
+            assert!(sim.trace.iter().any(|t| t.2 > 1), "{:?}", sim.trace);
+            let mut prev = (q_user, 1);
+            for &(ms, q, d) in &sim.trace {
+                assert!(q >= q_user, "{ms} ms: below the user's QP: {:?}", sim.trace);
+                assert!(
+                    d == 1 || q >= QP_LINK_MAX,
+                    "{ms} ms: frame rate 1/{d} at QP {q}: {:?}",
+                    sim.trace
+                );
+                if q < prev.0 && q < QP_LINK_MAX {
+                    assert_eq!(prev.1, 1, "{ms} ms: QP down before frames: {:?}", sim.trace);
+                }
+                prev = (q, d);
+            }
+            let cut = sim.trace.iter().position(|t| t.2 > 1).unwrap();
+            assert!(sim.trace[..cut].iter().any(|t| t.1 == QP_LINK_MAX));
+            assert_eq!((g.q(), g.divisor()), (q_user, 1), "{:?}", sim.trace);
+        }
+    }
+
+    /// At the shipped default QP on a LAN: one heavy loss burst, and keyframes the page asks for
+    /// every two seconds on top of the desktop's own, move nothing and pace nothing.
+    #[test]
+    fn at_the_default_qp_a_loss_burst_and_keyframe_spikes_engage_nothing() {
+        let q_user = crate::streamer::session::DEFAULT_VIDEO_QUALITY;
+        for pacing in [false, true] {
+            let mut g = Governors::new(q_user, Some(qp_ceiling_bps(1920, 1080, 60)), 60, true);
+            g.set_pacing(pacing);
+            let path = Path {
+                loss: 0.3,
+                loss_run: 3,
+                ..lan()
+            };
+            let mut sim = Sim::new(path, 81);
+            sim.loss_from_ns = 10_000 * MS;
+            sim.loss_until_ns = 10_400 * MS;
+            sim.keys = Keys::Governed;
+            sim.pli_every_ms = Some(280);
+            sim.page_every_ms = Some(2_000);
+            sim.run(&mut g, 40, &desktop(81));
+            let l = g.link.as_ref().unwrap();
+            assert!(sim.keyframes_in(0, 40_000) >= 15, "{:?}", sim.keyframes);
+            assert_eq!(
+                (l.engagements, sim.moves(), g.pace_bps()),
+                (0, 0, 0.0),
+                "pacing {pacing}: {} / {:?}",
+                l.last_engagement,
+                sim.trace
+            );
+        }
+    }
+
     #[test]
     fn a_cap_that_lifts_returns_to_the_users_qp() {
         let mut g = governors();

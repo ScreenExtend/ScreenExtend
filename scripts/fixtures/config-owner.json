@@ -127,6 +127,7 @@
   "zoomFactor": 1,
   "disableGpuEncode": false,
   "disableLinkGovernor": false,
+  "configVersion": 1,
   "legacyVolumeKeyProxy": false,
   "walkthroughCompleted": true,
   "disconnectGraceSecs": 10,

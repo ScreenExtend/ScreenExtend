@@ -172,7 +172,7 @@ const realFlush = async () => { for (let i = 0; i < 40; i++) await new Promise((
 
 function bootPage(o) {
   o = o || {};
-  const log = { fetches: [], beacons: [], pcs: [], workers: [], sentinels: [], wakeRequests: 0, audio: [], errors: [] };
+  const log = { fetches: [], beacons: [], pcs: [], workers: [], sentinels: [], wakeRequests: 0, audio: [], errors: [], transceivers: [] };
   let clock = 0;
   let seq = 0;
   const timers = [];
@@ -252,7 +252,10 @@ function bootPage(o) {
     const m = new Map(Object.entries(init || {}));
     return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
   };
-  const url = new URL('https://192.168.1.5:8443/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1');
+  // `insecure`: the page as a Chromebook gets it over plain HTTP, no secure context
+  const url = new URL(o.insecure
+    ? 'http://192.168.1.5:8080/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1'
+    : 'https://192.168.1.5:8443/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1');
   const location = { href: url.href, protocol: url.protocol, search: url.search, hash: '' };
 
   class FakePC {
@@ -261,7 +264,7 @@ function bootPage(o) {
       this.connectionState = 'new'; this.iceConnectionState = 'new'; this.localDescription = null; this.channels = [];
       log.pcs.push(this);
     }
-    addTransceiver() { return { receiver: {} }; }
+    addTransceiver(kind, init) { log.transceivers.push(kind + ':' + ((init && init.direction) || '')); return { receiver: {} }; }
     createDataChannel(label) {
       const ch = { label, readyState: 'connecting', bufferedAmount: 0, binaryType: '', send() { log.errors.push('a data channel sent'); }, close() { this.readyState = 'closed'; } };
       this.channels.push(ch);
@@ -293,7 +296,7 @@ function bootPage(o) {
   let whepCalls = 0;
   function fetchFake(u, init) {
     const method = (init && init.method) || 'GET';
-    log.fetches.push({ url: u, method, at: clock });
+    log.fetches.push({ url: u, method, at: clock, body: init && init.body });
     const path = String(u).split('?')[0];
     if (path === '/net-config') return Promise.resolve(resp(200, JSON.stringify({ trickleIce: false, httpsPort: 8443 })));
     if (path === '/ice-config') return Promise.resolve(resp(200, JSON.stringify({ iceServers: [], locality: 'same-network' })));
@@ -330,10 +333,13 @@ function bootPage(o) {
   // only iOS WebKit defines navigator.standalone
   if (o.iphone) nav.standalone = !!o.standalone;
 
+  // over plain HTTP audio.js finds no AudioDecoder and no worklet, and builds no graph
   const SEAudio = {
-    detectCapabilities: () => ({ webcodecsOpus: true, worklet: true }),
-    verifyCapabilities: () => Promise.resolve({ webcodecsOpus: true, worklet: true, verified: true, wantsFallbackTrack: true, redundancy: true }),
-    beginFromGesture: () => { log.audio.push('begin'); return Promise.resolve(true); },
+    detectCapabilities: () => ({ webcodecsOpus: !o.insecure, worklet: !o.insecure }),
+    verifyCapabilities: () => Promise.resolve(o.insecure
+      ? { webcodecsOpus: false, worklet: false, verified: true, wantsFallbackTrack: false, redundancy: true }
+      : { webcodecsOpus: true, worklet: true, verified: true, wantsFallbackTrack: true, redundancy: true }),
+    beginFromGesture: () => { log.audio.push('begin'); return Promise.resolve(!o.insecure); },
     startPicker: () => Promise.resolve({ result: 'unsupported' }),
     prepareOutputsForJoin: () => Promise.resolve({ action: 'none', reason: 'test' }),
     teardown: () => log.audio.push('teardown'),
@@ -364,7 +370,7 @@ function bootPage(o) {
     crypto: { getRandomValues: (b) => b },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     screen: Object.assign({ width: 1280, height: 720, refreshRate: 60, orientation: { type: 'landscape-primary', addEventListener() {} } }, o.screen),
-    isSecureContext: true, crossOriginIsolated: true, devicePixelRatio: 1,
+    isSecureContext: !o.insecure, crossOriginIsolated: !o.insecure, devicePixelRatio: 1,
     innerWidth: (o.inner && o.inner.width) || 1280, innerHeight: (o.inner && o.inner.height) || 720,
     addEventListener: (t, f) => W.add(t, f), removeEventListener: (t, f) => W.remove(t, f),
     open() {},
@@ -497,6 +503,26 @@ async function assertRestored(p, what, errRe) {
   await p.advance(10500);
   eq('lost answer twice: two offers, no third on <video>', p.log.fetches.filter((f) => f.url === '/whep').length, 2);
   await assertRestored(p, 'answer timeout ×2', /^The host did not answer in time\.$/);
+}
+
+// 2b. Plain HTTP (a Chromebook on the LAN address): no decoder and no worklet, so the offer must
+//     carry a recvonly audio section for the host's standard Opus track, claim nothing the page
+//     cannot do, and register no audio DataChannel handler.
+{
+  const p = bootPage({ whep: ['ok'], insecure: true });
+  await p.advance(10);
+  await p.connect();
+  await p.advance(50);
+  const pc = p.lastPc();
+  eq('HTTP: the offer has a recvonly audio section for the Opus track', p.log.transceivers.filter((t) => t === 'audio:recvonly').length, 1);
+  eq('HTTP: no audio DataChannel handler (nothing would decode it)', typeof pc.ondatachannel, 'undefined');
+  const whep = p.log.fetches.find((f) => f.url === '/whep' && f.method === 'POST');
+  let caps = null;
+  try { caps = JSON.parse(whep.body).audioCapabilities; } catch (_) { caps = null; }
+  eq('HTTP: the host is told no fast path and no spare (so it feeds the track)',
+    caps && [caps.webcodecsOpus, caps.worklet, caps.wantsFallbackTrack, caps.redundancy].join('/'), 'false/false/false/false');
+  eq('HTTP: no "worklet failed" bit: the track path is the expected one', p.read('degradeFlags') & (1 << 5), 0);
+  eq('HTTP: page errors', p.log.errors.length ? p.log.errors.join(' | ') : 0, 0);
 }
 
 // 3. A successful join arms everything at the first painted frame; pagehide gives it all back.

@@ -430,12 +430,14 @@ impl AudioParams {
             .unwrap_or(false)
     }
 
+    /// A device with nothing saved gets the default, which is on: the dashboard row and the
+    /// saved config read the same `DEFAULT_AUDIO_ENABLED`.
     fn audio_enabled_now(&self) -> bool {
         self.overrides
             .lock_recover()
             .get(&self.device_token)
             .map(|o| o.audio_enabled)
-            .unwrap_or(false)
+            .unwrap_or(session::DEFAULT_AUDIO_ENABLED)
     }
 }
 
@@ -1640,10 +1642,14 @@ pub(crate) async fn activate_session(
             let keyframes_dc = keyframes_dc.clone();
             let live_for_dc = Arc::clone(&live_for_dc);
             let label = dc.label().to_string();
-            if !matches!(label.as_str(), "fast" | "reliable" | "bulk") {
+            // `motion` is opened by a client only after the PONG advertises MOTION_CHANNEL
+            if !matches!(label.as_str(), "fast" | "reliable" | "bulk" | "motion") {
                 return Box::pin(async {});
             }
             let is_reliable = label == "reliable";
+            // unordered and fully reliable: a frame there can land long after the press or
+            // release it was sent around, so its button word is never applied
+            let is_motion = label == "motion";
             let tx = input_tx.clone();
             let dc = Arc::clone(&dc);
             let control_rx = Arc::clone(&control_rx);
@@ -1718,7 +1724,7 @@ pub(crate) async fn activate_session(
                             if reported_errors.insert(e) {
                                 teprintln!(
                                     "input: rejected a frame on the {} channel: {e} ({} bytes)",
-                                    if is_reliable { "reliable" } else { "fast" },
+                                    label,
                                     msg.data.len()
                                 );
                             }
@@ -1766,8 +1772,9 @@ pub(crate) async fn activate_session(
                         ev @ input::protocol::InputEvent::Lifecycle(
                             input::protocol::Lifecycle::Focus(false)
                             | input::protocol::Lifecycle::Visibility(false),
-                        ) if cfg!(windows) => {
-                            tx.route(ev, parsed.fast, parsed.client_ns, parsed.seq)
+                        ) => tx.route(ev, parsed.fast, parsed.client_ns, parsed.seq),
+                        ev if live_for_dc.control_enabled() && is_motion => {
+                            tx.route_motion(ev, parsed.fast, parsed.client_ns, parsed.seq)
                         }
                         ev if live_for_dc.control_enabled() => {
                             tx.route(ev, parsed.fast, parsed.client_ns, parsed.seq)
@@ -2739,6 +2746,152 @@ fn pc_alive(pc: &webrtc::peer_connection::RTCPeerConnection) -> bool {
     )
 }
 
+/// Spacing between capture start attempts after one fails. A Mac with no audio tier (10.15-12
+/// without the driver) fails every time, and audio is on by default: retried at the loop's 200 ms
+/// that was a `sw_vers` spawn and an error line five times a second for the whole session.
+struct SubscribeBackoff {
+    next_at: Option<Instant>,
+    delay: Duration,
+    failures: u32,
+    wanted: bool,
+}
+
+impl SubscribeBackoff {
+    const FIRST: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(30);
+
+    fn new() -> Self {
+        Self {
+            next_at: None,
+            delay: Self::FIRST,
+            failures: 0,
+            wanted: false,
+        }
+    }
+
+    /// Called every loop turn with whether the device wants audio. Switching it on is a fresh
+    /// start: the user just asked, so the next attempt is now, not up to 30 s later.
+    fn note_wanted(&mut self, want: bool) {
+        if want && !self.wanted {
+            self.next_at = None;
+            self.delay = Self::FIRST;
+        }
+        self.wanted = want;
+    }
+
+    fn may_try(&self, now: Instant) -> bool {
+        self.next_at.is_none_or(|t| now >= t)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.failures += 1;
+        self.next_at = Some(now + self.delay);
+        self.delay = (self.delay * 2).min(Self::MAX);
+    }
+
+    fn succeeded(&mut self) {
+        self.next_at = None;
+        self.delay = Self::FIRST;
+    }
+}
+
+/// How long after audio is first wanted the per-session audio line is written.
+const AUDIO_REPORT_AFTER: Duration = Duration::from_secs(2);
+
+/// One log line per session and transport, [`AUDIO_REPORT_AFTER`] after audio was first wanted:
+/// the capture tier, the transport, whether a spare track was negotiated, and how many packets
+/// went out. "The client hears nothing" starts here: zero packets is a host problem, a healthy
+/// count points at the client.
+struct AudioSessionReport {
+    path: &'static str,
+    fallback_track: bool,
+    device_token: String,
+    wanted_at: Option<Instant>,
+    sent: u64,
+    silent: u64,
+    off_logged: bool,
+    done: bool,
+}
+
+impl AudioSessionReport {
+    fn new(path: &'static str, audio: &AudioParams) -> Self {
+        Self {
+            path,
+            fallback_track: audio.fallback_track,
+            device_token: audio.device_token.clone(),
+            wanted_at: None,
+            sent: 0,
+            silent: 0,
+            off_logged: false,
+            done: false,
+        }
+    }
+
+    fn note_wanted(&mut self, want: bool) {
+        if want {
+            self.wanted_at.get_or_insert_with(Instant::now);
+        } else if self.wanted_at.is_none() && !self.off_logged {
+            self.off_logged = true;
+            tprintln!(
+                "audio: {} for device {}: system audio is off for this device; nothing is sent",
+                self.path,
+                short_token(&self.device_token)
+            );
+        }
+    }
+
+    fn note_sent(&mut self, flags: u8) {
+        if self.wanted_at.is_none() {
+            return;
+        }
+        self.sent += 1;
+        if flags & audio::FLAG_SILENT != 0 {
+            self.silent += 1;
+        }
+    }
+
+    fn maybe_log(&mut self, hub: &SharedAudioHub, backoff: &SubscribeBackoff) {
+        if self.done {
+            return;
+        }
+        let Some(at) = self.wanted_at else { return };
+        if at.elapsed() < AUDIO_REPORT_AFTER {
+            return;
+        }
+        self.done = true;
+        let tier = hub
+            .diagnostics()
+            .map(|d| d.tier())
+            .filter(|t| !t.is_empty())
+            .unwrap_or("none");
+        let line = format!(
+            "audio: {} for device {}: tier={tier} fallback_track={} sent_first_2s={} \
+             (silent {}) capture_start_failures={}",
+            self.path,
+            short_token(&self.device_token),
+            self.fallback_track,
+            self.sent,
+            self.silent,
+            backoff.failures
+        );
+        if self.sent == 0 {
+            teprintln!("{line}: nothing reached this session");
+        } else if self.silent == self.sent {
+            teprintln!(
+                "{line}: every packet was digital silence (nothing playing, or the capture is \
+                 not permitted)"
+            );
+        } else {
+            tprintln!("{line}");
+        }
+    }
+}
+
+/// Enough of a device token to tell devices apart in a log line.
+fn short_token(t: &str) -> &str {
+    t.get(..8).unwrap_or(t)
+}
+
 async fn subscribe_blocking(hub: &SharedAudioHub) -> Option<audio::AudioSubscription> {
     let hub = Arc::clone(hub);
     match tokio::task::spawn_blocking(move || hub.subscribe()).await {
@@ -2772,6 +2925,8 @@ async fn forward_datachannel(
     // track forwarder feeds it from then on, and feeding both would be the audio twice
     let mut stepped_down = false;
     let mut last_path_check = Instant::now();
+    let mut backoff = SubscribeBackoff::new();
+    let mut report = AudioSessionReport::new("datachannel", &audio);
     loop {
         if !pc_alive(&pc) || dc.ready_state() == RTCDataChannelState::Closed {
             break;
@@ -2784,9 +2939,19 @@ async fn forward_datachannel(
             stepped_down = client_playing_track(&telemetry);
         }
         let want = !stepped_down && audio.audio_enabled_now();
+        backoff.note_wanted(want);
+        if !stepped_down {
+            report.note_wanted(want);
+            report.maybe_log(&audio.hub, &backoff);
+        }
         match (want, sub.is_some()) {
-            (true, false) => {
+            (true, false) if backoff.may_try(Instant::now()) => {
                 sub = subscribe_blocking(&audio.hub).await;
+                if sub.is_some() {
+                    backoff.succeeded();
+                } else {
+                    backoff.failed(Instant::now());
+                }
                 pending_discontinuity = true;
                 prev_payload = None;
             }
@@ -2834,6 +2999,7 @@ async fn forward_datachannel(
                 if dc.send(&msg).await.is_err() {
                     break;
                 }
+                report.note_sent(flags);
                 pending_discontinuity = false;
                 prev_payload = Some(pkt.data);
             }
@@ -2896,6 +3062,8 @@ async fn forward_track(
     const MAX_CATCHUP: Duration = Duration::from_millis(500);
     let mut last_capture_ns: Option<u64> = None;
     let mut sub: Option<audio::AudioSubscription> = None;
+    let mut backoff = SubscribeBackoff::new();
+    let mut report = AudioSessionReport::new("opus-track", &audio);
     loop {
         if !pc_alive(&pc) {
             break;
@@ -2906,8 +3074,22 @@ async fn forward_track(
             tprintln!("audio: the client stepped down to the standard Opus track; feeding it");
         }
         let want = !standby && audio.audio_enabled_now();
+        backoff.note_wanted(want);
+        // a spare in standby is not this session's audio yet, and before the peer connects a
+        // write reaches no one: the count starts once it can be heard
+        if !standby && pc.connection_state() == RTCPeerConnectionState::Connected {
+            report.note_wanted(want);
+            report.maybe_log(&audio.hub, &backoff);
+        }
         match (want, sub.is_some()) {
-            (true, false) => sub = subscribe_blocking(&audio.hub).await,
+            (true, false) if backoff.may_try(Instant::now()) => {
+                sub = subscribe_blocking(&audio.hub).await;
+                if sub.is_some() {
+                    backoff.succeeded();
+                } else {
+                    backoff.failed(Instant::now());
+                }
+            }
             (false, true) => {
                 sub = None;
                 unsubscribe_blocking(&audio.hub).await;
@@ -2935,6 +3117,7 @@ async fn forward_track(
                     _ => frame_duration,
                 };
                 last_capture_ns = Some(pkt.capture_ns);
+                let flags = pkt.flags;
                 if track
                     .write_sample(&Sample {
                         data: pkt.data,
@@ -2946,6 +3129,7 @@ async fn forward_track(
                 {
                     break;
                 }
+                report.note_sent(flags);
             }
             // the subscriber fell behind the host-wide capture and the broadcast dropped
             // packets on its behalf: a real audio gap
@@ -3244,6 +3428,59 @@ impl AuDump {
 
 #[cfg(test)]
 mod tests {
+    /// A host with no audio tier is asked again at 1, 2, 4 ... 30 s, not every loop turn; one
+    /// capture that starts resets the spacing.
+    #[test]
+    fn a_failing_capture_start_backs_off_to_thirty_seconds() {
+        use super::SubscribeBackoff;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut b = SubscribeBackoff::new();
+        assert!(b.may_try(t0));
+        let mut now = t0;
+        let mut gaps = Vec::new();
+        for _ in 0..7 {
+            b.failed(now);
+            let next = b.next_at.unwrap();
+            // the forwarder loop turns every 200 ms
+            assert!(!b.may_try(now + Duration::from_millis(200)));
+            gaps.push((next - now).as_secs());
+            now = next;
+            assert!(b.may_try(now));
+        }
+        assert_eq!(gaps, [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(b.failures, 7);
+        b.succeeded();
+        assert!(b.may_try(now));
+        b.failed(now);
+        assert_eq!((b.next_at.unwrap() - now).as_secs(), 1);
+    }
+
+    /// Audio switched on mid-session tries at once, even after failures had pushed the next try
+    /// out to 30 s; staying on does not reset it, so a dead tier still backs off.
+    #[test]
+    fn switching_audio_on_resets_the_capture_backoff() {
+        use super::SubscribeBackoff;
+        let now = std::time::Instant::now();
+        let mut b = SubscribeBackoff::new();
+        b.note_wanted(true);
+        for _ in 0..6 {
+            b.failed(now);
+        }
+        b.note_wanted(true);
+        assert!(!b.may_try(now), "still on: the backoff holds");
+        b.note_wanted(false);
+        assert!(!b.may_try(now), "off: nothing to try, and no reset either");
+        b.note_wanted(true);
+        assert!(b.may_try(now), "switched on: tried at once");
+        b.failed(now);
+        assert_eq!(
+            (b.next_at.unwrap() - now).as_secs(),
+            1,
+            "and from the first step"
+        );
+    }
+
     #[test]
     fn a_refused_send_is_transient_and_a_closed_transport_is_not() {
         use super::transient_send_error;
