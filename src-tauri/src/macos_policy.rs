@@ -147,6 +147,186 @@ pub fn tccutil_refused(stderr: &str) -> bool {
     s.contains("not permitted") || s.contains("permission") || s.contains("authoriz")
 }
 
+/// The macOS startup setup gate: what the one unelevated probe found missing, and how the one
+/// pass fixes each item. The desktop UI words the keys and runs the steps
+/// (`src/lib/startup-gate.ts`); the side effects stay behind the existing commands.
+pub const GAP_SCREEN_RECORDING: &str = "screen_recording";
+pub const GAP_LOCAL_NETWORK: &str = "local_network";
+pub const GAP_ACCESSIBILITY: &str = "accessibility";
+pub const GAP_AUDIO_DRIVER: &str = "audio_driver";
+pub const GAP_SYSTEM_AUDIO: &str = "system_audio";
+
+/// Install the audio driver (its one admin prompt).
+pub const FIX_INSTALL: &str = "install";
+/// Ask through `request_permission`: macOS shows its own prompt in place.
+pub const FIX_PROMPT: &str = "prompt";
+/// macOS will not ask again: the pass opens that permission's pane.
+pub const FIX_PANE: &str = "pane";
+/// Before macOS 11, asked once in this process already: a Retry clears the entry and restarts
+/// the app, which asks again. Always the pass's last step.
+pub const FIX_RETRY_RESTART: &str = "retryRestart";
+/// Before macOS 11, the alert was answered: macOS gives a grant only to a fresh process.
+pub const FIX_RELAUNCH: &str = "relaunch";
+
+#[derive(serde::Serialize, serde::Deserialize, specta::Type, Clone, Debug, PartialEq, Eq)]
+pub struct SetupGap {
+    /// One of the `GAP_*` keys.
+    pub key: String,
+    /// Streaming works without it: the audio items and Accessibility.
+    pub optional: bool,
+    /// One of the `FIX_*` values.
+    pub fix: String,
+    /// The pass asks through the Retry path (`RETRY_PREFIX`), which may clear the TCC entry first.
+    pub retry: bool,
+    /// What the probe saw, for the details line.
+    pub detail: String,
+}
+
+#[derive(
+    serde::Serialize, serde::Deserialize, specta::Type, Clone, Debug, Default, PartialEq, Eq,
+)]
+pub struct SetupGapReport {
+    /// `false` off macOS: there is no such gate there.
+    pub supported: bool,
+    pub gaps: Vec<SetupGap>,
+    /// Screen Recording is on, but this process still runs on macOS's old answer: a relaunch
+    /// picks it up.
+    pub screen_recording_relaunch: bool,
+    /// Things the probe left out, for the log.
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PermSeen {
+    Granted,
+    Denied,
+    #[default]
+    Unknown,
+}
+
+/// One permission row as the silent reads left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermObs {
+    pub seen: PermSeen,
+    /// The row's `relaunch_required`.
+    pub relaunch: bool,
+    /// A request was made under this identity before (the persisted marker).
+    pub asked: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetupObserved {
+    pub screen_recording: PermObs,
+    /// Positive evidence of a denial, live (`Silent::DefinitelyDenied`).
+    pub screen_recording_definite: bool,
+    /// `CGPreflightScreenCaptureAccess` exists (macOS 11+).
+    pub screen_recording_preflight: bool,
+    /// Before macOS 11: this process has already made its one capture request.
+    pub screen_recording_asked_here: bool,
+    /// Before macOS 11: macOS put its alert up for that request.
+    pub screen_recording_alert_seen: bool,
+    pub accessibility: PermObs,
+    /// `None` where Local Network privacy does not exist.
+    pub local_network: Option<PermObs>,
+    /// No audio tier without the driver (`NeedsDriverInstall`).
+    pub audio_driver_missing: bool,
+    /// This build carries the driver package.
+    pub audio_driver_package: bool,
+    /// TCC's System Audio Recording answer, `None` where there is no process tap.
+    pub system_audio: Option<TccAnswer>,
+}
+
+fn gap(key: &str, optional: bool, fix: &str, retry: bool, detail: &str) -> SetupGap {
+    SetupGap {
+        key: key.to_string(),
+        optional,
+        fix: fix.to_string(),
+        retry,
+        detail: detail.to_string(),
+    }
+}
+
+/// Every gap that applies, mandatory first. Only a definite `denied` row is a gap: `unknown` is
+/// a read that could not conclude, and the stream reports a real refusal itself.
+///
+/// System Audio Recording is a gap only when TCC has a refusal on record. Undecided, its prompt
+/// still comes at the first audio join: no silent call can raise it before that.
+pub fn setup_gaps(o: &SetupObserved) -> SetupGapReport {
+    let mut gaps = Vec::new();
+    let mut notes = Vec::new();
+    let sr = &o.screen_recording;
+    if sr.seen == PermSeen::Denied {
+        // likely on already, but invisible to this process: the alert was answered before
+        // macOS 11, or the grant cannot be confirmed (no other app's window to read)
+        let relaunch_hint = if o.screen_recording_preflight {
+            sr.relaunch && !o.screen_recording_definite
+        } else {
+            o.screen_recording_alert_seen
+        };
+        let (fix, retry) = if !o.screen_recording_preflight && !o.screen_recording_asked_here {
+            // before macOS 11 the request is a capture, once per process, whatever the marker says
+            (FIX_PROMPT, false)
+        } else if relaunch_hint {
+            (FIX_RELAUNCH, false)
+        } else if o.screen_recording_preflight {
+            (FIX_PROMPT, sr.asked)
+        } else {
+            (FIX_RETRY_RESTART, true)
+        };
+        gaps.push(gap(GAP_SCREEN_RECORDING, false, fix, retry, &sr.detail));
+    }
+    if let Some(ln) = &o.local_network {
+        if ln.seen == PermSeen::Denied {
+            // no reset exists for it: once asked, only the user's switch changes it
+            let fix = if ln.asked { FIX_PANE } else { FIX_PROMPT };
+            gaps.push(gap(GAP_LOCAL_NETWORK, false, fix, ln.asked, &ln.detail));
+        }
+    }
+    let ax = &o.accessibility;
+    if ax.seen == PermSeen::Denied {
+        gaps.push(gap(
+            GAP_ACCESSIBILITY,
+            true,
+            FIX_PROMPT,
+            ax.asked,
+            &ax.detail,
+        ));
+    }
+    if o.audio_driver_missing {
+        if o.audio_driver_package {
+            gaps.push(gap(
+                GAP_AUDIO_DRIVER,
+                true,
+                FIX_INSTALL,
+                false,
+                "No system audio tier on this Mac without the ScreenExtend Audio driver.",
+            ));
+        } else {
+            notes.push(
+                "the audio driver is not installed and this build does not carry its package"
+                    .to_string(),
+            );
+        }
+    }
+    if o.system_audio == Some(TccAnswer::Denied) {
+        gaps.push(gap(
+            GAP_SYSTEM_AUDIO,
+            true,
+            FIX_PANE,
+            false,
+            "TCC reports System Audio Recording off for this copy of ScreenExtend.",
+        ));
+    }
+    let screen_recording_relaunch = sr.seen == PermSeen::Granted && sr.relaunch;
+    SetupGapReport {
+        supported: true,
+        gaps,
+        screen_recording_relaunch,
+        notes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +512,217 @@ mod tests {
         };
         assert_eq!(run(0), Some(0));
         assert_eq!(run(3), Some(3));
+    }
+
+    fn denied(asked: bool) -> PermObs {
+        PermObs {
+            seen: PermSeen::Denied,
+            asked,
+            ..Default::default()
+        }
+    }
+
+    fn granted() -> PermObs {
+        PermObs {
+            seen: PermSeen::Granted,
+            ..Default::default()
+        }
+    }
+
+    /// A fully set-up Mac on macOS 11+ with Local Network privacy.
+    fn ready() -> SetupObserved {
+        SetupObserved {
+            screen_recording: granted(),
+            screen_recording_preflight: true,
+            accessibility: granted(),
+            local_network: Some(granted()),
+            audio_driver_package: true,
+            system_audio: Some(TccAnswer::Granted),
+            ..Default::default()
+        }
+    }
+
+    fn keys(r: &SetupGapReport) -> Vec<&str> {
+        r.gaps.iter().map(|g| g.key.as_str()).collect()
+    }
+
+    fn only(r: &SetupGapReport) -> &SetupGap {
+        assert_eq!(r.gaps.len(), 1, "{:?}", keys(r));
+        &r.gaps[0]
+    }
+
+    #[test]
+    fn a_ready_mac_has_no_gaps() {
+        let r = setup_gaps(&ready());
+        assert!(r.supported);
+        assert!(r.gaps.is_empty());
+        assert!(!r.screen_recording_relaunch);
+        assert!(!SetupGapReport::default().supported);
+    }
+
+    #[test]
+    fn each_gap_alone() {
+        let mut o = ready();
+        o.screen_recording = denied(false);
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.key.as_str(), g.optional, g.fix.as_str(), g.retry),
+            (GAP_SCREEN_RECORDING, false, FIX_PROMPT, false)
+        );
+
+        let mut o = ready();
+        o.local_network = Some(denied(false));
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.key.as_str(), g.optional, g.fix.as_str(), g.retry),
+            (GAP_LOCAL_NETWORK, false, FIX_PROMPT, false)
+        );
+
+        let mut o = ready();
+        o.accessibility = denied(false);
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.key.as_str(), g.optional, g.fix.as_str(), g.retry),
+            (GAP_ACCESSIBILITY, true, FIX_PROMPT, false)
+        );
+
+        let mut o = ready();
+        o.audio_driver_missing = true;
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.key.as_str(), g.optional, g.fix.as_str()),
+            (GAP_AUDIO_DRIVER, true, FIX_INSTALL)
+        );
+
+        let mut o = ready();
+        o.system_audio = Some(TccAnswer::Denied);
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.key.as_str(), g.optional, g.fix.as_str()),
+            (GAP_SYSTEM_AUDIO, true, FIX_PANE)
+        );
+    }
+
+    #[test]
+    fn everything_missing_lists_mandatory_first() {
+        let mut o = ready();
+        o.screen_recording = denied(true);
+        o.local_network = Some(denied(true));
+        o.accessibility = denied(true);
+        o.audio_driver_missing = true;
+        o.system_audio = Some(TccAnswer::Denied);
+        let r = setup_gaps(&o);
+        assert_eq!(
+            keys(&r),
+            [
+                GAP_SCREEN_RECORDING,
+                GAP_LOCAL_NETWORK,
+                GAP_ACCESSIBILITY,
+                GAP_AUDIO_DRIVER,
+                GAP_SYSTEM_AUDIO
+            ]
+        );
+        assert!(r.gaps[..2].iter().all(|g| !g.optional));
+        assert!(r.gaps[2..].iter().all(|g| g.optional));
+    }
+
+    #[test]
+    fn unknown_is_never_a_gap() {
+        let mut o = ready();
+        o.screen_recording.seen = PermSeen::Unknown;
+        o.accessibility.seen = PermSeen::Unknown;
+        o.local_network = Some(PermObs::default());
+        assert!(setup_gaps(&o).gaps.is_empty());
+    }
+
+    #[test]
+    fn an_earlier_request_moves_the_pass_to_the_retry_path() {
+        let mut o = ready();
+        o.screen_recording = denied(true);
+        o.accessibility = denied(true);
+        let r = setup_gaps(&o);
+        assert!(r.gaps.iter().all(|g| g.retry && g.fix == FIX_PROMPT));
+    }
+
+    #[test]
+    fn screen_recording_that_only_needs_a_relaunch_relaunches() {
+        let mut o = ready();
+        o.screen_recording = denied(true);
+        o.screen_recording.relaunch = true;
+        assert_eq!(only(&setup_gaps(&o)).fix, FIX_RELAUNCH);
+        // a live denial: a relaunch would see the same thing, so ask again
+        o.screen_recording_definite = true;
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!((g.fix.as_str(), g.retry), (FIX_PROMPT, true));
+    }
+
+    #[test]
+    fn before_macos_11_one_capture_per_process_then_restart() {
+        let mut o = ready();
+        o.screen_recording_preflight = false;
+        o.screen_recording = denied(true);
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.fix.as_str(), g.retry),
+            (FIX_PROMPT, false),
+            "first ask in this process"
+        );
+        o.screen_recording_asked_here = true;
+        o.screen_recording_alert_seen = true;
+        assert_eq!(only(&setup_gaps(&o)).fix, FIX_RELAUNCH, "alert answered");
+        o.screen_recording_alert_seen = false;
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.fix.as_str(), g.retry),
+            (FIX_RETRY_RESTART, true),
+            "answer already on record"
+        );
+    }
+
+    #[test]
+    fn local_network_only_where_it_exists_and_a_pane_once_asked() {
+        let mut o = ready();
+        o.local_network = None;
+        assert!(setup_gaps(&o).gaps.is_empty());
+        o.local_network = Some(denied(true));
+        let g = only(&setup_gaps(&o)).clone();
+        assert_eq!(
+            (g.fix.as_str(), g.retry, g.optional),
+            (FIX_PANE, true, false)
+        );
+    }
+
+    #[test]
+    fn the_driver_gap_needs_a_package_to_install() {
+        let mut o = ready();
+        o.audio_driver_missing = true;
+        o.audio_driver_package = false;
+        let r = setup_gaps(&o);
+        assert!(r.gaps.is_empty());
+        assert_eq!(r.notes.len(), 1);
+    }
+
+    #[test]
+    fn system_audio_only_on_a_refusal_on_record() {
+        for (answer, gap) in [
+            (None, false),
+            (Some(TccAnswer::Granted), false),
+            (Some(TccAnswer::NotDetermined), false),
+            (Some(TccAnswer::Denied), true),
+        ] {
+            let mut o = ready();
+            o.system_audio = answer;
+            assert_eq!(!setup_gaps(&o).gaps.is_empty(), gap, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_relaunch_flag_is_a_grant_on_a_stale_cache() {
+        let mut o = ready();
+        o.screen_recording.relaunch = true;
+        assert!(setup_gaps(&o).screen_recording_relaunch);
+        o.screen_recording = denied(true);
+        o.screen_recording.relaunch = true;
+        assert!(!setup_gaps(&o).screen_recording_relaunch);
     }
 }

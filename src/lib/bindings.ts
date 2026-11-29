@@ -164,6 +164,9 @@ async probeAdminGaps() : Promise<AdminGapReport> {
 async runAdminRepair() : Promise<AdminRepairOutcome> {
     return await TAURI_INVOKE("run_admin_repair");
 },
+async probeSetupGaps() : Promise<SetupGapReport> {
+    return await TAURI_INVOKE("probe_setup_gaps");
+},
 /**
  * Ask the other ScreenExtend instance that is holding the display driver's pipe to quit.
  * 
@@ -727,6 +730,41 @@ export type ServerPorts = { http: number; https: number }
  * change it could not see.
  */
 export type SessionIdChange = { sessionId: string; otp: string }
+export type SetupGap = { 
+/**
+ * One of the `GAP_*` keys.
+ */
+key: string; 
+/**
+ * Streaming works without it: the audio items and Accessibility.
+ */
+optional: boolean; 
+/**
+ * One of the `FIX_*` values.
+ */
+fix: string; 
+/**
+ * The pass asks through the Retry path (`RETRY_PREFIX`), which may clear the TCC entry first.
+ */
+retry: boolean; 
+/**
+ * What the probe saw, for the details line.
+ */
+detail: string }
+export type SetupGapReport = { 
+/**
+ * `false` off macOS: there is no such gate there.
+ */
+supported: boolean; gaps: SetupGap[]; 
+/**
+ * Screen Recording is on, but this process still runs on macOS's old answer: a relaunch
+ * picks it up.
+ */
+screen_recording_relaunch: boolean; 
+/**
+ * Things the probe left out, for the log.
+ */
+notes: string[] }
 /**
  * The link governor kept lowering a device's picture to keep its stream moving, so its network
  * is what holds it back. Never sent for a device already on the hosted network. Only Windows

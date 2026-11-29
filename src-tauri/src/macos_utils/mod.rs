@@ -1273,6 +1273,32 @@ pub fn sync_streamers(state: &AppState) {
     }
 }
 
+/// The startup setup gate: everything this Mac still needs before it can stream, read without
+/// prompting. The desktop UI lists it and runs the one pass through the existing commands.
+pub mod setup_gate {
+    use crate::macos_policy::{setup_gaps, SetupGapReport};
+    use tauri::path::BaseDirectory;
+    use tauri::Manager;
+
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn probe_setup_gaps(app: tauri::AppHandle) -> SetupGapReport {
+        super::permissions::remember_marker_dir(&app);
+        // `install_audio_driver` resolves the same path: without the package it can only fail
+        let package = app
+            .path()
+            .resolve("resources/ScreenExtendAudio.pkg", BaseDirectory::Resource)
+            .is_ok_and(|p| p.exists());
+        let observe = move || setup_gaps(&super::permissions::observe_setup(package));
+        tauri::async_runtime::spawn_blocking(observe)
+            .await
+            .unwrap_or_else(|e| {
+                teprintln!("[setup-gate] the probe thread failed: {e}");
+                SetupGapReport::default()
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

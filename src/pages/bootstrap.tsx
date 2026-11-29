@@ -36,6 +36,7 @@ import {
   type DisplayDriverHealth,
   type DriverRestartOutcome,
   type PermissionStatus,
+  type SetupGapReport,
   type UnsupportedApi,
 } from "@/lib/bindings";
 import { generateOtp, readQrValues } from "@/lib/utils";
@@ -60,6 +61,15 @@ import {
   repairForBoot,
   setupErrorBodyKey,
   skippablePermissions,
+  SETUP_CLOSED,
+  setupGateStep,
+  setupLines,
+  setupNoteKey,
+  setupProceed,
+  setupProceedKey,
+  type SetupEffect,
+  type SetupEvent,
+  type SetupGate,
   type DriverRepair,
   type RepairAttempt,
   type SetupFailure,
@@ -127,6 +137,27 @@ function rememberRelaunch(): void {
     window.localStorage.setItem(RELAUNCH_MEMO_KEY, String(Date.now()));
   } catch {
     // see relaunchAlreadyTried
+  }
+}
+
+// the setup gate's own relaunch (a Screen Recording grant only a fresh process sees), bounded
+// the same way so a grant macOS never hands over cannot become a relaunch loop
+const SETUP_RELAUNCH_MEMO_KEY = "se.setupRelaunchAt";
+
+function setupRelaunchAlreadyTried(): boolean {
+  try {
+    const at = Number(window.localStorage.getItem(SETUP_RELAUNCH_MEMO_KEY) ?? "");
+    return Number.isFinite(at) && Date.now() - at < RELAUNCH_WINDOW_MS;
+  } catch {
+    return true;
+  }
+}
+
+function rememberSetupRelaunch(): void {
+  try {
+    window.localStorage.setItem(SETUP_RELAUNCH_MEMO_KEY, String(Date.now()));
+  } catch {
+    // see setupRelaunchAlreadyTried
   }
 }
 
@@ -211,6 +242,20 @@ export default function Bootstrap() {
     const { state, effect } = adminGateStep(adminRef.current, event);
     adminRef.current = state;
     setAdminGate(state);
+    return effect;
+  };
+
+  // the one-step setup (macOS): everything this Mac still lacks in one dialog, fixed by one pass
+  // that only a click starts. `setupSupported` retires the old permission gate there.
+  const [setupGate, setSetupGate] = useState<SetupGate>(SETUP_CLOSED);
+  const setupRef = useRef<SetupGate>(SETUP_CLOSED);
+  const setupSupported = useRef(false);
+  const setupCleared = useRef(false);
+  const setupResume = useRef<() => Promise<void>>(() => Promise.resolve());
+  const stepSetup = (event: SetupEvent): SetupEffect => {
+    const { state, effect } = setupGateStep(setupRef.current, event);
+    setupRef.current = state;
+    setSetupGate(state);
     return effect;
   };
 
@@ -765,14 +810,96 @@ export default function Bootstrap() {
     }
   };
 
+  // Acts on what the setup gate decided: a relaunch for a grant only a fresh process sees, or
+  // startup going on from where the gate stopped it.
+  const applySetupEffect = async (effect: SetupEffect): Promise<void> => {
+    if (effect.kind === "relaunch") {
+      if (!setupRelaunchAlreadyTried()) {
+        rememberSetupRelaunch();
+        console.log("[bootstrap] relaunching so the new Screen Recording grant reaches this app");
+        try {
+          await commands.relaunchApp();
+          return;
+        } catch (e) {
+          console.error("[bootstrap] relaunch failed; starting without it", e);
+        }
+      }
+    } else if (effect.kind !== "continue") {
+      return;
+    }
+    setupCleared.current = true;
+    try {
+      await setupResume.current();
+    } catch {
+      failStartup();
+    }
+  };
+
+  // Probes what this Mac still lacks, prompting for nothing. `true`: the dialog is open and
+  // `resume` runs once it is passed. At startup nothing was listed yet, so the gate cannot ask
+  // for a relaunch here: a stale grant from an earlier launch is not this gate's to act on.
+  const openSetupGate = async (resume: () => Promise<void>): Promise<boolean> => {
+    let report: SetupGapReport | null = null;
+    try {
+      report = await commands.probeSetupGaps();
+    } catch (e) {
+      console.error("[bootstrap] the setup probe failed; starting without it", e);
+    }
+    setupSupported.current = report?.supported === true;
+    for (const note of report?.notes ?? []) console.log(`[bootstrap] ${note}`);
+    setupResume.current = resume;
+    return stepSetup({ type: "probed", source: "start", report }).kind === "none";
+  };
+
+  // The dialog's button and the one pass: every system prompt in it follows this click.
+  const runSetupPass = async () => {
+    const effect = stepSetup({ type: "click" });
+    if (effect.kind !== "runPass") return;
+    let install: string | null = null;
+    for (const step of effect.steps) {
+      try {
+        switch (step.do) {
+          case "installAudioDriver":
+            install = await commands.installAudioDriver();
+            console.log(`[bootstrap] audio driver install: ${install}`);
+            break;
+          case "request":
+            await commands.requestPermission(step.permission);
+            break;
+          case "openSettings":
+            await commands.openPermissionSettings(step.key);
+            break;
+          case "relaunch":
+            console.log("[bootstrap] relaunching so macOS hands its Screen Recording answer to a fresh process");
+            await commands.relaunchApp();
+            return;
+        }
+      } catch (e) {
+        console.error(`[bootstrap] setup step ${step.do} failed`, e);
+      }
+    }
+    let report: SetupGapReport | null = null;
+    try {
+      report = await commands.probeSetupGaps();
+    } catch (e) {
+      console.error("[bootstrap] the setup re-probe failed", e);
+    }
+    await applySetupEffect(stepSetup({ type: "passed", report, install }));
+  };
+
   const proceed = async (remediated = false) => {
     try {
       if (!adminCleared.current) {
         if (await openAdminGate(() => proceed(remediated))) return;
         adminCleared.current = true;
       }
-      // the Windows permission row (the firewall) is one of the admin gate's gaps
-      if (!adminSupported.current && (await ensurePermissions()) === "blocked") return;
+      if (!setupCleared.current) {
+        if (await openSetupGate(() => proceed(remediated))) return;
+        setupCleared.current = true;
+      }
+      // the Windows permission row (the firewall) is one of the admin gate's gaps, and every
+      // macOS one is the setup gate's
+      if (!adminSupported.current && !setupSupported.current && (await ensurePermissions()) === "blocked") return;
       let report: CompatibilityReport;
       try {
         report = await commands.checkSystemRequirements();
@@ -874,6 +1001,52 @@ export default function Bootstrap() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [permissionGateOpen]);
 
+  // the auto-recheck while the setup dialog waits: the user flips switches in System Settings and
+  // the list follows. Reads only; another pass still needs the button.
+  const setupGateOpen = setupGate.phase === "open";
+  useEffect(() => {
+    if (!setupGateOpen) return;
+    let stopped = false;
+    let inFlight = false;
+    const tick = () => {
+      if (stopped || inFlight) return;
+      inFlight = true;
+      commands.probeSetupGaps()
+        .then(report => {
+          if (stopped) return;
+          const effect = stepSetup({ type: "probed", source: "poll", report });
+          if (effect.kind !== "none") {
+            stopped = true;
+            void applySetupEffect(effect);
+          }
+        })
+        .catch(() => { /* transient; the next tick tries again */ })
+        .finally(() => { inFlight = false; });
+    };
+    const opened = Date.now();
+    let id: number | undefined;
+    const schedule = () => {
+      if (stopped) return;
+      const elapsed = Date.now() - opened;
+      const step = PERMISSION_POLL_STEPS.find(s => elapsed < s.until) ?? PERMISSION_POLL_STEPS[PERMISSION_POLL_STEPS.length - 1];
+      id = window.setTimeout(() => {
+        tick();
+        schedule();
+      }, step.every);
+    };
+    schedule();
+    window.addEventListener("focus", tick);
+    return () => {
+      stopped = true;
+      if (id !== undefined) window.clearTimeout(id);
+      window.removeEventListener("focus", tick);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setupGateOpen]);
+
+  const setupShown = setupGate.phase === "closed" ? null : setupGate;
+  const setupSkip = setupGate.phase === "open" ? setupProceed(setupGate.gaps) : null;
+
   const updatePct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null;
 
   return (
@@ -970,7 +1143,9 @@ export default function Bootstrap() {
             ? t("bootstrap.driverRestart.restarting")
             : adminGate.phase === "repairing"
               ? t("bootstrap.adminSetup.working")
-              : t("bootstrap.starting")}
+              : setupGate.phase === "running"
+                ? t("bootstrap.macSetup.working")
+                : t("bootstrap.starting")}
       </p>
       {/* everything that needs an administrator, fixed behind one UAC prompt. Both kinds (the
           driver and network access) are required, so there is no way past it but the button */}
@@ -1034,6 +1209,90 @@ export default function Bootstrap() {
             >
               {adminGate.phase === "repairing" && <Loader2 className="animate-spin mr-2" size={16} />}
               {t("bootstrap.adminSetup.approve")}
+            </button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {/* everything this Mac still lacks, listed before anything prompts. Proceeding is offered
+          only while every missing item is optional, and names exactly what it skips */}
+      <AlertDialog open={setupShown !== null}>
+        <AlertDialogContent className="max-w-lg">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("bootstrap.macSetup.title")}</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-3 text-left">
+                <div>{t("bootstrap.macSetup.body")}</div>
+                {setupShown && (
+                  <div>
+                    <div className="font-medium text-foreground">{t("bootstrap.macSetup.missing")}</div>
+                    <ul className="list-disc pl-5 mt-1 space-y-1" data-testid="setup-gaps">
+                      {setupLines(setupShown.gaps).map(line => (
+                        <li key={line.key}>
+                          {t(line.labelKey)}
+                          {line.optional && (
+                            <span className="ml-1 text-muted-foreground">({t("bootstrap.macSetup.optional")})</span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {setupShown?.phase === "open" && setupShown.note && (
+                  <div className="flex items-start space-x-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+                    <Info className="mt-0.5 shrink-0 text-amber-600" size={16} />
+                    <div>{t(setupNoteKey(setupShown.note))}</div>
+                  </div>
+                )}
+                {setupShown && (
+                  <details className="text-xs">
+                    <summary className="cursor-pointer select-none">{t("bootstrap.macSetup.details")}</summary>
+                    <ul className="mt-1 space-y-0.5">
+                      {setupShown.gaps.map(g => <li key={g.key}>{g.detail}</li>)}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            {setupGate.phase === "open" && (
+              <div className="mr-auto flex items-center text-sm text-muted-foreground">
+                <Loader2 className="animate-spin mr-2" size={14} />
+                {t("bootstrap.macSetup.autoChecking")}
+              </div>
+            )}
+            <AlertDialogAction
+              className="bg-secondary hover:bg-secondary/80 text-secondary-foreground disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={setupGate.phase === "running"}
+              onClick={() => {
+                commands.exitApp().catch(() => {
+                  toast({
+                    variant: "destructive",
+                    title: t("toasts.exitApp.failureTitle"),
+                    description: t("toasts.exitApp.failureDescription"),
+                  });
+                });
+              }}
+            >
+              {t("common.quit")}
+            </AlertDialogAction>
+            {setupSkip && (
+              <button
+                className="inline-flex h-10 items-center justify-center rounded-md bg-secondary px-4 py-2 text-sm font-medium text-secondary-foreground hover:bg-secondary/80"
+                onClick={() => { void applySetupEffect(stepSetup({ type: "proceed" })); }}
+              >
+                {t(setupProceedKey(setupSkip))}
+              </button>
+            )}
+            {/* a plain button: AlertDialogAction would close the dialog, and it must stay up
+                until the re-probe says nothing mandatory is left */}
+            <button
+              className="inline-flex h-10 items-center justify-center rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:select-none disabled:opacity-50"
+              disabled={setupGate.phase === "running"}
+              onClick={() => { void runSetupPass(); }}
+            >
+              {setupGate.phase === "running" && <Loader2 className="animate-spin mr-2" size={16} />}
+              {t("bootstrap.macSetup.approve")}
             </button>
           </AlertDialogFooter>
         </AlertDialogContent>

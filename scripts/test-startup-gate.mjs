@@ -33,6 +33,17 @@ import {
   setupErrorBodyKey,
   SKIPPABLE_PERMISSIONS,
   skippablePermissions,
+  SETUP_CLOSED,
+  SETUP_GAP_LABELS,
+  SETUP_INSTALL_NOTES,
+  SETUP_RETRY_PREFIX,
+  setupGapLabelKey,
+  setupGateStep,
+  setupLines,
+  setupNoteKey,
+  setupPassSteps,
+  setupProceed,
+  setupProceedKey,
 } from '../src/lib/startup-gate.ts';
 
 let failed = 0;
@@ -625,6 +636,297 @@ test('the relaunch budget still holds once per boot', () => {
   const r = repairForBoot(null, 'boot-1');
   assert.equal(mayAttempt(r, 'relaunch'), true);
   assert.equal(mayAttempt(recordAttempt(r, 'relaunch'), 'relaunch'), false);
+});
+
+// ---- the one-step setup (macOS) ----
+
+const MAC_KEYS = ['screen_recording', 'local_network', 'accessibility', 'audio_driver', 'system_audio'];
+const MANDATORY = new Set(['screen_recording', 'local_network']);
+const DEFAULT_FIX = {
+  screen_recording: 'prompt',
+  local_network: 'prompt',
+  accessibility: 'prompt',
+  audio_driver: 'install',
+  system_audio: 'pane',
+};
+const mgap = (key, over = {}) => ({
+  key,
+  optional: !MANDATORY.has(key),
+  fix: DEFAULT_FIX[key],
+  retry: false,
+  detail: key,
+  ...over,
+});
+const mreport = (gaps, over = {}) => ({
+  supported: true,
+  gaps: gaps.map(g => (typeof g === 'string' ? mgap(g) : g)),
+  screen_recording_relaunch: false,
+  notes: [],
+  ...over,
+});
+const macSubsets = [];
+for (let mask = 0; mask < 32; mask++) macSubsets.push(MAC_KEYS.filter((_, i) => mask & (1 << i)));
+const openWith = gaps => setupGateStep(SETUP_CLOSED, { type: 'probed', source: 'start', report: mreport(gaps) });
+
+test('mac: nothing missing, no such gate, or an unreadable probe: no dialog, startup goes on', () => {
+  for (const report of [mreport([]), { supported: false, gaps: [], screen_recording_relaunch: false, notes: [] }, null]) {
+    const { state, effect } = setupGateStep(SETUP_CLOSED, { type: 'probed', source: 'start', report });
+    assert.equal(state.phase, 'closed');
+    assert.equal(effect.kind, 'continue');
+  }
+});
+
+test('mac: a stale grant at startup is no reason to relaunch', () => {
+  const r = setupGateStep(SETUP_CLOSED, {
+    type: 'probed', source: 'start', report: mreport([], { screen_recording_relaunch: true }),
+  });
+  assert.equal(r.effect.kind, 'continue');
+});
+
+test('mac: every gap mix lists exactly those lines, optional ones marked, and prompts nothing', () => {
+  for (const keys of macSubsets.filter(k => k.length > 0)) {
+    const { state, effect } = openWith(keys);
+    assert.equal(effect.kind, 'none', keys.join());
+    assert.equal(state.phase, 'open');
+    const lines = setupLines(state.gaps);
+    assert.deepEqual(lines.map(l => l.key), keys);
+    for (const l of lines) {
+      assert.equal(l.optional, !MANDATORY.has(l.key), l.key);
+      assert.equal(l.labelKey, setupGapLabelKey(l.key));
+    }
+  }
+});
+
+test('mac: proceed only when every missing item is optional, naming exactly what it skips', () => {
+  for (const keys of macSubsets) {
+    const gaps = keys.map(k => mgap(k));
+    const got = setupProceed(gaps);
+    const audio = keys.includes('audio_driver') || keys.includes('system_audio');
+    const remote = keys.includes('accessibility');
+    let want = null;
+    if (keys.length > 0 && !keys.some(k => MANDATORY.has(k))) {
+      want = audio && remote ? 'audioAndRemoteControl' : audio ? 'audio' : 'remoteControl';
+    }
+    assert.equal(got, want, keys.join() || '(none)');
+  }
+  // an optional item the policy has no name for: no button rather than a wrong one
+  assert.equal(setupProceed([mgap('accessibility'), { ...mgap('accessibility'), key: 'mystery' }]), null);
+});
+
+test('mac: proceed skips for this launch and the skipped items stop holding the gate', () => {
+  let { state } = openWith(['accessibility', 'audio_driver']);
+  const r = setupGateStep(state, { type: 'proceed' });
+  assert.equal(r.effect.kind, 'continue');
+  assert.equal(r.state.phase, 'closed');
+  assert.deepEqual(r.state.skipped.sort(), ['accessibility', 'audio_driver']);
+  // a proceed with a mandatory item open does nothing
+  state = openWith(['screen_recording', 'accessibility']).state;
+  const refused = setupGateStep(state, { type: 'proceed' });
+  assert.equal(refused.effect.kind, 'none');
+  assert.equal(refused.state.phase, 'open');
+});
+
+test('mac: a skipped item is filtered from a later re-probe, a mandatory one never is', () => {
+  const open = openWith(['screen_recording', 'accessibility']).state;
+  const withSkip = { ...open, skipped: ['accessibility', 'screen_recording'] };
+  const r = setupGateStep(withSkip, { type: 'probed', source: 'poll', report: mreport(['screen_recording', 'accessibility']) });
+  assert.deepEqual(r.state.gaps.map(g => g.key), ['screen_recording']);
+});
+
+test('mac: the pass order: install, in-place prompts, panes (the mandatory one last), then at most one restart', () => {
+  const all = [
+    mgap('system_audio'),
+    mgap('accessibility', { retry: true }),
+    mgap('local_network', { fix: 'pane', retry: true }),
+    mgap('audio_driver'),
+    mgap('screen_recording'),
+  ];
+  assert.deepEqual(setupPassSteps(all), [
+    { do: 'installAudioDriver' },
+    { do: 'request', permission: 'screen_recording' },
+    { do: 'request', permission: 'retry:accessibility' },
+    { do: 'openSettings', key: 'system_audio' },
+    { do: 'request', permission: 'retry:local_network' },
+  ]);
+  // never-asked Local Network is an in-place prompt, ahead of Accessibility
+  assert.deepEqual(setupPassSteps([mgap('accessibility'), mgap('local_network')]), [
+    { do: 'request', permission: 'local_network' },
+    { do: 'request', permission: 'accessibility' },
+  ]);
+});
+
+test('mac: every gap set plans one install at most, the restart last, and every item covered', () => {
+  for (const keys of macSubsets) {
+    const steps = setupPassSteps(keys.map(k => mgap(k)));
+    assert.ok(steps.filter(s => s.do === 'installAudioDriver').length <= (keys.includes('audio_driver') ? 1 : 0));
+    if (keys.includes('audio_driver')) assert.equal(steps[0].do, 'installAudioDriver');
+    assert.equal(steps.length, keys.length, keys.join());
+    const firstPane = steps.findIndex(s => s.do === 'openSettings');
+    const lastPrompt = steps.map(s => s.do).lastIndexOf('request');
+    if (firstPane >= 0 && lastPrompt >= 0) assert.ok(lastPrompt < firstPane);
+  }
+});
+
+test('mac: the relaunch step comes last, and a pre-11 Retry restart replaces it', () => {
+  const relaunch = setupPassSteps([mgap('screen_recording', { fix: 'relaunch' }), mgap('accessibility'), mgap('system_audio')]);
+  assert.deepEqual(relaunch.at(-1), { do: 'relaunch' });
+  assert.equal(relaunch.filter(s => s.do === 'relaunch').length, 1);
+  const retry = setupPassSteps([mgap('screen_recording', { fix: 'retryRestart', retry: true }), mgap('accessibility')]);
+  assert.deepEqual(retry, [
+    { do: 'request', permission: 'accessibility' },
+    { do: 'request', permission: 'retry:screen_recording' },
+  ]);
+});
+
+test('mac: only a click runs the pass, once, and a double click does not run a second', () => {
+  const open = openWith(['screen_recording', 'accessibility']).state;
+  const r = setupGateStep(open, { type: 'click' });
+  assert.equal(r.effect.kind, 'runPass');
+  assert.equal(r.state.phase, 'running');
+  assert.equal(setupGateStep(r.state, { type: 'click' }).effect.kind, 'none');
+  // a poll that lands mid-pass is stale
+  const poll = setupGateStep(r.state, { type: 'probed', source: 'poll', report: mreport([]) });
+  assert.equal(poll.effect.kind, 'none');
+  assert.equal(poll.state.phase, 'running');
+  assert.equal(setupGateStep(SETUP_CLOSED, { type: 'click' }).effect.kind, 'none');
+  assert.equal(setupGateStep(SETUP_CLOSED, { type: 'passed', report: mreport([]), install: null }).effect.kind, 'none');
+});
+
+test('mac: a late poll after the gate closed does not start up twice', () => {
+  const closed = setupGateStep(openWith(['accessibility']).state, { type: 'proceed' }).state;
+  assert.equal(setupGateStep(closed, { type: 'probed', source: 'poll', report: mreport([]) }).effect.kind, 'none');
+});
+
+test('mac: everything granted after the pass continues; a partial result reopens with what is left', () => {
+  const running = setupGateStep(openWith(['screen_recording', 'local_network', 'accessibility']).state, { type: 'click' }).state;
+  const done = setupGateStep(running, { type: 'passed', report: mreport([]), install: null });
+  assert.equal(done.effect.kind, 'continue');
+  const partial = setupGateStep(running, { type: 'passed', report: mreport(['accessibility']), install: null });
+  assert.equal(partial.effect.kind, 'none');
+  assert.equal(partial.state.phase, 'open');
+  assert.deepEqual(partial.state.gaps.map(g => g.key), ['accessibility']);
+  assert.equal(partial.state.note, 'stillMissing');
+  assert.equal(setupProceed(partial.state.gaps), 'remoteControl');
+});
+
+test('mac: refusals keep the same dialog and the same buttons, with a reason', () => {
+  const keys = ['screen_recording', 'audio_driver'];
+  for (const [install, note] of [['cancelled', 'installCancelled'], ['failed', 'installFailed'], ['needs_reboot', 'installNeedsReboot'], ['installed', 'stillMissing'], [null, 'stillMissing']]) {
+    const running = setupGateStep(openWith(keys).state, { type: 'click' }).state;
+    const r = setupGateStep(running, { type: 'passed', report: mreport(keys), install });
+    assert.equal(r.state.phase, 'open');
+    assert.equal(r.state.note, note, String(install));
+    assert.deepEqual(r.state.gaps.map(g => g.key), keys);
+    assert.equal(setupProceed(r.state.gaps), null);
+    // and the next pass still needs a click
+    assert.equal(setupGateStep(r.state, { type: 'click' }).effect.kind, 'runPass');
+  }
+  // a lost re-probe keeps what was shown
+  const running = setupGateStep(openWith(keys).state, { type: 'click' }).state;
+  const lost = setupGateStep(running, { type: 'passed', report: null, install: null });
+  assert.deepEqual(lost.state.gaps.map(g => g.key), keys);
+});
+
+test('mac: a Screen Recording grant this gate asked for relaunches once, at the end', () => {
+  const running = setupGateStep(openWith(['screen_recording', 'accessibility']).state, { type: 'click' }).state;
+  // granted, but this process runs on the old answer
+  const later = setupGateStep(running, {
+    type: 'passed', report: mreport(['accessibility'], { screen_recording_relaunch: true }), install: null,
+  });
+  assert.equal(later.effect.kind, 'none', 'no relaunch while something is still listed');
+  const viaPoll = setupGateStep(later.state, {
+    type: 'probed', source: 'poll', report: mreport([], { screen_recording_relaunch: true }),
+  });
+  assert.equal(viaPoll.effect.kind, 'relaunch');
+  const viaPass = setupGateStep(running, {
+    type: 'passed', report: mreport([], { screen_recording_relaunch: true }), install: null,
+  });
+  assert.equal(viaPass.effect.kind, 'relaunch');
+  // the flag without Screen Recording ever listed by this gate: continue
+  const other = setupGateStep(setupGateStep(openWith(['accessibility']).state, { type: 'click' }).state, {
+    type: 'passed', report: mreport([], { screen_recording_relaunch: true }), install: null,
+  });
+  assert.equal(other.effect.kind, 'continue');
+});
+
+test('mac: across random event sequences, every pass follows its own click', () => {
+  let seed = 4242;
+  const rand = n => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % n;
+  };
+  for (let run = 0; run < 3000; run++) {
+    let state = SETUP_CLOSED;
+    let clicks = 0;
+    let passes = 0;
+    let passesSinceClick = 0;
+    let continues = 0;
+    for (let step = 0; step < 40; step++) {
+      let event;
+      switch (rand(5)) {
+        case 0: event = { type: 'probed', source: rand(2) ? 'start' : 'poll', report: rand(6) ? mreport(macSubsets[rand(32)]) : null }; break;
+        case 1: event = { type: 'click' }; break;
+        case 2: event = { type: 'proceed' }; break;
+        default: event = {
+          type: 'passed',
+          report: rand(5) ? mreport(macSubsets[rand(32)], { screen_recording_relaunch: rand(2) === 0 }) : null,
+          install: ['installed', 'cancelled', 'failed', null][rand(4)],
+        };
+      }
+      if (event.type === 'click') {
+        clicks += 1;
+        passesSinceClick = 0;
+      }
+      const r = setupGateStep(state, event);
+      if (r.effect.kind === 'runPass') {
+        passes += 1;
+        passesSinceClick += 1;
+        assert.equal(event.type, 'click', 'a pass came from something other than a click');
+        assert.equal(state.phase, 'open');
+      }
+      if (r.effect.kind === 'continue' || r.effect.kind === 'relaunch') {
+        continues += 1;
+        assert.equal(r.state.phase, 'closed');
+        // a closed gate never leaves anything mandatory behind
+        if (event.type === 'proceed') assert.ok(state.gaps.every(g => g.optional));
+      }
+      if (r.state.phase === 'open') assert.ok(r.state.gaps.length > 0);
+      assert.ok(passesSinceClick <= 1, 'two passes without a click between them');
+      state = r.state;
+      // startup goes on at most once per closing: restart from scratch, as a new launch would
+      if (state.phase === 'closed' && continues > 0) {
+        state = SETUP_CLOSED;
+        continues = 0;
+      }
+    }
+    assert.ok(passes <= clicks);
+  }
+});
+
+test('mac: every line, button, note and the title exist in en.json', () => {
+  const en = JSON.parse(readFileSync(new URL('../src/i18n/locales/en.json', import.meta.url), 'utf8'));
+  const at = key => key.split('.').reduce((o, k) => (o == null ? undefined : o[k]), en);
+  const keys = [
+    ...MAC_KEYS.map(setupGapLabelKey),
+    setupGapLabelKey('nonsense'),
+    ...['audio', 'remoteControl', 'audioAndRemoteControl'].map(setupProceedKey),
+    ...[...Object.values(SETUP_INSTALL_NOTES), 'stillMissing'].map(setupNoteKey),
+    ...['title', 'body', 'missing', 'optional', 'approve', 'working', 'details', 'autoChecking'].map(k => `bootstrap.macSetup.${k}`),
+    'common.quit',
+  ];
+  for (const key of keys) assert.equal(typeof at(key), 'string', key + ' is missing from en.json');
+  for (const k of MAC_KEYS) assert.ok(SETUP_GAP_LABELS[k], k);
+});
+
+test('mac: the gap keys match macos_policy.rs', () => {
+  const rs = readFileSync(new URL('../src-tauri/src/macos_policy.rs', import.meta.url), 'utf8');
+  const consts = [...rs.matchAll(/pub const GAP_\w+: &str = "([^"]+)";/g)].map(m => m[1]);
+  assert.deepEqual(consts.sort(), [...MAC_KEYS].sort());
+  const fixes = [...rs.matchAll(/pub const FIX_\w+: &str = "([^"]+)";/g)].map(m => m[1]);
+  assert.deepEqual(fixes.sort(), ['install', 'pane', 'prompt', 'relaunch', 'retryRestart']);
+  const retry = rs.length && readFileSync(new URL('../src-tauri/src/macos_utils/permissions.rs', import.meta.url), 'utf8')
+    .match(/pub const RETRY_PREFIX: &str = "([^"]+)";/)[1];
+  assert.equal(retry, SETUP_RETRY_PREFIX);
 });
 
 console.log(failed === 0 ? '\nall startup-gate assertions passed' : `\n${failed} failed`);

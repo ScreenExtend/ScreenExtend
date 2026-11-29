@@ -93,6 +93,9 @@ pub const STATE_UNKNOWN: &str = "unknown";
 pub const KEY_ACCESSIBILITY: &str = "accessibility";
 pub const KEY_SCREEN_RECORDING: &str = "screen_recording";
 pub const KEY_LOCAL_NETWORK: &str = "local_network";
+/// System Audio Recording (the process tap). No row in `check_permissions`: only the setup gate
+/// and `open_permission_settings` name it.
+pub const KEY_SYSTEM_AUDIO: &str = "system_audio";
 
 // background-refreshed probe slot: `get` never blocks and never invents an answer, and a probe
 // that panics loses its own result instead of wedging the slot
@@ -1060,6 +1063,18 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
     record_request(key);
     let permit = PromptPermit(());
     match key {
+        KEY_ACCESSIBILITY if tcc_alert_on_screen() => {
+            // the setup pass asks back to back, and macOS drops a request made while another
+            // permission's alert is up: wait for it, as the first request does
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(600);
+                while tcc_alert_on_screen() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                prompt_accessibility(permit);
+            });
+            false
+        }
         KEY_ACCESSIBILITY => prompt_accessibility(permit),
         _ => request_screen_capture_access(permit),
     }
@@ -1914,6 +1929,64 @@ pub fn probe_permissions() -> Vec<PermissionStatus> {
     ]
 }
 
+/// Whether this Mac has Local Network privacy (macOS 15+). A version check, the one exception
+/// to probing by capability: the only probe is the send itself, and on a Mac that has the check
+/// that send is the prompt.
+fn local_network_privacy_exists() -> bool {
+    crate::macos_utils::compatibility::os_version().0 >= 15
+}
+
+fn perm_seen(state: &str) -> crate::macos_policy::PermSeen {
+    use crate::macos_policy::PermSeen;
+    match state {
+        STATE_GRANTED => PermSeen::Granted,
+        STATE_DENIED => PermSeen::Denied,
+        _ => PermSeen::Unknown,
+    }
+}
+
+/// The silent half of the startup setup gate: every row it reads, and nothing that prompts. The
+/// one request made here is the first Local Network send on a Mac without Local Network privacy,
+/// where it is a plain send and settles that row instead of leaving it "not asked yet".
+pub fn observe_setup(audio_driver_package: bool) -> crate::macos_policy::SetupObserved {
+    use crate::macos_policy::{PermObs, SetupObserved};
+    let lan_privacy = local_network_privacy_exists();
+    if !lan_privacy && first_requested_ms(KEY_LOCAL_NETWORK).is_none() {
+        prompt_gate(KEY_LOCAL_NETWORK, false);
+    }
+    let rows = probe_permissions();
+    let obs = |key: &str| {
+        rows.iter()
+            .find(|r| r.key == key)
+            .map(|r| PermObs {
+                seen: perm_seen(&r.state),
+                relaunch: r.relaunch_required,
+                asked: first_requested_ms(key).is_some(),
+                detail: r.detail.clone(),
+            })
+            .unwrap_or_default()
+    };
+    let system_audio = if crate::macos_utils::audio::process_tap::runtime_available() {
+        // unreadable is not a refusal
+        Some(tcc_preflight(TccService::SystemAudio).unwrap_or(TccAnswer::NotDetermined))
+    } else {
+        None
+    };
+    SetupObserved {
+        screen_recording: obs(KEY_SCREEN_RECORDING),
+        screen_recording_definite: silent_screen_recording() == Silent::DefinitelyDenied,
+        screen_recording_preflight: preflight_screen_capture().is_some(),
+        screen_recording_asked_here: ASKED_UNDECIDABLE.load(Ordering::Relaxed),
+        screen_recording_alert_seen: TCC_ALERT_SEEN.load(Ordering::Relaxed),
+        accessibility: obs(KEY_ACCESSIBILITY),
+        local_network: lan_privacy.then(|| obs(KEY_LOCAL_NETWORK)),
+        audio_driver_missing: crate::macos_utils::audio::probe_audio_backend()
+            == crate::macos_utils::audio::AudioBackend::NeedsDriverInstall,
+        audio_driver_package,
+        system_audio,
+    }
+}
+
 /// Warms the window-list probe on a background thread, so its cold cost (37 ms on 10.15.8,
 /// CoreGraphics connecting to WindowServer) is not paid inside the first `check_permissions`,
 /// mid-launch. Silent only. It also loads the request marker.
@@ -1984,6 +2057,8 @@ pub fn open_permission_settings(key: String) {
         KEY_ACCESSIBILITY => "Privacy_Accessibility",
         KEY_SCREEN_RECORDING => "Privacy_ScreenCapture",
         KEY_LOCAL_NETWORK => "Privacy_LocalNetwork",
+        // its "System Audio Recording Only" list sits in the Screen Recording pane
+        KEY_SYSTEM_AUDIO => "Privacy_ScreenCapture",
         _ => "Privacy",
     };
     // Ventura renamed the pane. `open` succeeds on an identifier the settings app does not know

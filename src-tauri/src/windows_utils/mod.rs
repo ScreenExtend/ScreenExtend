@@ -1415,6 +1415,17 @@ pub fn sync_streamers(state: &AppState) {
     }
 }
 
+/// The startup setup gate is macOS's: nothing to report here.
+pub mod setup_gate {
+    use crate::macos_policy::SetupGapReport;
+
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn probe_setup_gaps(_app: tauri::AppHandle) -> SetupGapReport {
+        SetupGapReport::default()
+    }
+}
+
 #[cfg(test)]
 mod blocking_tests {
     use super::blocking_off_the_workers;

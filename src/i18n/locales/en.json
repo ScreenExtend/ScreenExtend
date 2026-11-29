@@ -507,6 +507,35 @@
         "failed": "Setup could not run."
       }
     },
+    "macSetup": {
+      "title": "Additional Setup Required",
+      "body": "ScreenExtend needs a few things on this Mac before it can stream.",
+      "missing": "Missing:",
+      "optional": "optional",
+      "approve": "Set Up",
+      "working": "Setting up…",
+      "details": "Details",
+      "autoChecking": "Checking for changes…",
+      "gap": {
+        "screenRecording": "Screen Recording: not allowed",
+        "localNetwork": "Local Network: not allowed",
+        "accessibility": "Accessibility: not allowed (needed for remote control)",
+        "audioDriver": "System audio: driver not installed",
+        "systemAudio": "System Audio Recording: not allowed",
+        "unknown": "Other system setup"
+      },
+      "proceed": {
+        "audio": "Proceed without audio",
+        "remoteControl": "Proceed without remote control",
+        "audioAndRemoteControl": "Proceed without audio and remote control"
+      },
+      "note": {
+        "stillMissing": "Some items are still missing. Turn them on in System Settings; this window updates by itself.",
+        "installCancelled": "The administrator prompt was dismissed, so the audio driver was not installed.",
+        "installNeedsReboot": "The audio driver was installed, but macOS needs a restart before it appears.",
+        "installFailed": "The audio driver could not be installed."
+      }
+    },
     "driverRestart": {
       "title": "Display Driver Restart Required",
       "body": "The display driver has built up memory from earlier sessions and needs a restart before new displays can be created reliably. It takes a few seconds and needs administrator approval.",

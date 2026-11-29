@@ -14,6 +14,8 @@ import type {
   DisplayDriverHealth,
   DriverRestartOutcome,
   PermissionStatus,
+  SetupGap,
+  SetupGapReport,
   UnsupportedApi,
 } from "./bindings";
 
@@ -341,4 +343,208 @@ export function relaunchesAfterRepair(outcome: AdminRepairOutcome | null): boole
     outcome.fixes.some(f => f.fix === "driver-reinstall")
     && outcome.remaining.some(g => g.key === "driver-unresponsive")
   );
+}
+
+/// The one-step setup on macOS. `probe_setup_gaps` reads, without prompting, everything this Mac
+/// still lacks; one dialog lists it before anything prompts, and its button runs one pass that
+/// asks for each item back to back. An administrator password cannot grant a TCC permission, so
+/// the pass is a sequence of the system's own prompts and panes, not one prompt.
+///
+/// Keys and fixes from `macos_policy.rs`'s `GAP_*` and `FIX_*`.
+export const SETUP_GAP_LABELS: Readonly<Record<string, string>> = {
+  screen_recording: "screenRecording",
+  local_network: "localNetwork",
+  accessibility: "accessibility",
+  audio_driver: "audioDriver",
+  system_audio: "systemAudio",
+};
+
+export function setupGapLabelKey(key: string): string {
+  return `bootstrap.macSetup.gap.${SETUP_GAP_LABELS[key] ?? "unknown"}`;
+}
+
+// what each optional gap costs, for the proceed button's name
+const SKIP_COSTS: Readonly<Record<string, "audio" | "remoteControl">> = {
+  audio_driver: "audio",
+  system_audio: "audio",
+  accessibility: "remoteControl",
+};
+
+export type SetupLine = { key: string; labelKey: string; optional: boolean };
+
+/// One plain line per missing item, in the probe's order (mandatory first).
+export function setupLines(gaps: readonly SetupGap[]): SetupLine[] {
+  return gaps.map(g => ({ key: g.key, labelKey: setupGapLabelKey(g.key), optional: g.optional }));
+}
+
+export type SetupProceed = "audio" | "remoteControl" | "audioAndRemoteControl";
+
+/// The proceed button, named after exactly what it skips, or null when anything mandatory is
+/// missing (or nothing is). An optional gap with no known cost means no button rather than one
+/// that names the wrong thing.
+export function setupProceed(gaps: readonly SetupGap[]): SetupProceed | null {
+  if (gaps.length === 0 || gaps.some(g => !g.optional)) return null;
+  const costs = new Set<string>();
+  for (const g of gaps) {
+    const cost = SKIP_COSTS[g.key];
+    if (!cost) return null;
+    costs.add(cost);
+  }
+  if (costs.has("audio") && costs.has("remoteControl")) return "audioAndRemoteControl";
+  return costs.has("audio") ? "audio" : "remoteControl";
+}
+
+export function setupProceedKey(proceed: SetupProceed): string {
+  return `bootstrap.macSetup.proceed.${proceed}`;
+}
+
+/// Keep in step with `RETRY_PREFIX` in `macos_utils/permissions.rs`.
+export const SETUP_RETRY_PREFIX = "retry:";
+
+export type SetupStep =
+  | { do: "installAudioDriver" }
+  // `request_permission`'s key, with the Retry prefix when the pass asks again
+  | { do: "request"; permission: string }
+  | { do: "openSettings"; key: string }
+  | { do: "relaunch" };
+
+// Screen Recording first: macOS shows one alert at a time
+const PROMPT_ORDER = ["screen_recording", "local_network", "accessibility"];
+
+/// The one pass, in order: the driver install (its one admin prompt), the in-place permission
+/// prompts, the panes macOS offers instead of a prompt, and at most one restart, last because it
+/// ends this process.
+export function setupPassSteps(gaps: readonly SetupGap[]): SetupStep[] {
+  const steps: SetupStep[] = [];
+  const request = (g: SetupGap): SetupStep => ({
+    do: "request",
+    permission: (g.retry ? SETUP_RETRY_PREFIX : "") + g.key,
+  });
+  if (gaps.some(g => g.fix === "install")) steps.push({ do: "installAudioDriver" });
+  const rank = (k: string) => {
+    const i = PROMPT_ORDER.indexOf(k);
+    return i < 0 ? PROMPT_ORDER.length : i;
+  };
+  const prompts = gaps.filter(g => g.fix === "prompt").sort((a, b) => rank(a.key) - rank(b.key));
+  steps.push(...prompts.map(request));
+  // mandatory panes last: the last pane opened is the one left in front of the user
+  const panes = gaps.filter(g => g.fix === "pane").sort((a, b) => Number(b.optional) - Number(a.optional));
+  for (const g of panes) {
+    // Local Network has no reset: its Retry probes again and opens the pane only if still refused
+    steps.push(g.key === "local_network" ? request(g) : { do: "openSettings", key: g.key });
+  }
+  // before macOS 11 the Screen Recording Retry clears the entry and restarts the app itself
+  const retryRestart = gaps.find(g => g.fix === "retryRestart");
+  if (retryRestart) steps.push(request(retryRestart));
+  else if (gaps.some(g => g.fix === "relaunch")) steps.push({ do: "relaunch" });
+  return steps;
+}
+
+/// `install_audio_driver` answers with a sentence of their own; `installed` needs none.
+export const SETUP_INSTALL_NOTES: Readonly<Record<string, string>> = {
+  cancelled: "installCancelled",
+  needs_reboot: "installNeedsReboot",
+  failed: "installFailed",
+};
+
+export function setupNoteKey(note: string): string {
+  return `bootstrap.macSetup.note.${note}`;
+}
+
+/// `open` waits for a click; only a click starts a pass, so nothing prompts on its own and a
+/// pass never follows another without the user asking. `skipped` is what "Proceed without" set
+/// aside for this launch. `screenRecordingListed`: Screen Recording was missing at some point
+/// while the gate was up, so a grant that only a relaunch picks up is this gate's to act on.
+export type SetupGate =
+  | { phase: "closed"; skipped: string[] }
+  | {
+      phase: "open";
+      gaps: SetupGap[];
+      skipped: string[];
+      screenRecordingListed: boolean;
+      note: string | null;
+    }
+  | { phase: "running"; gaps: SetupGap[]; skipped: string[]; screenRecordingListed: boolean };
+
+export type SetupEvent =
+  // `start`: the probe at startup; `poll`: the auto-recheck while the dialog is up
+  | { type: "probed"; source: "start" | "poll"; report: SetupGapReport | null }
+  | { type: "click" }
+  | { type: "proceed" }
+  // the pass ran: the re-probe, and the driver install's answer if it ran
+  | { type: "passed"; report: SetupGapReport | null; install: string | null };
+
+export type SetupEffect =
+  | { kind: "none" }
+  | { kind: "runPass"; steps: SetupStep[] }
+  | { kind: "continue" }
+  | { kind: "relaunch" };
+
+export const SETUP_CLOSED: SetupGate = { phase: "closed", skipped: [] };
+
+const SETUP_NONE: SetupEffect = { kind: "none" };
+
+function settleSetup(
+  report: SetupGapReport,
+  skipped: string[],
+  listedBefore: boolean,
+  note: string | null,
+): { state: SetupGate; effect: SetupEffect } {
+  const gaps = report.gaps.filter(g => !(g.optional && skipped.includes(g.key)));
+  const listed = listedBefore || gaps.some(g => g.key === "screen_recording");
+  if (gaps.length === 0) {
+    const effect: SetupEffect =
+      listed && report.screen_recording_relaunch ? { kind: "relaunch" } : { kind: "continue" };
+    return { state: { phase: "closed", skipped }, effect };
+  }
+  return {
+    state: { phase: "open", gaps, skipped, screenRecordingListed: listed, note },
+    effect: SETUP_NONE,
+  };
+}
+
+export function setupGateStep(
+  state: SetupGate,
+  event: SetupEvent,
+): { state: SetupGate; effect: SetupEffect } {
+  const stay = { state, effect: SETUP_NONE };
+  switch (event.type) {
+    case "probed": {
+      if (state.phase === "running") return stay;
+      if (state.phase === "closed") {
+        // a late poll after the gate closed must not start up a second time
+        if (event.source !== "start") return stay;
+        // an unreadable probe, or no such gate on this platform, stops nobody
+        if (!event.report?.supported) return { state, effect: { kind: "continue" } };
+        return settleSetup(event.report, state.skipped, false, null);
+      }
+      if (!event.report?.supported) return stay;
+      return settleSetup(event.report, state.skipped, state.screenRecordingListed, state.note);
+    }
+    case "click":
+      if (state.phase !== "open") return stay;
+      return {
+        state: {
+          phase: "running",
+          gaps: state.gaps,
+          skipped: state.skipped,
+          screenRecordingListed: state.screenRecordingListed,
+        },
+        effect: { kind: "runPass", steps: setupPassSteps(state.gaps) },
+      };
+    case "proceed": {
+      if (state.phase !== "open" || setupProceed(state.gaps) === null) return stay;
+      const skipped = [...state.skipped, ...state.gaps.map(g => g.key)];
+      return { state: { phase: "closed", skipped }, effect: { kind: "continue" } };
+    }
+    case "passed": {
+      if (state.phase !== "running") return stay;
+      const install = event.install ? (SETUP_INSTALL_NOTES[event.install] ?? null) : null;
+      // a lost re-probe keeps what was shown, so the user can try again
+      const report: SetupGapReport = event.report?.supported
+        ? event.report
+        : { supported: true, gaps: state.gaps, screen_recording_relaunch: false, notes: [] };
+      return settleSetup(report, state.skipped, state.screenRecordingListed, install ?? "stillMissing");
+    }
+  }
 }

@@ -1127,6 +1127,7 @@ pub fn run() {
             restart_display_driver,
             admin_repair::probe_admin_gaps,
             admin_repair::run_admin_repair,
+            setup_gate::probe_setup_gaps,
             quit_driver_holder,
             install_audio_driver,
             uninstall_audio_driver,

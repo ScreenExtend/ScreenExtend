@@ -12,7 +12,7 @@ const MIN_MINOR: isize = 15;
 
 /// `NSProcessInfo.operatingSystemVersion` is 10.10+ and link-time safe, so nothing here forks a
 /// process.
-fn os_version() -> (isize, isize, isize) {
+pub(crate) fn os_version() -> (isize, isize, isize) {
     static CACHED: OnceLock<(isize, isize, isize)> = OnceLock::new();
     *CACHED.get_or_init(|| {
         let v = NSProcessInfo::processInfo().operatingSystemVersion();

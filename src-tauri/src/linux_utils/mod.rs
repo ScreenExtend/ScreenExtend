@@ -165,3 +165,14 @@ pub mod admin_repair {
         }
     }
 }
+
+/// The startup setup gate is macOS's: nothing to report here.
+pub mod setup_gate {
+    use crate::macos_policy::SetupGapReport;
+
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn probe_setup_gaps(_app: tauri::AppHandle) -> SetupGapReport {
+        SetupGapReport::default()
+    }
+}
