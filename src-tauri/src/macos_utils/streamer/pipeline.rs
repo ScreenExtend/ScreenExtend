@@ -3325,7 +3325,23 @@ pub fn hidpi_for_scale(percent: u32) -> u32 {
     crate::streamer::display_plan::hidpi_for_percent(percent) as u32
 }
 
-pub fn set_display_topology_extend() -> bool {
+pub fn set_display_topology_extend(_log_rows: bool) -> bool {
+    false
+}
+
+pub fn force_display_topology_extend(_attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    crate::streamer::pipeline::ExtendAttempt::NotNeeded
+}
+
+pub fn apply_display_topology_extend(_attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    crate::streamer::pipeline::ExtendAttempt::NotNeeded
+}
+
+pub fn force_extend_by_saved_topology(_attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    crate::streamer::pipeline::ExtendAttempt::NotNeeded
+}
+
+pub fn saved_topology_extend_due(_nothing_to_do_for: std::time::Duration) -> bool {
     false
 }
 

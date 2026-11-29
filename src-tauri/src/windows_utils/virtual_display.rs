@@ -1349,6 +1349,20 @@ pub struct DisplayPath {
     /// The pair `DisplayConfigSetDeviceInfo` addresses a per-display DPI write by.
     pub adapter_id: (u32, i32),
     pub source_id: u32,
+    /// The target's own identity ([`target_identity`]): the old driver's monitors can come back
+    /// with no device path at all, and a display of ours is then known by its target.
+    pub target_identity: String,
+}
+
+/// What names a display of ours when Windows gives its monitor no device path: its target on our
+/// driver's adapter, which does not move while the monitor exists.
+pub const TARGET_IDENTITY_PREFIX: &str = r"\\?\SCREENEXTEND-TARGET#";
+
+pub fn target_identity(adapter: windows::Win32::Foundation::LUID, id: u32) -> String {
+    format!(
+        "{TARGET_IDENTITY_PREFIX}{:08X}{:08X}#{id}",
+        adapter.HighPart as u32, adapter.LowPart
+    )
 }
 
 /// Every monitor this process created, by device path.
@@ -1447,6 +1461,7 @@ pub fn pick_owned_display(
     let mut matches = paths.iter().filter(|p| {
         if by_path {
             p.device_path == target.device_path
+                || (!p.target_identity.is_empty() && p.target_identity == target.device_path)
         } else {
             !target.device_name.is_empty() && p.gdi_name == target.device_name
         }
@@ -1474,7 +1489,9 @@ pub fn pick_owned_display(
             }
         );
     }
-    if !owned(&hit.device_path) {
+    let hit_owned = (!hit.device_path.is_empty() && owned(&hit.device_path))
+        || (!hit.target_identity.is_empty() && owned(&hit.target_identity));
+    if !hit_owned {
         bail!(
             "{} is {}, which this host did not create; refusing to change its mode or its DPI",
             target.device_name,
@@ -1554,24 +1571,29 @@ pub fn pick_new_identity(
             "more than one display answers to {gdi_name} (a duplicated desktop)"
         ));
     }
-    if hit.device_path.is_empty() {
+    let on_driver = on_driver_adapter(&hit.target_adapter, driver_instances);
+    // the old driver's second monitor can come back with no device path: on our own adapter its
+    // target names it instead, and nowhere else is anything without a path ever claimed
+    let identity = if !hit.device_path.is_empty() {
+        hit.device_path.clone()
+    } else if on_driver && !hit.target_identity.is_empty() {
+        hit.target_identity.clone()
+    } else {
         return Err(format!(
             "Windows could not describe the monitor on {gdi_name}"
         ));
+    };
+    let seen_before = |id: &str| !id.is_empty() && before.iter().any(|b| b == id);
+    if seen_before(&hit.device_path) || seen_before(&hit.target_identity) {
+        return Err(format!("{identity} was already attached before the create"));
     }
-    if before.iter().any(|b| b == &hit.device_path) {
+    if !on_driver {
         return Err(format!(
-            "{} was already attached before the create",
-            hit.device_path
+            "{identity} is on {:?}, not on the ScreenExtend display driver's adapter",
+            hit.target_adapter
         ));
     }
-    if !on_driver_adapter(&hit.target_adapter, driver_instances) {
-        return Err(format!(
-            "{} is on {:?}, not on the ScreenExtend display driver's adapter",
-            hit.device_path, hit.target_adapter
-        ));
-    }
-    Ok(hit.device_path.clone())
+    Ok(identity)
 }
 
 /// Read back the identity of a display that has just attached and record it as ours.
@@ -1591,6 +1613,12 @@ pub fn claim_display_identity(gdi_name: &str, before: &[String]) -> Option<Strin
     };
     match pick_new_identity(&active_display_paths(), gdi_name, before, &instances) {
         Ok(path) => {
+            if path.starts_with(TARGET_IDENTITY_PREFIX) {
+                tprintln!(
+                    "[display] {gdi_name}: Windows gives its monitor no device path; it is ours by \
+                     its target on the driver's adapter ({path})"
+                );
+            }
             let pending = *PENDING_CLAIM.lock_recover();
             remember_owned_path(&path, pending.unwrap_or(UNKNOWN_ID));
             if let Some(id) = PENDING_CLAIM.lock_recover().take() {
@@ -1710,6 +1738,12 @@ fn all_target_device_paths() -> Result<Vec<String>, String> {
             if !device_path.is_empty() && !out.contains(&device_path) {
                 out.push(device_path);
             }
+        }
+        if ours {
+            out.push(target_identity(
+                path.targetInfo.adapterId,
+                path.targetInfo.id,
+            ));
         }
     }
     Ok(out)
@@ -1954,6 +1988,7 @@ pub fn active_display_paths_checked() -> Result<Vec<DisplayPath>, String> {
                 path.sourceInfo.adapterId.HighPart,
             ),
             source_id: path.sourceInfo.id,
+            target_identity: target_identity(path.targetInfo.adapterId, path.targetInfo.id),
         });
     }
     Ok(out)
@@ -2003,7 +2038,8 @@ pub struct TopologyPlan {
 /// Give each of our attached monitors that has no desktop of its own a source of its own, and
 /// touch nothing else.
 ///
-/// Never `SetDisplayConfig(SDC_TOPOLOGY_EXTEND)`: it names no display, so it re-enables every
+/// Not `SetDisplayConfig(SDC_TOPOLOGY_EXTEND)`, which is only the attach poll's last resort
+/// ([`force_extend_topology`]): it names no display, so it re-enables every
 /// monitor the user switched off (one coming up inside the attach window can be mistaken for
 /// the new display) and undoes a duplicate topology the user chose. The two states one of our
 /// monitors can be stuck in are handled on our own rows only:
@@ -2083,6 +2119,78 @@ pub fn plan_parking(rows: &[TopologyRow]) -> Vec<usize> {
         return Vec::new();
     }
     drop
+}
+
+/// Why [`plan_driver_paths`] would not switch row `i` on, or `None` for a row it may use.
+pub fn driver_row_verdict(rows: &[TopologyRow], i: usize) -> Option<&'static str> {
+    let r = &rows[i];
+    if !r.ours {
+        return Some("not on our driver's adapter");
+    }
+    if r.parked {
+        return Some("parked");
+    }
+    if r.active {
+        let sharing = rows
+            .iter()
+            .filter(|o| o.active && o.source == r.source)
+            .count();
+        return Some(if sharing > 1 {
+            "active, cloned"
+        } else {
+            "active"
+        });
+    }
+    if !r.available {
+        return Some("no monitor connected");
+    }
+    if rows.iter().any(|o| o.active && o.target == r.target) {
+        return Some("another path to this target is active");
+    }
+    if (r.source.0, r.source.1) != (r.target.0, r.target.1) {
+        return Some("source on another adapter");
+    }
+    if rows.iter().any(|o| o.active && o.source == r.source) {
+        return Some("source already in use");
+    }
+    None
+}
+
+/// One line per target of ours, so an attach that never gets a desktop says why.
+pub fn describe_driver_rows(rows: &[TopologyRow]) -> Vec<String> {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Target<'a> {
+        active: bool,
+        available: bool,
+        parked: bool,
+        usable: usize,
+        skipped: BTreeMap<&'a str, usize>,
+    }
+    let mut targets: BTreeMap<PathKey, Target> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.ours) {
+        let t = targets.entry(r.target).or_default();
+        t.active |= r.active;
+        t.available |= r.available;
+        t.parked |= r.parked;
+        match driver_row_verdict(rows, i) {
+            None => t.usable += 1,
+            Some(why) => *t.skipped.entry(why).or_default() += 1,
+        }
+    }
+    let mut out = vec![format!(
+        "{} path row(s), {} on our driver's adapter, {} target(s) of ours",
+        rows.len(),
+        rows.iter().filter(|r| r.ours).count(),
+        targets.len()
+    )];
+    for (key, t) in targets {
+        out.push(format!(
+            "target {key:?}: active={} available={} parked={}, {} usable row(s), skipped {:?}",
+            t.active, t.available, t.parked, t.usable, t.skipped
+        ));
+    }
+    out
 }
 
 fn path_key(luid: windows::Win32::Foundation::LUID, id: u32) -> PathKey {
@@ -2997,7 +3105,7 @@ fn park_released_displays(why: &str) -> bool {
 ///
 /// If Windows refuses the exact configuration the display is left as Windows left it, and the
 /// join's attach poll runs out and fails the join cleanly. Returns whether anything was applied.
-pub fn activate_driver_paths() -> bool {
+pub fn activate_driver_paths(log_rows: bool) -> bool {
     use windows::Win32::Devices::Display::QDC_ALL_PATHS;
 
     let instances = match driver_instances() {
@@ -3015,6 +3123,39 @@ pub fn activate_driver_paths() -> bool {
         }
     };
     let rows = live_rows(&snapshot.0, &snapshot.1, &instances);
+    if log_rows {
+        for line in describe_driver_rows(&rows) {
+            tprintln!("[display] attach: {line}");
+        }
+        for (i, r) in rows.iter().enumerate() {
+            if !(r.active || (r.ours && r.available)) {
+                continue;
+            }
+            let p = &snapshot.0[i];
+            let device_path = target_name(p.targetInfo.adapterId, p.targetInfo.id)
+                .map(|(_, path)| path)
+                .unwrap_or_default();
+            tprintln!(
+                "[display] attach:   row {i}: source {:?} target {:?} active={} available={} \
+                 ours={} path={device_path:?}",
+                r.source,
+                r.target,
+                r.active,
+                r.available,
+                r.ours
+            );
+        }
+        if !rows.iter().any(|r| r.ours) {
+            let mut adapters = AdapterNames::default();
+            let mut seen = std::collections::BTreeSet::new();
+            for p in &snapshot.0 {
+                seen.insert(adapters.get(p.targetInfo.adapterId));
+            }
+            tprintln!(
+                "[display] attach: driver instances {instances:?}; target adapters seen {seen:?}"
+            );
+        }
+    }
     let Some(plan) = plan_driver_paths(&rows) else {
         return false;
     };
@@ -3031,6 +3172,270 @@ pub fn activate_driver_paths() -> bool {
         "activating the ScreenExtend display's path",
         &announce,
     )
+}
+
+/// A monitor of ours is connected and has no desktop of its own: no active path at all, or
+/// active but sharing its source with another display (Windows cloned it onto one of the
+/// user's screens, which a saved Duplicate does and which leaves it no `\.\DISPLAYn`). The
+/// states only an extend brings back when the targeted write could not.
+pub fn has_inactive_driver_target(rows: &[TopologyRow]) -> bool {
+    let shared = |r: &TopologyRow| {
+        rows.iter()
+            .filter(|o| o.active && o.source == r.source)
+            .count()
+            > 1
+    };
+    rows.iter().any(|r| {
+        if !(r.ours && !r.parked) {
+            return false;
+        }
+        let active = rows.iter().find(|o| o.active && o.target == r.target);
+        match active {
+            Some(a) => shared(a),
+            None => r.available,
+        }
+    })
+}
+
+/// `DISPLAYCONFIG_TOPOLOGY_EXTEND`.
+const TOPOLOGY_EXTEND_ID: u32 = 4;
+
+/// Whether the attach poll should extend on Windows' saved choice alone, without recognising
+/// any row as ours: the saved topology is known and is not Extend (Duplicate, PC screen only,
+/// Second screen only), and the row-based check has found nothing to do for `after`. The caller
+/// asks only while our display has no `\\.\DISPLAYn` of its own. An old driver can leave our
+/// cloned row with no device path, and the monitor can connect later than the rows were read.
+pub fn saved_topology_extend_due(
+    saved: Option<u32>,
+    nothing_to_do_for: Duration,
+    after: Duration,
+) -> bool {
+    saved.is_some_and(|id| id != TOPOLOGY_EXTEND_ID) && nothing_to_do_for >= after
+}
+
+/// The topology id Windows has saved for the attached set (`QDC_DATABASE_CURRENT`).
+pub fn saved_topology_id() -> Option<u32> {
+    use windows::Win32::Devices::Display::{
+        GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TOPOLOGY_ID, QDC_DATABASE_CURRENT,
+    };
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    let (mut np, mut nm) = (0u32, 0u32);
+    if unsafe { GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut np, &mut nm) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+    let mut topology = DISPLAYCONFIG_TOPOLOGY_ID::default();
+    let rc = unsafe {
+        QueryDisplayConfig(
+            QDC_DATABASE_CURRENT,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            Some(&mut topology),
+        )
+    };
+    (rc == ERROR_SUCCESS).then_some(topology.0 as u32)
+}
+
+/// The attach poll's extend on Windows' saved choice alone (see [`saved_topology_extend_due`]).
+pub fn force_extend_by_saved_topology(attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    use crate::streamer::pipeline::ExtendAttempt;
+    let log = log_extend_attempt(attempt);
+    let label = format!("saved-topology extend attempt {attempt}");
+    let saved = saved_topology_id();
+    let seen = format!("saved topology id {saved:?}, our display has none of its own yet");
+    if !saved.is_some_and(|id| id != TOPOLOGY_EXTEND_ID) {
+        if log {
+            tprintln!("[display] {label}: {seen}; nothing to do");
+        }
+        return ExtendAttempt::NotNeeded;
+    }
+    apply_extend_guarded(log, &label, &seen)
+}
+
+/// Whether an adapter's device-interface path is our driver's, for a row whose monitor has no
+/// device path to recognise it by.
+pub fn is_driver_adapter(adapter_path: &str) -> bool {
+    driver_instances().is_ok_and(|ids| on_driver_adapter(adapter_path, &ids))
+}
+
+/// Targets of ours with no desktop of their own: `(connected with no active path, cloned onto
+/// another display's source)`. What each extend attempt says it saw.
+pub fn driver_targets_without_desktop(rows: &[TopologyRow]) -> (usize, usize) {
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut inactive, mut cloned) = (0, 0);
+    for r in rows.iter().filter(|r| r.ours && !r.parked) {
+        if !seen.insert(r.target) {
+            continue;
+        }
+        match rows.iter().find(|o| o.active && o.target == r.target) {
+            Some(a)
+                if rows
+                    .iter()
+                    .filter(|o| o.active && o.source == a.source)
+                    .count()
+                    > 1 =>
+            {
+                cloned += 1
+            }
+            Some(_) => {}
+            None if rows.iter().any(|o| o.target == r.target && o.available) => inactive += 1,
+            None => {}
+        }
+    }
+    (inactive, cloned)
+}
+
+/// The user's displays as `(device path, width, height, refresh)`, to say whether a topology
+/// write moved any of their modes.
+fn their_modes() -> Vec<(String, u32, u32, u32)> {
+    active_display_paths()
+        .into_iter()
+        .filter(|p| !is_owned_path(&p.device_path) && !p.device_path.contains("#CHY0000#"))
+        .filter_map(|p| {
+            let (w, h, hz) = current_display_mode(&p.gdi_name)?;
+            Some((p.device_path, w, h, hz))
+        })
+        .collect()
+}
+
+/// The last resort when [`activate_driver_paths`] cannot bring our monitor up: Windows applies
+/// its own extend topology for the attached set.
+///
+/// Needed when the topology Windows saved for this set of monitors (PC screen only, or a
+/// duplicate it could not keep) leaves ours inactive in a way no targeted path write
+/// undoes. It may switch on a monitor the user had switched off, which is why it runs only
+/// after the targeted write has had its chance. It names no mode, and the user's displays are
+/// read before and after so a change is in the log.
+/// The extend attempts logged one by one; after these, one line a second.
+const EXTEND_ATTEMPTS_LOGGED: u32 = 10;
+static EXTEND_SUMMARY_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether this extend attempt gets a log line: each of the first few, then one a second.
+fn log_extend_attempt(attempt: u32) -> bool {
+    if attempt <= EXTEND_ATTEMPTS_LOGGED {
+        return true;
+    }
+    let mut at = EXTEND_SUMMARY_AT.lock_recover();
+    let due = at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+    if due {
+        *at = Some(Instant::now());
+    }
+    due
+}
+
+pub fn force_extend_topology(attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    use crate::streamer::pipeline::ExtendAttempt;
+    if attempt == 1 {
+        *EXTEND_SUMMARY_AT.lock_recover() = None;
+    }
+    let log = log_extend_attempt(attempt);
+    let label = if attempt > EXTEND_ATTEMPTS_LOGGED {
+        format!("extend attempt {attempt} (one line a second from here)")
+    } else {
+        format!("extend attempt {attempt}")
+    };
+    use windows::Win32::Devices::Display::QDC_ALL_PATHS;
+
+    let instances = match driver_instances() {
+        Ok(ids) => ids,
+        Err(e) => {
+            if log {
+                teprintln!("[display] {label}: not extending: {e}");
+            }
+            return ExtendAttempt::Refused;
+        }
+    };
+    let snapshot = match query_display_config(QDC_ALL_PATHS) {
+        Ok(config) => config,
+        Err(e) => {
+            if log {
+                teprintln!("[display] {label}: not extending: {e}");
+            }
+            return ExtendAttempt::Refused;
+        }
+    };
+    let rows = live_rows(&snapshot.0, &snapshot.1, &instances);
+    let (inactive, cloned) = driver_targets_without_desktop(&rows);
+    let seen = format!("{inactive} of ours connected with no desktop, {cloned} cloned");
+    if !has_inactive_driver_target(&rows) {
+        if log {
+            tprintln!("[display] {label}: {seen}; nothing to do");
+        }
+        return ExtendAttempt::NotNeeded;
+    }
+    apply_extend_guarded(log, &label, &seen)
+}
+
+/// One of the attach wait's unconditional Extend calls, logged like the others.
+pub fn apply_extend(attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    if attempt == 1 {
+        *EXTEND_SUMMARY_AT.lock_recover() = None;
+    }
+    let log = log_extend_attempt(attempt);
+    let label = if attempt > EXTEND_ATTEMPTS_LOGGED {
+        format!("Extend call {attempt} (one line a second from here)")
+    } else {
+        format!("Extend call {attempt}")
+    };
+    apply_extend_guarded(
+        log,
+        &label,
+        &format!("saved topology id {:?}", saved_topology_id()),
+    )
+}
+
+/// `SetDisplayConfig(SDC_APPLY | SDC_TOPOLOGY_EXTEND)` with the user's displays read before and
+/// after: a refresh change is logged, a resolution change is a warning and ends the attempts.
+fn apply_extend_guarded(
+    log: bool,
+    label: &str,
+    seen: &str,
+) -> crate::streamer::pipeline::ExtendAttempt {
+    use crate::streamer::pipeline::ExtendAttempt;
+    use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND};
+
+    let before = their_modes();
+    let rc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if rc != windows::Win32::Foundation::ERROR_SUCCESS.0 as i32 {
+        if log {
+            teprintln!(
+                "[display] {label}: {seen}; SetDisplayConfig(SDC_TOPOLOGY_EXTEND) refused: {rc}"
+            );
+        }
+        return ExtendAttempt::Refused;
+    }
+    if log {
+        tprintln!("[display] {label}: {seen}; Windows applied SDC_TOPOLOGY_EXTEND");
+    }
+    let after = their_modes();
+    let mut changed = false;
+    for (path, w, h, hz) in &before {
+        match after.iter().find(|a| &a.0 == path) {
+            Some((_, w2, h2, hz2)) if (w2, h2) != (w, h) => {
+                changed = true;
+                teprintln!(
+                    "[display] WARNING: extending changed {path} from {w}x{h}@{hz} to \
+                     {w2}x{h2}@{hz2}; no further extend attempts for this join"
+                )
+            }
+            Some((_, _, _, hz2)) if hz2 != hz => tprintln!(
+                "[display] {path} now runs at {hz2} Hz (was {hz}); its resolution is unchanged"
+            ),
+            Some(_) => {}
+            None => teprintln!("[display] WARNING: {path} is no longer active after extending"),
+        }
+    }
+    if changed {
+        ExtendAttempt::ChangedTheirs
+    } else {
+        ExtendAttempt::Applied
+    }
 }
 
 /// Say what the user's own topology is at startup, and change none of it: a monitor the user
@@ -4467,7 +4872,78 @@ mod test {
             target_adapter: adapter.to_string(),
             adapter_id: (0x1234, 0),
             source_id: source,
+            target_identity: String::new(),
         }
+    }
+
+    /// The second join on the old driver: monitor 0 is ours with a device path, monitor 1 comes
+    /// back with none. It is claimed by its target on our adapter, a write later finds it by that
+    /// identity whether or not Windows has described it since, and a monitor with no path that
+    /// is not on our adapter is still never claimed.
+    #[test]
+    fn a_display_with_no_device_path_is_ours_by_its_target() {
+        let idd = r"\\?\ROOT#DISPLAY#0000#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+        let gpu =
+            r"\\?\PCI#VEN_8086&DEV_5917#3&11583659&0&10#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}";
+        let panel = DisplayPath {
+            target_identity: r"\\?\SCREENEXTEND-TARGET#0000000000011BCB#4352".into(),
+            ..path(
+                r"\\.\DISPLAY1",
+                "",
+                r"\\?\DISPLAY#AUO10ED#4&31323a6c&0&UID265988",
+                gpu,
+                0,
+            )
+        };
+        let first = DisplayPath {
+            target_identity: r"\\?\SCREENEXTEND-TARGET#000000000166FC55#256".into(),
+            ..path(
+                r"\\.\DISPLAY8",
+                "",
+                r"\\?\DISPLAY#CHY0000#1&33320f0&1&UID256",
+                idd,
+                0,
+            )
+        };
+        let second = DisplayPath {
+            target_identity: r"\\?\SCREENEXTEND-TARGET#000000000166FC55#257".into(),
+            ..path(r"\\.\DISPLAY9", "", "", idd, 1)
+        };
+        // what the snapshot before the second create held: the panel and the first display
+        let before = vec![
+            panel.device_path.clone(),
+            first.device_path.clone(),
+            first.target_identity.clone(),
+        ];
+        let paths = vec![panel.clone(), first.clone(), second.clone()];
+        let claimed = pick_new_identity(&paths, r"\\.\DISPLAY9", &before, &driver())
+            .expect("the second display is ours by its target");
+        assert_eq!(claimed, second.target_identity);
+        // the first display is still refused as new
+        assert!(pick_new_identity(&paths, r"\\.\DISPLAY8", &before, &driver()).is_err());
+        // a monitor with no path on somebody else's adapter is never claimed
+        let stranger = DisplayPath {
+            target_identity: r"\\?\SCREENEXTEND-TARGET#0000000000011BCB#4353".into(),
+            ..path(r"\\.\DISPLAY10", "", "", gpu, 1)
+        };
+        assert!(pick_new_identity(&[stranger], r"\\.\DISPLAY10", &before, &driver()).is_err());
+
+        // a later write finds it by that identity, path or no path, under whatever name it has
+        let owned = |p: &str| p == claimed || p == first.device_path;
+        let target = DisplayTarget {
+            device_path: claimed.clone(),
+            device_name: r"\\.\DISPLAY9".into(),
+        };
+        let found = pick_owned_display(&paths, &target, &owned, &on_driver).expect("found");
+        assert_eq!(found.gdi_name, r"\\.\DISPLAY9");
+        let described_and_moved = DisplayPath {
+            gdi_name: r"\\.\DISPLAY10".into(),
+            device_path: r"\\?\DISPLAY#CHY0000#1&33320f0&1&UID257".into(),
+            ..second.clone()
+        };
+        let later = vec![panel, first.clone(), described_and_moved];
+        let found = pick_owned_display(&later, &target, &owned, &on_driver).expect("found");
+        assert_eq!(found.gdi_name, r"\\.\DISPLAY10");
     }
 
     /// The driver's pipe dies under a running host (its `WUDFHost.exe` restarted) and a new
@@ -4854,6 +5330,179 @@ mod test {
         let mut primary = rows.clone();
         primary[3].primary = true;
         assert!(plan_parking(&primary).is_empty());
+    }
+
+    /// `QDC_ALL_PATHS` under a saved "PC screen only": the panel is the one active path, and our
+    /// driver lists 16 sources for each of its 16 targets, of which only the new monitor's is
+    /// connected. Rows are in the order Windows gives them (target-major).
+    fn internal_topology_rows() -> Vec<TopologyRow> {
+        let mut rows = vec![
+            row(0, 100, true, true, false),
+            row(1, 100, false, true, false),
+        ];
+        for target in 256..272u32 {
+            for source in 0..16u32 {
+                rows.push(row(source, target, false, target == 256, true));
+            }
+        }
+        rows
+    }
+
+    /// After the user picked PC screen only, our new monitor is connected and has no path: the
+    /// plan switches exactly one of its rows on, through a source of our own, and names no row
+    /// of the user's.
+    #[test]
+    fn an_inactive_display_under_pc_screen_only_is_activated() {
+        let rows = internal_topology_rows();
+        let plan = plan_driver_paths(&rows).expect("our connected monitor needs a desktop");
+        assert!(plan.deactivate.is_empty());
+        assert_eq!(plan.activate.len(), 1);
+        let picked = rows[plan.activate[0]];
+        assert!(picked.ours && picked.available && !picked.active);
+        assert_eq!(picked.target, (1, 0, 256));
+        assert!(has_inactive_driver_target(&rows));
+        assert_eq!(driver_row_verdict(&rows, plan.activate[0]), None);
+    }
+
+    /// The same under Duplicate: the panel and our monitor share one source of ours. Ours moves
+    /// to a free source of its own; the panel is not touched.
+    #[test]
+    fn a_display_cloned_under_duplicate_gets_its_own_source() {
+        let mut rows = vec![row(0, 100, true, true, false)];
+        rows.push(TopologyRow {
+            source: (2, 0, 0),
+            target: (1, 0, 256),
+            active: true,
+            available: true,
+            ours: true,
+            parked: false,
+            primary: false,
+        });
+        rows[0].source = (2, 0, 0);
+        for source in 0..4u32 {
+            rows.push(row(source, 256, false, true, true));
+        }
+        let plan = plan_driver_paths(&rows).expect("a cloned display of ours moves");
+        assert_eq!(plan.deactivate, vec![1]);
+        assert_eq!(plan.activate.len(), 1);
+        assert!(rows[plan.activate[0]].ours);
+        assert_eq!(driver_row_verdict(&rows, 1), Some("active, cloned"));
+        // cloned onto a display of the user's it has no desktop of its own, so an extend is
+        // still wanted if the targeted move cannot be made
+        assert!(has_inactive_driver_target(&rows));
+        assert_eq!(driver_targets_without_desktop(&rows), (0, 1));
+    }
+
+    /// The extend decided on Windows' saved choice alone: only a saved topology that is not
+    /// Extend, and only once the row-based check has found nothing for the whole delay.
+    #[test]
+    fn a_saved_topology_other_than_extend_is_extended_after_the_delay() {
+        let after = Duration::from_secs(2);
+        let long = Duration::from_millis(2100);
+        // Duplicate, PC screen only, Second screen only
+        for id in [2, 1, 8] {
+            assert!(saved_topology_extend_due(Some(id), long, after), "{id}");
+            assert!(!saved_topology_extend_due(
+                Some(id),
+                Duration::from_millis(1900),
+                after
+            ));
+        }
+        // already Extend, or unreadable: nothing to do however long it has been
+        assert!(!saved_topology_extend_due(
+            Some(TOPOLOGY_EXTEND_ID),
+            long,
+            after
+        ));
+        assert!(!saved_topology_extend_due(None, long, after));
+        assert!(!saved_topology_extend_due(Some(2), Duration::ZERO, after));
+    }
+
+    /// Three attempts a second for up to 20 s must not flood the log: each of the first ten is a
+    /// line, then one a second.
+    #[test]
+    fn extend_attempts_past_the_tenth_log_once_a_second() {
+        *EXTEND_SUMMARY_AT.lock_recover() = None;
+        assert!((1..=EXTEND_ATTEMPTS_LOGGED).all(log_extend_attempt));
+        assert!(log_extend_attempt(EXTEND_ATTEMPTS_LOGGED + 1));
+        assert!(!log_extend_attempt(EXTEND_ATTEMPTS_LOGGED + 2));
+        assert!(!log_extend_attempt(EXTEND_ATTEMPTS_LOGGED + 3));
+        *EXTEND_SUMMARY_AT.lock_recover() = Some(Instant::now() - Duration::from_secs(2));
+        assert!(log_extend_attempt(EXTEND_ATTEMPTS_LOGGED + 4));
+    }
+
+    /// What every extend attempt reports, and when the attach poll stops asking: each target
+    /// counted once however many source rows Windows lists for it.
+    #[test]
+    fn each_extend_attempt_counts_the_displays_still_without_a_desktop() {
+        // PC screen only: one of ours connected, fifteen not
+        let rows = internal_topology_rows();
+        assert_eq!(driver_targets_without_desktop(&rows), (1, 0));
+        // the extend took: ours has a source of its own, nothing is left to ask for
+        let mut extended = rows.clone();
+        let ours = extended
+            .iter()
+            .position(|r| r.target == (1, 0, 256) && r.source == (1, 0, 0))
+            .expect("our first row");
+        extended[ours].active = true;
+        assert_eq!(driver_targets_without_desktop(&extended), (0, 0));
+        assert!(!has_inactive_driver_target(&extended));
+        // before Windows connects the monitor at all there is nothing to extend for yet
+        let early: Vec<TopologyRow> = rows
+            .iter()
+            .map(|r| TopologyRow {
+                available: r.available && !r.ours,
+                ..*r
+            })
+            .collect();
+        assert_eq!(driver_targets_without_desktop(&early), (0, 0));
+        assert!(!has_inactive_driver_target(&early));
+        // a parked display is never something to extend for
+        let parked_rows: Vec<TopologyRow> = rows
+            .iter()
+            .map(|r| if r.ours { parked(*r) } else { *r })
+            .collect();
+        assert_eq!(driver_targets_without_desktop(&parked_rows), (0, 0));
+    }
+
+    /// What the attach log says for each reason a row is passed over, and that the extend
+    /// fallback is wanted only while a monitor of ours is connected with no desktop of its own.
+    #[test]
+    fn the_attach_log_names_why_each_row_is_skipped() {
+        let rows = vec![
+            row(0, 100, true, true, false),
+            row(0, 256, true, true, true),
+            row(1, 256, false, true, true),
+            row(0, 257, false, true, true),
+            row(1, 258, false, false, true),
+            parked(row(2, 259, false, true, true)),
+        ];
+        assert_eq!(
+            driver_row_verdict(&rows, 0),
+            Some("not on our driver's adapter")
+        );
+        assert_eq!(driver_row_verdict(&rows, 1), Some("active"));
+        assert_eq!(
+            driver_row_verdict(&rows, 2),
+            Some("another path to this target is active")
+        );
+        assert_eq!(driver_row_verdict(&rows, 3), Some("source already in use"));
+        assert_eq!(driver_row_verdict(&rows, 4), Some("no monitor connected"));
+        assert_eq!(driver_row_verdict(&rows, 5), Some("parked"));
+        let mut foreign = row(3, 260, false, true, true);
+        foreign.source = (9, 0, 3);
+        assert_eq!(
+            driver_row_verdict(&[foreign], 0),
+            Some("source on another adapter")
+        );
+        let lines = describe_driver_rows(&rows);
+        assert_eq!(lines.len(), 1 + 4);
+        assert!(lines[0].starts_with("6 path row(s), 5 on our driver's adapter, 4 target(s)"));
+        // 257 is connected with no active path, so the fallback is still wanted
+        assert!(has_inactive_driver_target(&rows));
+        assert!(!has_inactive_driver_target(&rows[..3]));
+        // nothing of ours at all: nothing to extend for
+        assert!(!has_inactive_driver_target(&rows[..1]));
     }
 
     /// The join's "give our display a desktop" never brings a parked one back.

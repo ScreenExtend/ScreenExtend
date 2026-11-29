@@ -44,6 +44,48 @@ pub(crate) fn show_measurements() {
     ONCE.call_once(|| crate::logbus::set_verbose(true));
 }
 
+/// A report for a test run by hand on someone else's machine: every line is printed and also
+/// appended to `<name>-<unix seconds>.txt` beside the test executable, so the result survives a
+/// console that closes.
+pub(crate) struct DeviceReport {
+    file: Option<std::fs::File>,
+    pub path: Option<std::path::PathBuf>,
+}
+
+impl DeviceReport {
+    pub(crate) fn new(name: &str) -> Self {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join(format!("{name}-{secs}.txt"))));
+        let file = path.as_ref().and_then(|p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+        });
+        let mut report = Self { file, path };
+        match report.path.clone() {
+            Some(p) if report.file.is_some() => report.line(&format!("report: {}", p.display())),
+            _ => report.line("report: could not open a file beside the executable"),
+        }
+        report
+    }
+
+    pub(crate) fn line(&mut self, text: &str) {
+        use std::io::Write;
+        println!("{text}");
+        if let Some(f) = self.file.as_mut() {
+            let _ = writeln!(f, "{text}");
+            let _ = f.flush();
+        }
+    }
+}
+
 /// `p50 / p90 / p95 / p99 / max` of a sample set, in the sample's own unit.
 ///
 /// Nearest-rank on a sorted copy. `scripts/perf-gate.mjs` parses the line the latency harnesses

@@ -54,15 +54,12 @@ fn decode_mode_index(path_flags: u32, raw: u32, modes: usize) -> Option<usize> {
         .filter(|&i| i < modes)
 }
 
-/// Whether this machine accepts the refresh-rate-aware query, asked once.
+/// Whether this machine accepts the refresh-rate-aware query, asked once. Asked of
+/// `QueryDisplayConfig` itself: Windows 10 22H2 sizes the buffers for the flag and then refuses
+/// the query with ERROR_INVALID_PARAMETER.
 fn refresh_rate_aware() -> bool {
     static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PROBED.get_or_init(|| {
-        let (mut np, mut nm) = (0u32, 0u32);
-        let flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE | QDC_VIRTUAL_REFRESH_RATE_AWARE;
-        let rc = unsafe { GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) };
-        rc == ERROR_SUCCESS
-    })
+    *PROBED.get_or_init(|| query(true).is_ok())
 }
 
 struct Ccd {

@@ -136,10 +136,36 @@ impl CloudStatusSink for TauriCloudStatusSink {
 ///
 /// Called by the join's attach poll when its display has not shown up as a new `\\.\DISPLAYn`,
 /// under the name the macOS backend shares. It activates only our own driver's paths and passes
-/// every other display's path through unchanged: never `SDC_TOPOLOGY_EXTEND` on the whole
-/// machine.
-pub fn set_display_topology_extend() -> bool {
-    virtual_display::activate_driver_paths()
+/// every other display's path through unchanged; `SDC_TOPOLOGY_EXTEND` is left to
+/// [`force_display_topology_extend`]. `log_rows` says what the plan saw, once per attach wait.
+pub fn set_display_topology_extend(log_rows: bool) -> bool {
+    virtual_display::activate_driver_paths(log_rows)
+}
+
+/// The attach poll's last resort, asked every third of a second until our display has a desktop
+/// of its own: Windows' own extend topology.
+pub fn force_display_topology_extend(attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    virtual_display::force_extend_topology(attempt)
+}
+
+/// The attach wait's Extend, applied every third of a second whatever the topology looks like.
+pub fn apply_display_topology_extend(attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    virtual_display::apply_extend(attempt)
+}
+
+/// The same, decided on Windows' saved topology alone, for a display whose rows cannot be told
+/// apart yet.
+pub fn force_extend_by_saved_topology(attempt: u32) -> crate::streamer::pipeline::ExtendAttempt {
+    virtual_display::force_extend_by_saved_topology(attempt)
+}
+
+/// Whether Windows' saved topology for the attached set is anything but Extend.
+pub fn saved_topology_extend_due(nothing_to_do_for: std::time::Duration) -> bool {
+    virtual_display::saved_topology_extend_due(
+        virtual_display::saved_topology_id(),
+        nothing_to_do_for,
+        std::time::Duration::from_secs(2),
+    )
 }
 
 /// Check the driver's leak every ten minutes for as long as the host runs, saying so in the log

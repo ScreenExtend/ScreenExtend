@@ -117,8 +117,12 @@ where
     Ok(sanitize_device_name(&raw))
 }
 
-const DISPLAY_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const TOPOLOGY_NUDGE_AFTER: std::time::Duration = std::time::Duration::from_millis(600);
+/// How long a join waits for its display to show up as its own `\\.\DISPLAYn`. A slow machine
+/// connects the monitor seconds after the create, and Windows may first put it on a saved
+/// Duplicate or PC screen only.
+const DISPLAY_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often Extend is applied while the join waits.
+const EXTEND_EVERY: std::time::Duration = std::time::Duration::from_millis(333);
 const LEAVE_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
 static DISPLAY_CORRELATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -2650,10 +2654,11 @@ async fn start_session(
 }
 
 /// How long a join waits for its create-and-attach once it holds `DISPLAY_CORRELATION_LOCK`: the
-/// driver's own 5 s reply timeout for the create, `DISPLAY_ATTACH_TIMEOUT` for the attach, and the
-/// snapshots and the claim (single display queries) with room to spare. The work itself is never
-/// cut short; see [`create_display_correlated`].
-const DISPLAY_LOCKED_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+/// driver's own 5 s reply timeout for the create, `DISPLAY_ATTACH_TIMEOUT` for the attach while
+/// the extend fallback keeps trying, and the snapshots and the claim (single display
+/// queries) with room to spare. The work itself is never cut short; see
+/// [`create_display_correlated`].
+const DISPLAY_LOCKED_BOUND: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// What the end of an attempt does with its display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3572,7 +3577,12 @@ async fn create_and_identify(
                 None => {
                     // still inside the correlation lock, so this is the unlocked form
                     remove_display_now(client, display_id).await;
-                    bail!("virtual display {display_id} did not attach within timeout");
+                    bail!(
+                        "virtual display {display_id} did not attach in {} s: Windows never gave \
+                         it a desktop of its own, with Extend applied every {} ms",
+                        DISPLAY_ATTACH_TIMEOUT.as_secs(),
+                        EXTEND_EVERY.as_millis()
+                    );
                 }
             }
 
@@ -3841,28 +3851,55 @@ async fn wait_for_display_settle(target: &session::DisplayTarget, expected: Opti
 }
 
 async fn wait_for_new_monitor(before: &[String]) -> (Option<String>, bool) {
+    // deliberately simple: from the create, Extend every third of a
+    // second until the display is its own `\\.\DISPLAYn`, for up to 30 s
     let start = tokio::time::Instant::now();
     let deadline = start + DISPLAY_ATTACH_TIMEOUT;
     let mut topology_reset = false;
+    let mut attempt = 0u32;
+    let mut next = start;
+    let mut stopped = false;
     loop {
-        // `EnumDisplayDevices` blocks and this loop can run 50 times over the 5 s attach timeout,
-        // so it stays off the tokio workers, which also drive other clients' RTP
+        // `EnumDisplayDevices` blocks, so it stays off the tokio workers, which also drive other
+        // clients' RTP
         let now = tokio::task::spawn_blocking(pipeline::monitor_device_names)
             .await
             .unwrap_or_default();
         if let Some(name) = now.iter().find(|n| !before.contains(n)) {
+            if attempt > 0 {
+                tprintln!(
+                    "[display] attached after {} ms and {attempt} Extend call(s)",
+                    start.elapsed().as_millis()
+                );
+            }
             return (Some(name.clone()), topology_reset);
         }
         if tokio::time::Instant::now() >= deadline {
+            teprintln!(
+                "[display] no display of its own after {} s and {attempt} Extend call(s)",
+                DISPLAY_ATTACH_TIMEOUT.as_secs()
+            );
             return (None, topology_reset);
         }
-        if tokio::time::Instant::now() - start >= TOPOLOGY_NUDGE_AFTER {
-            let applied = tokio::task::spawn_blocking(pipeline::set_display_topology_extend)
-                .await
-                .unwrap_or(false);
-            topology_reset |= applied;
+        if tokio::time::Instant::now() >= next && !stopped {
+            attempt += 1;
+            let n = attempt;
+            let outcome =
+                tokio::task::spawn_blocking(move || pipeline::apply_display_topology_extend(n))
+                    .await
+                    .unwrap_or(pipeline::ExtendAttempt::Refused);
+            match outcome {
+                pipeline::ExtendAttempt::Applied => topology_reset = true,
+                pipeline::ExtendAttempt::NotNeeded | pipeline::ExtendAttempt::Refused => {}
+                // it moved one of the user's resolutions: never again for this join
+                pipeline::ExtendAttempt::ChangedTheirs => {
+                    topology_reset = true;
+                    stopped = true;
+                }
+            }
+            next += EXTEND_EVERY;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
@@ -5839,5 +5876,486 @@ mod created_geometry_tests {
         // Windows registers a mode list and the OS picks from it, so the backend does not know:
         // the default `None` must never let the mode set be skipped
         assert!(!would_skip(&Commanded, 1920, 1080, false));
+    }
+
+    /// One attached display as the topology test compares it.
+    #[cfg(windows)]
+    #[derive(Clone, Debug, PartialEq)]
+    struct SeenDisplay {
+        gdi_name: String,
+        device_path: String,
+        source: ((u32, i32), u32),
+        ours: bool,
+        rect: Option<(i32, i32, u32, u32)>,
+        refresh: Option<u32>,
+    }
+
+    /// The saved topology Windows applies for this set of monitors: extend, clone and so on.
+    #[cfg(windows)]
+    fn saved_topology() -> String {
+        use windows::Win32::Devices::Display::{
+            GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TOPOLOGY_ID, QDC_DATABASE_CURRENT,
+        };
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        let (mut np, mut nm) = (0u32, 0u32);
+        let sized = unsafe { GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut np, &mut nm) };
+        if sized != ERROR_SUCCESS {
+            return format!("unreadable (sizes error {})", sized.0);
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let mut topology = DISPLAYCONFIG_TOPOLOGY_ID::default();
+        let rc = unsafe {
+            QueryDisplayConfig(
+                QDC_DATABASE_CURRENT,
+                &mut np,
+                paths.as_mut_ptr(),
+                &mut nm,
+                modes.as_mut_ptr(),
+                Some(&mut topology),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return format!("unreadable (query error {})", rc.0);
+        }
+        let name = match topology.0 {
+            1 => "INTERNAL (PC screen only)",
+            2 => "CLONE (Duplicate)",
+            4 => "EXTEND",
+            8 => "EXTERNAL (second screen only)",
+            _ => "other",
+        };
+        format!("{name} ({})", topology.0)
+    }
+
+    /// Position and size from the GDI view of a `\\.\DISPLAYn`.
+    #[cfg(windows)]
+    fn gdi_rect(gdi_name: &str) -> Option<(i32, i32, u32, u32)> {
+        use windows::core::HSTRING;
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        };
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsW(&HSTRING::from(gdi_name), ENUM_CURRENT_SETTINGS, &mut dm)
+        };
+        if !ok.as_bool() {
+            return None;
+        }
+        let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        Some((pos.x, pos.y, dm.dmPelsWidth, dm.dmPelsHeight))
+    }
+
+    #[cfg(windows)]
+    fn seen_displays() -> Vec<SeenDisplay> {
+        use crate::windows_utils::virtual_display as vd;
+        let mut out: Vec<SeenDisplay> = vd::active_display_paths()
+            .into_iter()
+            .map(|p| SeenDisplay {
+                // a cloned row of the old driver can come back with no device path at all
+                ours: vd::is_owned_path(&p.device_path)
+                    || p.device_path.to_ascii_uppercase().contains("#CHY0000#")
+                    || vd::is_driver_adapter(&p.target_adapter),
+                rect: gdi_rect(&p.gdi_name),
+                refresh: vd::current_display_mode(&p.gdi_name).map(|(_, _, hz)| hz),
+                source: (p.adapter_id, p.source_id),
+                gdi_name: p.gdi_name,
+                device_path: p.device_path,
+            })
+            .collect();
+        out.sort_by(|a, b| a.device_path.cmp(&b.device_path));
+        out
+    }
+
+    #[cfg(windows)]
+    fn report_displays(r: &mut crate::test_support::DeviceReport, when: &str) -> Vec<SeenDisplay> {
+        let seen = seen_displays();
+        r.line(&format!(
+            "[{when}] saved topology: {}; {} active display path(s)",
+            saved_topology(),
+            seen.len()
+        ));
+        for d in &seen {
+            let shared = seen.iter().filter(|o| o.source == d.source).count();
+            r.line(&format!(
+                "[{when}]   {} ours={} rect={:?} refresh={:?} source={:?}{} path={}",
+                d.gdi_name,
+                d.ours,
+                d.rect,
+                d.refresh,
+                d.source,
+                if shared > 1 {
+                    format!(" CLONED with {} other(s)", shared - 1)
+                } else {
+                    String::new()
+                },
+                d.device_path
+            ));
+        }
+        seen
+    }
+
+    /// Run by hand with Windows set to Duplicate: creates one display through the join's own
+    /// create-and-attach (`create_display_correlated`, which nudges the topology when the new
+    /// monitor does not show up as a desktop of its own), then checks it got one, that nothing
+    /// of the user's moved, and that removing it puts everything back.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates a ScreenExtend virtual display on this machine and lets the join's topology step run"]
+    fn device_extend_topology_like_screenextend() {
+        crate::test_support::show_measurements();
+        let mut r = crate::test_support::DeviceReport::new("extend-topology-test");
+        let client =
+            match crate::windows_utils::virtual_display::WindowsVirtualDisplay::new_shared_reported(
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    r.line(&format!(
+                        "FAILED: the ScreenExtend display driver is not usable: {e}"
+                    ));
+                    panic!("no display driver");
+                }
+            };
+        crate::windows_utils::virtual_display::log_display_inventory("before the test");
+        let before = report_displays(&mut r, "before");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let (w, h, hz) = (1920u32, 1080u32, 60u32);
+        r.line("");
+        r.line(&format!(
+            "creating one display {w}x{h}@{hz} the way a join does (attach wait {} s, Extend \
+             every {} ms)",
+            DISPLAY_ATTACH_TIMEOUT.as_secs(),
+            EXTEND_EVERY.as_millis()
+        ));
+        let t0 = std::time::Instant::now();
+        let made = rt.block_on(create_display_correlated(
+            client.clone(),
+            "ScreenExtend - topology test".into(),
+            (w, h, hz),
+            dpr_mode_ladder(w, h),
+            None,
+            DISPLAY_LOCKED_BOUND,
+            pipeline::claim_display_identity,
+        ));
+        let (display_id, gdi_name, device_path, topology_nudged) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                r.line(&format!(
+                    "FAILED after {} ms: the join's create-and-attach gave up: {e:#}",
+                    t0.elapsed().as_millis()
+                ));
+                report_displays(&mut r, "after the failed create");
+                panic!("the display never got a desktop of its own");
+            }
+        };
+        r.line(&format!(
+            "attached as {gdi_name} after {} ms (id {display_id}); the topology step {}",
+            t0.elapsed().as_millis(),
+            if topology_nudged {
+                "ran and changed the topology"
+            } else {
+                "was not needed"
+            }
+        ));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let after = report_displays(&mut r, "after attach");
+
+        let mut problems: Vec<String> = Vec::new();
+        match after
+            .iter()
+            .find(|d| d.device_path.eq_ignore_ascii_case(&device_path))
+        {
+            Some(ours) => {
+                let shared = after.iter().filter(|o| o.source == ours.source).count();
+                if shared > 1 {
+                    problems.push("our display is still cloned with another display".into());
+                } else {
+                    r.line(&format!(
+                        "our display has a desktop of its own at {:?}",
+                        ours.rect
+                    ));
+                }
+            }
+            None => problems.push("our display is not among the active paths".into()),
+        }
+        for b in before.iter().filter(|b| !b.ours) {
+            match after.iter().find(|a| a.device_path == b.device_path) {
+                Some(a) if a.rect == b.rect => {
+                    // some panels drop their refresh rate while a second display is attached
+                    // and get it back when it goes; checked again after removal
+                    if a.refresh != b.refresh {
+                        r.line(&format!(
+                            "note: {} runs at {:?} Hz while our display is attached (was {:?})",
+                            b.gdi_name, a.refresh, b.refresh
+                        ));
+                    }
+                }
+                Some(a) => problems.push(format!(
+                    "{} moved or resized: {:?} -> {:?}",
+                    b.gdi_name, b.rect, a.rect
+                )),
+                None => problems.push(format!("{} is no longer active", b.gdi_name)),
+            }
+        }
+
+        r.line("");
+        r.line("holding it for 10 s");
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        report_displays(&mut r, "10 s later");
+
+        r.line("");
+        r.line("removing it the way a leaving device does");
+        rt.block_on(remove_display_async(&client, display_id));
+        pipeline::forget_display_identity(display_id, &device_path);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let end = report_displays(&mut r, "after removal");
+        for b in before.iter().filter(|b| !b.ours) {
+            match end.iter().find(|e| e.device_path == b.device_path) {
+                Some(e) if e.rect == b.rect && e.refresh == b.refresh => {}
+                Some(e) => problems.push(format!(
+                    "after removal {} is {:?}@{:?}, was {:?}@{:?}",
+                    b.gdi_name, e.rect, e.refresh, b.rect, b.refresh
+                )),
+                None => problems.push(format!("after removal {} is not active", b.gdi_name)),
+            }
+        }
+
+        r.line("");
+        if problems.is_empty() {
+            r.line("RESULT: WORKS. The display got a desktop of its own and nothing else moved.");
+        } else {
+            r.line("RESULT: FAILED");
+            for p in &problems {
+                r.line(&format!("  - {p}"));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "see the report beside the test executable"
+        );
+    }
+
+    /// Read-only: the saved topology and every active display, for a script to call between
+    /// other steps.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reports this machine's displays; run by hand"]
+    fn device_snapshot_displays() {
+        let mut r = crate::test_support::DeviceReport::new("display-snapshot");
+        report_displays(&mut r, "now");
+    }
+
+    /// Gives a one-screen machine a second screen the way a join does, so the user can pick
+    /// Duplicate with Win+P, waits until Windows reports Duplicate (or Enter is pressed, or 10
+    /// minutes pass), then removes it the way a leaving device does. Windows remembers the
+    /// choice for this set of screens, so the next ScreenExtend display meets Duplicate.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates a ScreenExtend virtual display on this machine and waits for the user"]
+    fn device_hold_display_for_duplicate() {
+        crate::test_support::show_measurements();
+        let mut r = crate::test_support::DeviceReport::new("hold-for-duplicate");
+        let client =
+            match crate::windows_utils::virtual_display::WindowsVirtualDisplay::new_shared_reported(
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    r.line(&format!(
+                        "FAILED: the ScreenExtend display driver is not usable: {e}"
+                    ));
+                    panic!("no display driver");
+                }
+            };
+        report_displays(&mut r, "before");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (w, h, hz) = (1920u32, 1080u32, 60u32);
+        let made = rt.block_on(create_display_correlated(
+            client.clone(),
+            "ScreenExtend - second screen".into(),
+            (w, h, hz),
+            dpr_mode_ladder(w, h),
+            None,
+            DISPLAY_LOCKED_BOUND,
+            pipeline::claim_display_identity,
+        ));
+        let (display_id, gdi_name, device_path, _) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                r.line(&format!("FAILED: could not add the second screen: {e:#}"));
+                panic!("no second screen");
+            }
+        };
+        r.line(&format!("second screen added as {gdi_name}"));
+        report_displays(&mut r, "with the second screen");
+
+        r.line("");
+        r.line("************************************************************");
+        r.line("  Now press Win+P and choose Duplicate (or PC screen only).");
+        r.line("  This continues by itself once Windows has settled on one,");
+        r.line("  or press Enter here to continue anyway.");
+        r.line("************************************************************");
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_ok() {
+                let _ = tx.send(());
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let mut last = saved_topology();
+        let mut since = std::time::Instant::now();
+        let how = loop {
+            let now = saved_topology();
+            if now != last {
+                r.line(&format!("topology is now {now}"));
+                last = now;
+                since = std::time::Instant::now();
+            }
+            // Windows can show Duplicate for a moment and then drop it, so only a settled
+            // choice counts
+            let chosen = last.starts_with("CLONE") || last.starts_with("INTERNAL");
+            if chosen && since.elapsed() >= std::time::Duration::from_secs(3) {
+                break format!("Windows settled on {last}");
+            }
+            if rx.try_recv().is_ok() {
+                break "Enter was pressed".to_string();
+            }
+            if std::time::Instant::now() >= deadline {
+                break "10 minutes passed".to_string();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        r.line(&format!("continuing: {how}"));
+        let settled = saved_topology();
+        let chosen = report_displays(&mut r, "after Win+P");
+
+        rt.block_on(remove_display_async(&client, display_id));
+        pipeline::forget_display_identity(display_id, &device_path);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        report_displays(&mut r, "after removing the second screen");
+        let cloned = chosen
+            .iter()
+            .any(|d| chosen.iter().filter(|o| o.source == d.source).count() > 1);
+        let verdict = if settled.starts_with("CLONE") || cloned {
+            "Duplicate"
+        } else if settled.starts_with("INTERNAL") {
+            "PC screen only"
+        } else {
+            "neither Duplicate nor PC screen only"
+        };
+        r.line(&format!(
+            "RESULT: {verdict} was in effect while the second screen was attached ({settled})"
+        ));
+    }
+
+    /// What a user's "PC screen only" leaves behind: Windows saves that topology for this set
+    /// of monitors and every later attach of ours comes up inactive. This puts the machine in
+    /// that state the way Win+P does, then attaches again the way a join does.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates ScreenExtend virtual displays and switches this machine to PC screen only"]
+    fn device_attach_after_pc_screen_only() {
+        use windows::Win32::Devices::Display::{
+            SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_INTERNAL,
+        };
+        crate::test_support::show_measurements();
+        let mut r = crate::test_support::DeviceReport::new("attach-after-pc-screen-only");
+        let client =
+            crate::windows_utils::virtual_display::WindowsVirtualDisplay::new_shared_reported()
+                .expect("the ScreenExtend display driver is not usable");
+        let before = seen_displays();
+        report_displays(&mut r, "before");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (w, h, hz) = (1920u32, 1080u32, 60u32);
+        let attach = |label: &str| {
+            rt.block_on(create_display_correlated(
+                client.clone(),
+                label.into(),
+                (w, h, hz),
+                dpr_mode_ladder(w, h),
+                None,
+                DISPLAY_LOCKED_BOUND,
+                pipeline::claim_display_identity,
+            ))
+        };
+        let mut problems = Vec::new();
+        match attach("ScreenExtend - first attach") {
+            Ok((id, gdi, path, _)) => {
+                r.line(&format!("first attach: {gdi}"));
+                let rc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL) };
+                r.line(&format!(
+                    "switched to PC screen only (SetDisplayConfig {rc})"
+                ));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                report_displays(&mut r, "PC screen only");
+                rt.block_on(remove_display_async(&client, id));
+                pipeline::forget_display_identity(id, &path);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => r.line(&format!(
+                "first attach failed ({e:#}); the saved topology is probably already PC screen only"
+            )),
+        }
+        report_displays(&mut r, "between");
+        let started = std::time::Instant::now();
+        match attach("ScreenExtend - attach after PC screen only") {
+            Ok((id, gdi, path, _)) => {
+                r.line(&format!(
+                    "second attach: {gdi} after {} ms",
+                    started.elapsed().as_millis()
+                ));
+                let now = report_displays(&mut r, "attached again");
+                match now.iter().find(|d| d.gdi_name == gdi) {
+                    Some(d) if now.iter().filter(|o| o.source == d.source).count() > 1 => {
+                        problems.push("our display came up cloned".to_string())
+                    }
+                    Some(_) => {}
+                    None => problems.push("our display is not active".to_string()),
+                }
+                rt.block_on(remove_display_async(&client, id));
+                pipeline::forget_display_identity(id, &path);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => problems.push(format!("second attach failed: {e:#}")),
+        }
+        let after = seen_displays();
+        report_displays(&mut r, "after");
+        for b in before.iter().filter(|d| !d.ours) {
+            match after.iter().find(|a| a.device_path == b.device_path) {
+                Some(a) if a.rect.map(|x| (x.2, x.3)) != b.rect.map(|x| (x.2, x.3)) => problems
+                    .push(format!(
+                        "{} resolution changed from {:?} to {:?}",
+                        b.gdi_name, b.rect, a.rect
+                    )),
+                Some(_) => {}
+                None => problems.push(format!("{} is no longer active", b.gdi_name)),
+            }
+        }
+        if problems.is_empty() {
+            r.line(
+                "RESULT: WORKS. After PC screen only, a new ScreenExtend display still got a \
+                 desktop of its own.",
+            );
+        } else {
+            r.line("RESULT: FAILED");
+            for p in &problems {
+                r.line(&format!("  - {p}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:?}");
     }
 }

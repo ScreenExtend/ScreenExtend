@@ -571,6 +571,7 @@ fn capture_resolves_the_owned_monitor_not_the_cached_name() {
         .to_string(),
         adapter_id: (1, 0),
         source_id: 0,
+        target_identity: String::new(),
     };
     let on_driver = |p: &DisplayPath| p.target_adapter == "idd";
     let ours = r"\\?\DISPLAY#MTT1337#ours";
@@ -722,6 +723,7 @@ fn capture_name_resolution_retries_then_follows_or_refuses() {
         .to_string(),
         adapter_id: (1, 0),
         source_id: 0,
+        target_identity: String::new(),
     };
     let on_driver = |p: &DisplayPath| p.target_adapter == "idd";
     let ours = r"\\?\DISPLAY#MTT1337#ours";
