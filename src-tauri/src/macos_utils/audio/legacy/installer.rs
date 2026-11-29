@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::{branding, probe};
+use crate::macos_policy::{driver_install_script, driver_uninstall_script};
 use crate::macos_utils::elevate::ElevatedError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,13 +43,10 @@ pub fn install_pkg(pkg_path: &Path) -> InstallOutcome {
             pkg_path.display()
         ));
     }
-    let cmd = format!(
-        "/usr/sbin/installer -pkg \"{}\" -target /",
-        pkg_path.display()
-    );
-    match run_privileged(&cmd) {
-        Ok(()) => {}
-        Err(outcome) => return outcome,
+    // one prompt for everything that needs root: quarantine, installer, coreaudiod bounce
+    let script = driver_install_script(&pkg_path.to_string_lossy());
+    if let Err(outcome) = run_privileged(&script) {
+        return outcome;
     }
 
     if wait_for_device() {
@@ -59,24 +57,17 @@ pub fn install_pkg(pkg_path: &Path) -> InstallOutcome {
     if !probe::driver_bundle_installed() {
         return InstallOutcome::Failed("install ran but the driver bundle is not present".into());
     }
-
-    // The bundle is there but no device appeared: `AudioServerPlugIn`s load only when
-    // `coreaudiod` starts, and the package's postinstall bounce must have failed. Retry it on
-    // the elevation already granted before asking for a reboot.
+    // installed and coreaudiod bounced, still no device: only a reboot is left, and asking for
+    // a second password to bounce it again would not change that
     crate::teprintln!(
-        "[audio] driver installed but no device appeared; restarting coreaudiod and re-checking"
+        "[audio] driver installed but no device appeared after the coreaudiod restart"
     );
-    let restart = "/bin/launchctl kickstart -k system/com.apple.audio.coreaudiod \
-                   || /usr/bin/killall coreaudiod";
-    if run_privileged(restart).is_ok() && wait_for_device() {
-        return InstallOutcome::Installed;
-    }
     InstallOutcome::NeedsReboot
 }
 
 /// Poll for the virtual device to show up, for as long as a `coreaudiod` restart takes.
 fn wait_for_device() -> bool {
-    for _ in 0..10 {
+    for _ in 0..20 {
         probe::invalidate(); // the whole point of this loop is to see the state change
         if probe::driver_healthy() {
             return true;
@@ -92,14 +83,8 @@ pub fn uninstall() -> InstallOutcome {
     // launching a path the user may since have deleted.
     super::routing::uninstall_watchdog_agent();
 
-    let cmd = format!(
-        "/bin/rm -rf \"{}\" ; /bin/launchctl kickstart -k system/com.apple.audio.coreaudiod \
-         || /usr/bin/killall coreaudiod || true",
-        branding::INSTALL_PATH
-    );
-    match run_privileged(&cmd) {
-        Ok(()) => {}
-        Err(outcome) => return outcome,
+    if let Err(outcome) = run_privileged(&driver_uninstall_script(branding::INSTALL_PATH)) {
+        return outcome;
     }
 
     if let Ok(name) = std::ffi::CString::new(branding::SHM_NAME) {

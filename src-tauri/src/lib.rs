@@ -20,6 +20,7 @@ mod display_layout;
 mod envcfg;
 mod exit_reason;
 mod firewall_policy;
+mod macos_policy;
 mod repair_plan;
 mod single_instance;
 mod streamer;

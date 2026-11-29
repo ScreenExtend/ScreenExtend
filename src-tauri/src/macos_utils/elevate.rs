@@ -16,11 +16,7 @@ pub enum ElevatedError {
     Failed(String),
 }
 
-/// Quote `s` as one POSIX shell word. Safe for any string without a NUL: inside single quotes
-/// nothing is special except the closing quote, which is spliced in as `'\''`.
-pub fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+pub use crate::macos_policy::shell_quote;
 
 /// Run `shell_cmd` through `/bin/sh -c` as root, behind one administrator prompt.
 pub fn run_privileged(shell_cmd: &str) -> Result<(), ElevatedError> {

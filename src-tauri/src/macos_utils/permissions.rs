@@ -30,6 +30,10 @@ use objc2_core_foundation::{
     CFDictionary, CFNumber, CFString,
 };
 
+use crate::macos_policy::{
+    plan_tcc_reset, reset_targets, tccutil_refused, tccutil_reset_args, ResetState, TccAnswer,
+    TccService,
+};
 use crate::PermissionStatus;
 
 type CFDictionaryRef = *const c_void;
@@ -998,11 +1002,14 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
         // its own policy: no TCC row, and the prompting call is a send (see `lan_probe_send`)
         return request_local_network(explicit_retry, PromptPermit(()));
     }
+    // not usable: clear every ScreenExtend row and what we remembered, so the request below is
+    // a first request and the user meets macOS's prompt and an off switch
+    let reset = reset_unavailable_permission(key);
+    let silent = silent_state(key);
     if key == KEY_ACCESSIBILITY && !explicit_retry {
         // asked once ever, like Screen Recording: a prompt at every launch (and on every gate
         // reopening) reads as the app nagging. After that only Retry asks again
-        static AX_ASKED_THIS_LAUNCH: AtomicBool = AtomicBool::new(false);
-        if silent_accessibility().state != Silent::Granted
+        if silent.state != Silent::Granted
             && first_requested_ms(key).is_none()
             && !AX_ASKED_THIS_LAUNCH.swap(true, Ordering::Relaxed)
         {
@@ -1028,7 +1035,6 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
         ask_undecidable();
         return silent_screen_recording() == Silent::Granted;
     }
-    let silent = silent_state(key);
     let first = first_requested_ms(key);
     let owns = owns_tcc_identity();
     let decision = prompt_policy(first, explicit_retry, silent.state, owns);
@@ -1043,16 +1049,10 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
         }
         return silent.state == Silent::Granted;
     }
-    if decision.may_reset {
-        if let Some(id) = running_bundle_id() {
-            reset_tcc_row(key, id, silent.source);
-        }
-    } else if explicit_retry && silent.state != Silent::DefinitelyDenied {
+    if decision.may_reset && !reset {
         tprintln!(
-            "[permissions] {key}: Retry without a TCC reset. The silent read is {:?} ({}), \
-             which could be a grant made a moment ago",
-            silent.state,
-            silent.source
+            "[permissions] {key}: Retry on a definite denial with no TCC reset this time (one per \
+             launch, already spent or refused); asking anyway"
         );
     }
     // recorded before the prompt, which blocks: a process that dies with the dialog up has
@@ -1065,31 +1065,192 @@ pub fn prompt_gate(key: &str, explicit_retry: bool) -> bool {
     }
 }
 
-fn reset_tcc_row(key: &'static str, bundle_id: &str, source: &str) {
-    let service = match key {
-        KEY_ACCESSIBILITY => "Accessibility",
-        _ => "ScreenCapture",
-    };
-    tprintln!(
-        "[permissions] {key} reads as definitely denied ({source}) on an explicit Retry; the \
-         row is either switched off or stale, and macOS will not ask over it, so running \
-         `tccutil reset {service} {bundle_id}` before asking again"
-    );
-    match Command::new("/usr/bin/tccutil")
-        .args(["reset", service, bundle_id])
-        .output()
-    {
-        Ok(out) if out.status.success() => match key {
-            KEY_ACCESSIBILITY => RESET_ACCESSIBILITY.store(true, Ordering::Relaxed),
-            _ => RESET_SCREEN_RECORDING.store(true, Ordering::Relaxed),
-        },
-        Ok(out) => teprintln!(
-            "[permissions] tccutil reset {service} exited {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => teprintln!("[permissions] could not run tccutil: {e}"),
+static AX_ASKED_THIS_LAUNCH: AtomicBool = AtomicBool::new(false);
+static RESET_TRIED_SCREEN_RECORDING: AtomicBool = AtomicBool::new(false);
+static RESET_TRIED_ACCESSIBILITY: AtomicBool = AtomicBool::new(false);
+
+fn tcc_service(key: &str) -> Option<TccService> {
+    match key {
+        KEY_SCREEN_RECORDING => Some(TccService::ScreenRecording),
+        KEY_ACCESSIBILITY => Some(TccService::Accessibility),
+        _ => None,
     }
+}
+
+/// Exactly what puts the green check in the permission modal: the `state` that
+/// `probe_permissions` reports.
+fn shows_green_check(key: &str) -> bool {
+    let state = match key {
+        KEY_ACCESSIBILITY => accessibility_status().0,
+        KEY_SCREEN_RECORDING => screen_recording_status().0,
+        _ => return false,
+    };
+    state == STATE_GRANTED
+}
+
+/// When the permission is not usable, resets its TCC rows for every ScreenExtend bundle id and
+/// forgets everything ScreenExtend remembered about asking, at most once per launch. True when
+/// the running app's own row was reset. Raises nothing: `tccutil reset` for a bundle id needs
+/// no elevation, and a refusal is only logged.
+fn reset_unavailable_permission(key: &'static str) -> bool {
+    let Some(service) = tcc_service(key) else {
+        return false;
+    };
+    let tried = match service {
+        TccService::Accessibility => &RESET_TRIED_ACCESSIBILITY,
+        _ => &RESET_TRIED_SCREEN_RECORDING,
+    };
+    let available = shows_green_check(key);
+    if available {
+        return false;
+    }
+    let tcc = tcc_preflight(service);
+    let state = ResetState {
+        available,
+        tcc,
+        owns_identity: owns_tcc_identity(),
+        already_reset_this_launch: tried.load(Ordering::Relaxed),
+    };
+    if !plan_tcc_reset(&state) {
+        if !state.owns_identity {
+            tprintln!(
+                "[permissions] {key}: not available, but this process does not own the app's TCC \
+                 identity, so its rows are left alone"
+            );
+        } else if tcc == Some(TccAnswer::Granted) {
+            tprintln!(
+                "[permissions] {key}: not usable yet but TCC reports it allowed (a relaunch \
+                 should pick it up); not resetting"
+            );
+        }
+        return false;
+    }
+    tried.store(true, Ordering::Relaxed);
+    tprintln!(
+        "[permissions] {key}: not available to this copy (TCC {tcc:?}); resetting every \
+         ScreenExtend {} row and ScreenExtend's own records so the user starts from an off switch",
+        service.tccutil_name()
+    );
+    let reset = run_tcc_reset(service);
+    if reset {
+        forget_permission_state(key);
+    }
+    reset
+}
+
+/// `tccutil reset <service> <id>` for every ScreenExtend bundle id, unelevated. True when the
+/// running app's own row went.
+fn run_tcc_reset(service: TccService) -> bool {
+    let running = running_bundle_id();
+    let mut running_reset = false;
+    for id in reset_targets(running) {
+        let args = tccutil_reset_args(service, id);
+        match Command::new("/usr/bin/tccutil").args(args).output() {
+            Ok(out) if out.status.success() => {
+                tprintln!(
+                    "[permissions] tccutil reset {} {id}: done",
+                    service.tccutil_name()
+                );
+                if Some(id) == running {
+                    running_reset = true;
+                }
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let err = err.trim();
+                if tccutil_refused(err) {
+                    // one prompt at most: no elevated retry for this
+                    teprintln!(
+                        "[permissions] tccutil reset {} {id} was refused ({}): {err}; left as \
+                         it is",
+                        service.tccutil_name(),
+                        out.status
+                    );
+                } else {
+                    // an id this Mac never saw has nothing to reset
+                    tprintln!(
+                        "[permissions] tccutil reset {} {id}: nothing reset ({}): {err}",
+                        service.tccutil_name(),
+                        out.status
+                    );
+                }
+            }
+            Err(e) => teprintln!("[permissions] could not run tccutil: {e}"),
+        }
+    }
+    running_reset
+}
+
+/// After a reset: the next request is a first request again, so it raises the system prompt,
+/// and nothing shown to the user still talks about the earlier one.
+fn forget_permission_state(key: &'static str) {
+    forget_request(key);
+    match key {
+        KEY_ACCESSIBILITY => {
+            *AX_REQUESTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            AX_ASKED_THIS_LAUNCH.store(false, Ordering::Relaxed);
+            RESET_ACCESSIBILITY.store(true, Ordering::Relaxed);
+        }
+        _ => {
+            *SCREEN_REQUESTED_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            ASKED_UNDECIDABLE.store(false, Ordering::Relaxed);
+            TCC_ALERT_SEEN.store(false, Ordering::Relaxed);
+            RESET_SCREEN_RECORDING.store(true, Ordering::Relaxed);
+        }
+    }
+    tprintln!("[permissions] {key}: forgot the earlier request; the next one asks macOS afresh");
+}
+
+/// System Audio Recording (the process tap, 14.2+) has no row in the modal, and the startup
+/// flow makes no request for it: the tap's own prompt comes at the first audio join. A reset
+/// here would move that prompt onto a live stage, so a denied row is only logged, once.
+fn log_system_audio_denied() {
+    if !crate::macos_utils::audio::process_tap::runtime_available() {
+        return;
+    }
+    if tcc_preflight(TccService::SystemAudio) == Some(TccAnswer::Denied) {
+        tprintln!(
+            "[permissions] system audio: TCC reports this copy denied, so the process tap will              record silence. Not reset: nothing before the stream asks for it, and a reset would              put its prompt over a live session. Turn ScreenExtend on under Privacy & Security ->              System Audio Recording"
+        );
+    }
+}
+
+type TccPreflightFn = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
+
+/// `TCCAccessPreflight` from the private TCC framework, loaded at runtime (never linked). It
+/// reads without prompting: 0 allowed, 1 denied, otherwise undecided.
+fn tcc_preflight_fn() -> Option<TccPreflightFn> {
+    static PTR: OnceLock<usize> = OnceLock::new();
+    let p = *PTR.get_or_init(|| {
+        for path in [
+            c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC",
+            c"/System/Library/PrivateFrameworks/TCC.framework/TCC",
+        ] {
+            let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if h.is_null() {
+                continue;
+            }
+            let sym = unsafe { libc::dlsym(h, c"TCCAccessPreflight".as_ptr()) };
+            if !sym.is_null() {
+                return sym as usize;
+            }
+        }
+        tprintln!("[permissions] TCCAccessPreflight is not available; resets go by our own reads");
+        0
+    });
+    if p == 0 {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute::<usize, TccPreflightFn>(p) })
+}
+
+fn tcc_preflight(service: TccService) -> Option<TccAnswer> {
+    let f = tcc_preflight_fn()?;
+    let name = CFString::from_str(service.tcc_constant());
+    let v = unsafe { f((&*name as *const CFString).cast(), ptr::null()) };
+    Some(TccAnswer::from_preflight(v))
 }
 
 /// The bundle id of the `.app` this process runs from, or `None` for a bare binary.
@@ -1222,6 +1383,22 @@ fn record_request(key: &str) {
         );
         return;
     }
+    write_marker(&snapshot);
+}
+
+/// Drops the record for `key`, so the next request counts as the first.
+fn forget_request(key: &str) {
+    let persist = owns_tcc_identity();
+    let snapshot = with_marker_for(persist, |m| {
+        m.remove(key);
+        m.clone()
+    });
+    if persist {
+        write_marker(&snapshot);
+    }
+}
+
+fn write_marker(snapshot: &BTreeMap<String, RequestRecord>) {
     let Some(path) = marker_path() else {
         teprintln!("[permissions] no directory for {REQUEST_MARKER_FILE}; the request is remembered for this run only");
         return;
@@ -1231,7 +1408,7 @@ fn record_request(key: &str) {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&snapshot)?)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(snapshot)?)?;
         std::fs::rename(&tmp, &path)
     };
     if let Err(e) = write() {
@@ -1661,6 +1838,10 @@ fn request_local_network(explicit_retry: bool, permit: PromptPermit) -> bool {
         record_request(KEY_LOCAL_NETWORK);
         let probe = store_lan(lan_probe_send(permit));
         if probe == LanProbe::Denied {
+            tprintln!(
+                "[permissions] local_network: refused, and macOS has no reset for it (no tccutil \
+                 service); only the user's switch in Privacy & Security changes it"
+            );
             open_permission_settings(KEY_LOCAL_NETWORK.to_string());
         }
         return probe == LanProbe::Granted;
@@ -1742,6 +1923,7 @@ pub fn prime() {
         .spawn(|| {
             let _ = window_name_probe();
             with_marker(|_| ());
+            log_system_audio_denied();
         })
         .ok();
 }
@@ -1781,9 +1963,7 @@ pub async fn request_permission(app: tauri::AppHandle, key: String) -> bool {
         // Before macOS 11 a process asks macOS once: a second capture in the same process
         // raises nothing (measured on 10.15). So Retry clears the entry and restarts, and the
         // new process asks first thing.
-        if let Some(id) = running_bundle_id() {
-            reset_tcc_row(KEY_SCREEN_RECORDING, id, "retry-before-macos-11");
-        }
+        reset_unavailable_permission(KEY_SCREEN_RECORDING);
         tprintln!("[permissions] screen_recording: Retry before macOS 11 restarts ScreenExtend to ask again");
         relaunch_app(app);
         return false;
