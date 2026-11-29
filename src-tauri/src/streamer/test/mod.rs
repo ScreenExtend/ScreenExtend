@@ -9,3 +9,7 @@ mod bitrate;
 // counts UDP sockets via /dev/fd on macOS and the per-owner socket table on Windows
 #[cfg(all(test, any(target_os = "macos", windows)))]
 mod session_leak;
+
+// lone-message SACK latency and loss recovery over a vnet association (vendor/webrtc-sctp)
+#[cfg(test)]
+mod sctp_recovery;

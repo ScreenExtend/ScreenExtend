@@ -18,6 +18,12 @@ src-tauri/resources/*.cer       binary
 src-tauri/resources/amf-headers/**   text eol=lf
 src-tauri/resources/nvenc-headers/** text eol=lf
 
+# The vendored webrtc-sctp crate (src-tauri/vendor/webrtc-sctp/PATCHES.md) is upstream source kept
+# byte-identical to the published crate apart from the listed patches; pin LF so a Windows checkout
+# does not rewrite it. Its one image is binary.
+src-tauri/vendor/webrtc-sctp/**       text eol=lf
+src-tauri/vendor/webrtc-sctp/**/*.png binary
+
 # `sha256sum -c` reads a trailing CR as part of the filename, so these must be LF
 # on every checkout or the verification job fails on the developer's machine.
 src-tauri/binaries/SHA256SUMS   text eol=lf

@@ -238,6 +238,11 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-autostart = "2"
 
+# Patched copy of webrtc-sctp 0.17.1 (same version): faster SACK and retransmission timers for
+# the input DataChannel. What changed and why: vendor/webrtc-sctp/PATCHES.md.
+[patch.crates-io]
+webrtc-sctp = { path = "vendor/webrtc-sctp" }
+
 [profile.dev.package.objc2]
 debug-assertions = false
 
