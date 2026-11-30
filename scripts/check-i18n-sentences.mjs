@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Reports user-visible sentences in the desktop UI that are not going through t().
 //
-// Scans every .tsx file under src/ with a small JSX-aware lexer (no dependencies) and flags
+// Scans src/ with a small JSX-aware lexer (no dependencies). In .tsx files it flags
 //   - JSX text nodes, and
 //   - string literals given to title / description / placeholder / aria-label / alt / text /
-//     content, either as a JSX attribute (title="...", title={"..."}) or as an object
-//     property (title: "..."),
+//     content / message, either as a JSX attribute (title="...", title={"..."}) or as an
+//     object property (title: "..."),
+// and in .ts files the string and template literals given to description: or message:,
 // whose text looks like a sentence: at least four words, or ending in . ! or ?.
 //
 // Short labels and headings ("Settings", "Past Devices") stay inline by design and are not
@@ -23,7 +24,7 @@ const ROOT = join(fileURLToPath(import.meta.url), "..", "..");
 const SRC = join(ROOT, "src");
 
 // Files still being migrated elsewhere; reported separately and never fail --strict.
-const DEFERRED = new Set(["src/pages/settings.tsx"]);
+const DEFERRED = new Set([]);
 
 // Files that are not UI copy at all.
 const SKIP = new Set(["src/lib/bindings.ts"]);
@@ -35,16 +36,22 @@ const ALLOWLIST = [
     text: "Session ID & one-time code",
     reason: "a tour step heading; headings stay inline",
   },
+  {
+    file: "src/pages/settings.tsx",
+    text: "Connect with QR Code",
+    reason: "a row label beside its Show QR Code button; labels stay inline",
+  },
 ];
 
 // `text` and `content` are what this app's tooltip labels and tour steps take
-const PROP_NAMES = new Set(["title", "description", "placeholder", "aria-label", "alt", "text", "content"]);
+const PROP_NAMES = new Set(["title", "description", "placeholder", "aria-label", "alt", "text", "content", "message"]);
+const TS_PROP_NAMES = new Set(["description", "message"]);
 
 function walk(dir, out) {
   for (const name of readdirSync(dir)) {
     const full = join(dir, name);
     if (statSync(full).isDirectory()) walk(full, out);
-    else if (name.endsWith(".tsx")) out.push(full);
+    else if (name.endsWith(".tsx") || (name.endsWith(".ts") && !name.endsWith(".d.ts"))) out.push(full);
   }
   return out;
 }
@@ -127,7 +134,7 @@ function blankComments(src) {
   return { code: out.join(""), ignoreLines };
 }
 
-function scanFile(text) {
+function scanFile(text, { jsx = true, props = PROP_NAMES } = {}) {
   const { code: src, ignoreLines } = blankComments(text);
   const found = [];
   const lineOf = (pos) => src.slice(0, pos).split("\n").length;
@@ -181,17 +188,23 @@ function scanFile(text) {
     let depth = 0;
     while (i < src.length) {
       const c = src[i];
-      if (c === '"' || c === "'") {
+      if (c === '"' || c === "'" || c === "`") {
         const at = i;
-        const value = readString(c);
+        let value;
+        if (c === "`") {
+          readTemplate();
+          // a placeholder counts as one word
+          value = src.slice(at + 1, i - 1).replace(/\$\{[^}]*\}/g, "{}");
+        } else {
+          value = readString(c);
+        }
         const m = /([A-Za-z-]+|"[A-Za-z-]+")\s*:\s*$/.exec(src.slice(Math.max(0, at - 40), at));
         if (m) {
           const name = m[1].replace(/"/g, "");
-          if (PROP_NAMES.has(name)) record(`prop ${name}`, value, at);
+          if (props.has(name)) record(`prop ${name}`, value, at);
         }
         continue;
       }
-      if (c === "`") { readTemplate(); continue; }
       if (c === "/" && exprCanStartAfter(src, i)) { readRegex(); continue; }
       if (c === "{") { depth++; i++; continue; }
       if (c === "}") {
@@ -200,7 +213,7 @@ function scanFile(text) {
         i++;
         continue;
       }
-      if (c === "<" && exprCanStartAfter(src, i) && (isIdentStart(src[i + 1] || "") || src[i + 1] === ">")) {
+      if (jsx && c === "<" && exprCanStartAfter(src, i) && (isIdentStart(src[i + 1] || "") || src[i + 1] === ">")) {
         parseElement();
         continue;
       }
@@ -296,7 +309,8 @@ const deferred = [];
 for (const file of walk(SRC, []).sort()) {
   const path = rel(file);
   if (SKIP.has(path)) continue;
-  for (const hit of scanFile(readFileSync(file, "utf8"))) {
+  const options = path.endsWith(".ts") ? { jsx: false, props: TS_PROP_NAMES } : {};
+  for (const hit of scanFile(readFileSync(file, "utf8"), options)) {
     if (!isSentence(hit.text)) continue;
     if (ALLOWLIST.some((a) => a.file === path && a.text === hit.text)) continue;
     (DEFERRED.has(path) ? deferred : remaining).push({ path, ...hit });
@@ -307,9 +321,12 @@ const print = (list) => {
   for (const h of list) console.log(`  ${h.path}:${h.line}  [${h.kind}]  ${JSON.stringify(h.text)}`);
 };
 
-console.log(`Deferred (${deferred.length} in ${new Set(deferred.map((h) => h.path)).size} files being migrated separately):`);
-print(deferred);
-console.log(`\nRemaining (${remaining.length}):`);
+if (DEFERRED.size) {
+  console.log(`Deferred (${deferred.length} in ${new Set(deferred.map((h) => h.path)).size} files being migrated separately):`);
+  print(deferred);
+  console.log("");
+}
+console.log(`Remaining (${remaining.length}):`);
 if (remaining.length) print(remaining);
 else console.log("  none");
 
