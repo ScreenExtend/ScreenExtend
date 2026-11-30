@@ -1019,6 +1019,11 @@ fn desktop_bounds() -> DisplayRect {
     }
 }
 
+/// Plain text onto the general pasteboard, for the desktop UI.
+pub(crate) fn copy_text(text: &str) -> bool {
+    set_pasteboard("text/plain", text.as_bytes())
+}
+
 fn set_pasteboard(mime: &str, data: &[u8]) -> bool {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};

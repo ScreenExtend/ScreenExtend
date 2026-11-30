@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Check, Copy } from "lucide-react";
 
 import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
@@ -21,7 +22,30 @@ export function LogTerminal() {
   const pending = useRef<LogEntry[]>([]);
   const flushHandle = useRef<number | undefined>(undefined);
   const nextSeq = useRef(0);
+  const copiedTimer = useRef<number | undefined>(undefined);
+  const [copied, setCopied] = useState(false);
   const { t } = useTranslation();
+
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+
+  // through the host's own clipboard API: the webview's needs focus and a user-activation window
+  // that a long log can outlast
+  const copyLogs = async () => {
+    const text = lines.concat(pending.current).map(line => line.text).join("\n");
+    const result = await commands.copyToClipboard(text).catch((e: unknown) => ({ status: "error" as const, error: String(e) }));
+    if (result.status === "ok") {
+      setCopied(true);
+      window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => setCopied(false), 1500);
+      return;
+    }
+    console.error("copying the logs failed", result.error);
+    toast({
+      variant: "destructive",
+      title: t("toasts.clipboard.copyFailedTitle"),
+      description: t("toasts.clipboard.copyFailedDescription"),
+    });
+  };
 
   useEffect(() => {
     let active = true;
@@ -106,6 +130,24 @@ export function LogTerminal() {
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-end">
+        <button
+          type="button"
+          className="mr-4 inline-flex items-center text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
+          disabled={lines.length === 0}
+          onClick={() => void copyLogs()}
+        >
+          <span className="mr-1 grid">
+            <Copy
+              size={12}
+              className={`col-start-1 row-start-1 transition-all duration-200 ${copied ? "scale-50 opacity-0" : "scale-100 opacity-100"}`}
+            />
+            <Check
+              size={12}
+              className={`col-start-1 row-start-1 text-green-500 transition-all duration-200 ${copied ? "scale-100 opacity-100" : "scale-50 opacity-0"}`}
+            />
+          </span>
+          {copied ? t("logTerminal.copied") : t("logTerminal.copy")}
+        </button>
         <button
           type="button"
           className="text-xs text-muted-foreground hover:text-foreground transition-colors"

@@ -1970,6 +1970,11 @@ fn cf_html(fragment: &str) -> Vec<u8> {
     out
 }
 
+/// Plain text onto the system clipboard (`CF_UNICODETEXT`), for the desktop UI.
+pub(crate) fn copy_text(text: &str) -> bool {
+    set_clipboard(ClipFormat::Text, text.as_bytes(), CLIPBOARD_OPEN_ATTEMPTS)
+}
+
 fn set_clipboard(format: ClipFormat, data: &[u8], open_attempts: u32) -> bool {
     unsafe {
         let mut opened = false;

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 
-import { Info } from "lucide-react";
+import { Info, Trash2 } from "lucide-react";
 
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
@@ -889,41 +889,8 @@ function DeviceDetailsBody({
         </TooltipProvider>
         <SheetFooter>
           <div className="flex w-full mt-3">
-            <DeleteDevice
-              onClick={async () => {
-                setInProgress(true);
-                try {
-                  await commands.removeDeviceOverride(device.token);
-                  await removeSavedDevice(device.token, device.ip);
-                  await events.deviceRemove.emit({
-                    ...device,
-                    joinId: device.joinId,
-                    pointerScope: device.pointerScope ?? DEFAULT_POINTER_SCOPE,
-                    autoFrameRate: device.autoFrameRate ?? DEFAULT_AUTO_FRAME_RATE,
-                    adaptiveQuality: device.adaptiveQuality ?? DEFAULT_ADAPTIVE_QUALITY,
-                    nativeDpr: device.nativeDpr ?? DEFAULT_NATIVE_DPR,
-                    autoOrientation: device.autoOrientation ?? DEFAULT_AUTO_ORIENTATION,
-                  });
-                  toast({
-                    title: t("toasts.device.removedTitle"),
-                    description: t("toasts.device.removedDescription"),
-                  });
-                  setOpen(false);
-                } catch (e) {
-                  console.error("failed to remove device", e);
-                  toast({
-                    variant: "destructive",
-                    title: t("toasts.device.removeFailedTitle"),
-                    description: t("toasts.device.removeFailedDescription"),
-                  });
-                } finally {
-                  setInProgress(false);
-                }
-              }}
-              disabled={inProgress}
-            />
             <Button
-              className="flex-1 text-white ml-4"
+              className="w-full text-white"
               type="submit"
               onClick={() => {
                 deviceDetails.handleSubmit();
@@ -998,17 +965,53 @@ function DeviceDetailsBody({
   );
 }
 
-export function DeleteDevice(props: React.ComponentPropsWithoutRef<typeof Button>) {
+/// The trash button on a device row: asks, then forgets the device's saved settings and
+/// disconnects it. It can join again later.
+export function RemoveDeviceButton({ device }: { device: ConnectedDevice }) {
   const { t } = useTranslation();
+  const [busy, setBusy] = useState(false);
+
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await commands.removeDeviceOverride(device.token);
+      await removeSavedDevice(device.token, device.ip);
+      await events.deviceRemove.emit({
+        ...device,
+        joinId: device.joinId,
+        pointerScope: device.pointerScope ?? DEFAULT_POINTER_SCOPE,
+        autoFrameRate: device.autoFrameRate ?? DEFAULT_AUTO_FRAME_RATE,
+        adaptiveQuality: device.adaptiveQuality ?? DEFAULT_ADAPTIVE_QUALITY,
+        nativeDpr: device.nativeDpr ?? DEFAULT_NATIVE_DPR,
+        autoOrientation: device.autoOrientation ?? DEFAULT_AUTO_ORIENTATION,
+      });
+      toast({
+        title: t("toasts.device.removedTitle"),
+        description: t("toasts.device.removedDescription"),
+      });
+    } catch (e) {
+      console.error("failed to remove device", e);
+      toast({
+        variant: "destructive",
+        title: t("toasts.device.removeFailedTitle"),
+        description: t("toasts.device.removeFailedDescription"),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
         <Button
-          className="flex-1 bg-red-600 hover:bg-red-700 text-white"
           variant="outline"
-          disabled={props.disabled}
+          size="icon"
+          aria-label={t("dialogs.removeDevice.trigger")}
+          title={t("dialogs.removeDevice.trigger")}
+          disabled={busy}
         >
-          {t("dialogs.removeDevice.trigger")}
+          <Trash2 size={16} />
         </Button>
       </AlertDialogTrigger>
       <AlertDialogContent>
@@ -1022,7 +1025,7 @@ export function DeleteDevice(props: React.ComponentPropsWithoutRef<typeof Button
           <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
           <AlertDialogAction
             className="bg-red-600 hover:bg-red-700 text-white"
-            onClick={props.onClick}
+            onClick={() => void remove()}
           >
             {t("common.continue")}
           </AlertDialogAction>

@@ -557,6 +557,10 @@
       }
     }
   },
+  "logTerminal": {
+    "copy": "Copy",
+    "copied": "Copied"
+  },
   "configEditor": {
     "loading": "Loading editor…",
     "problems": "Problems",

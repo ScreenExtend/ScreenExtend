@@ -42,3 +42,8 @@ impl Injector {
     pub fn release_all(&mut self) {}
     pub fn forget_buttons(&mut self, _mask: u16) {}
 }
+
+/// No native clipboard here; the copy reports failure.
+pub(crate) fn copy_text(_text: &str) -> bool {
+    false
+}

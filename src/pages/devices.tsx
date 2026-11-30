@@ -2,9 +2,9 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 
 import Layout from "@/layout/layout";
-import { DeviceDetails } from "@/components/pages/device-details";
-import { buttonVariants, Button } from "@/components/ui/button";
-import { Plus, Info, RefreshCw } from "lucide-react";
+import { DeviceDetails, RemoveDeviceButton } from "@/components/pages/device-details";
+import { buttonVariants } from "@/components/ui/button";
+import { Plus, Info } from "lucide-react";
 import {
   Tooltip,
   TooltipContent,
@@ -12,69 +12,12 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 
-import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
 import { useConnectedDevices } from "@/components/global-provider";
 import { type ConnectedDevice } from "@/components/config-provider";
-import { commands } from "@/lib/bindings";
 import { cn } from "@/lib/utils";
 import { formatHz } from "@/lib/format";
 import { DisplayCanvas } from "@/components/display-canvas";
-
-function RefreshStream({ device, label }: { device: ConnectedDevice; label: string }) {
-  const [busy, setBusy] = useState(false);
-  const { t } = useTranslation();
-  const name = label;
-
-  const refresh = async () => {
-    setBusy(true);
-    try {
-      // this tab's stream, not the device's: with two tabs open only the clicked row restarts
-      const restarted = await commands.refreshDeviceStream(device.token, device.joinId);
-      toast(
-        restarted
-          ? {
-            title: t("toasts.device.refreshedTitle"),
-            description: t("toasts.device.refreshedDescription", { name }),
-          }
-          : {
-            title: t("toasts.device.refreshOfflineTitle"),
-            description: t("toasts.device.refreshOfflineDescription", { name }),
-          }
-      );
-    } catch (e) {
-      console.error("failed to refresh the device stream", e);
-      toast({
-        variant: "destructive",
-        title: t("toasts.device.refreshFailedTitle"),
-        description: t("toasts.device.refreshFailedDescription"),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            variant="outline"
-            size="icon"
-            aria-label={t("device.refreshStream.label")}
-            disabled={busy}
-            onClick={refresh}
-          />
-        }
-      >
-        <RefreshCw size={16} className={cn(busy && "animate-spin")} />
-      </TooltipTrigger>
-      <TooltipContent className="max-w-[220px]">
-        {t("device.refreshStream.tip")}
-      </TooltipContent>
-    </Tooltip>
-  );
-}
 
 // One row per live session, so two tabs of one device share a name: tell them apart by
 // screen size when it differs, else by position among that device's sessions. A device with
@@ -146,7 +89,7 @@ export default function Devices() {
                       </p>
                     </div>
                     <div className="ml-3 flex items-center space-x-2">
-                      <RefreshStream device={device} label={labelFor(device)} />
+                      <RemoveDeviceButton device={device} />
                       <DeviceDetails device={device} />
                     </div>
                   </div>

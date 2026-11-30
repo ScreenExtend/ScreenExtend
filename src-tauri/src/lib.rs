@@ -680,6 +680,21 @@ fn quit_driver_holder(app: tauri::AppHandle) -> bool {
     }
 }
 
+/// Copies text to the system clipboard (Win32 clipboard, NSPasteboard). Runs off the UI thread:
+/// `OpenClipboard` can wait on another process holding the clipboard.
+#[tauri::command]
+#[specta::specta]
+async fn copy_to_clipboard(text: String) -> Result<(), String> {
+    let set = tauri::async_runtime::spawn_blocking(move || streamer::input::copy_text(&text))
+        .await
+        .map_err(|e| e.to_string())?;
+    if set {
+        Ok(())
+    } else {
+        Err("the system clipboard did not take the text".to_string())
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 fn set_window_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), String> {
@@ -1109,6 +1124,7 @@ pub fn run() {
             unregister_cloud_session,
             get_cloud_status,
             exit_app,
+            copy_to_clipboard,
             set_window_zoom,
             get_username,
             set_avatar,
@@ -1413,6 +1429,9 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 system_awake::release();
+                // quitting never stops the legacy capture, so its own restore never runs
+                #[cfg(target_os = "macos")]
+                macos_utils::audio::legacy::restore_on_exit();
                 #[cfg(windows)]
                 windows_exit_teardown(_app);
             }

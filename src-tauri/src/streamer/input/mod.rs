@@ -212,6 +212,11 @@ mod backend;
 
 pub mod scancode;
 
+/// Plain text onto the system clipboard through the platform's own API. `false`: not set.
+pub fn copy_text(text: &str) -> bool {
+    backend::copy_text(text)
+}
+
 /// Which injection path this host can actually take, probed rather than assumed. The case
 /// that matters is macOS without Accessibility: `CGEventPost` returns `void` and the OS
 /// drops every event with no error the process can observe.

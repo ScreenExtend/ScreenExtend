@@ -59,6 +59,18 @@ async getCloudStatus() : Promise<CloudStatusChange> {
 async exitApp() : Promise<void> {
     await TAURI_INVOKE("exit_app");
 },
+/**
+ * Copies text to the system clipboard (Win32 clipboard, NSPasteboard). Runs off the UI thread:
+ * `OpenClipboard` can wait on another process holding the clipboard.
+ */
+async copyToClipboard(text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("copy_to_clipboard", { text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async setWindowZoom(factor: number) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("set_window_zoom", { factor }) };
