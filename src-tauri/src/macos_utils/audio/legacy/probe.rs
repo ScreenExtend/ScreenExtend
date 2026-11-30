@@ -58,6 +58,19 @@ pub fn legacy_state() -> LegacyState {
 
 fn probe_state() -> LegacyState {
     if device_present().is_some() {
+        // An older driver's segment would be rejected and capture would quietly drop to HAL
+        // input. Unhealthy ranks the tier as needing the driver, so the UI offers the update.
+        if super::shm_reader::segment_layout() == super::shm_reader::SegmentLayout::Stale {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::teprintln!(
+                    "audio(legacy): the installed audio driver is older than this app's shared \
+                     memory layout; it needs updating"
+                );
+            }
+            return LegacyState::InstalledButUnhealthy;
+        }
         LegacyState::Ready
     } else if driver_bundle_installed() {
         LegacyState::InstalledButUnhealthy

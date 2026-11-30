@@ -1186,6 +1186,8 @@ The self-test prints its per-stage telemetry summary on exit; `--whep-selftest` 
         #[cfg(not(windows))]
         let _ = ctrlc::set_handler(|| {
             cleanup_displays();
+            #[cfg(target_os = "macos")]
+            crate::macos_utils::audio::legacy::restore_on_exit();
             // 130 is the conventional "terminated by SIGINT", and the harness scripts read it
             exit(130);
         });
@@ -2603,6 +2605,9 @@ mod desktop {
         );
         platform::remove_all_displays(&state.virtual_display);
         crate::system_awake::release();
+        // exit(0) skips the legacy capture's own restore, which would leave the Mac silent
+        #[cfg(target_os = "macos")]
+        crate::macos_utils::audio::legacy::restore_on_exit();
         #[cfg(windows)]
         crate::logbus::flush_async_echo(std::time::Duration::from_millis(500));
         exit(0);

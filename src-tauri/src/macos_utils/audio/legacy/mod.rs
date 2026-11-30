@@ -14,14 +14,17 @@ mod test;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use objc2_core_audio::AudioObjectID;
 
 use super::ring;
 use super::{AudioCaptureError, AudioFrameSink, AudioSource};
 use playthrough::{MonitorGain, Playthrough};
-use routing::{DefaultChange, HalDefaultDevicePort, Router, RoutingEvent, RoutingListeners};
-use shm_reader::{CaptureTargets, Reader};
+use routing::{
+    DefaultChange, DeviceAges, HalDefaultDevicePort, Router, RoutingEvent, RoutingListeners,
+};
+use shm_reader::{CaptureTargets, Reader, Transport};
 use volume_proxy::{VolumeEvent, VolumeListeners};
 
 const MONITOR_RING_CAPACITY: usize = 1 << 16;
@@ -58,6 +61,18 @@ impl Default for LegacyVirtualDeviceSource {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Give the default output back on quit.
+///
+/// The control thread restores it on a clean stop, but quitting the app never stops capture.
+/// `recover` treats our own pid as gone, so it does the job here too.
+pub fn restore_on_exit() {
+    if !routing::RoutingState::load(&routing::default_state_path()).changed {
+        return;
+    }
+    routing::recover_on_launch();
+    routing::release_watchdog_if_restored();
 }
 
 impl AudioSource for LegacyVirtualDeviceSource {
@@ -102,7 +117,7 @@ impl AudioSource for LegacyVirtualDeviceSource {
             control_tx: sink.control_tx.clone(),
             nonsilent: Arc::clone(&self.nonsilent),
         };
-        let reader = shm_reader::start(our_device, targets);
+        let reader = shm_reader::start(our_device, targets.clone());
         let transport = reader.transport();
 
         sink.diagnostics
@@ -113,6 +128,8 @@ impl AudioSource for LegacyVirtualDeviceSource {
         let target =
             routing::preferred_playthrough_device(branding::DEVICE_UID, router.saved_uid())
                 .unwrap_or(0);
+        // the driver loads at full volume; start from what the real device is set to
+        volume_proxy::seed_from_real(our_device, target);
         let playthrough = Playthrough::start(target, Arc::clone(&mon_cons), Arc::clone(&gain));
         if playthrough.is_none() {
             crate::teprintln!(
@@ -126,34 +143,59 @@ impl AudioSource for LegacyVirtualDeviceSource {
         let (routing_tx, routing_rx) = crossbeam_channel::bounded::<RoutingEvent>(16);
         let (volume_tx, volume_rx) = crossbeam_channel::bounded::<VolumeEvent>(16);
         let routing_listeners = RoutingListeners::register(routing_tx.clone());
-        let volume_listeners = VolumeListeners::register(our_device, volume_tx);
+        let volume_listeners = VolumeListeners::register(our_device, volume_tx.clone());
         let format_listener = routing::FormatListener::register(target, routing_tx.clone());
 
+        let mut device_ages = DeviceAges::new();
+        routing::note_devices(
+            &mut device_ages,
+            &routing::output_uids(branding::DEVICE_UID),
+            None,
+        );
+
         let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+
+        // bound before the control thread exists, so its unbind on a switch-away cannot lose
+        // the race to this
+        volume_keys::bind_device(our_device);
 
         let runtime = ControlRuntime {
             router,
             reader,
+            targets,
             playthrough,
             playthrough_target: target,
             our_device,
+            our_device_changed_at: None,
+            device_ages,
             gain,
             mon_cons,
             _routing_listeners: routing_listeners,
-            _volume_listeners: volume_listeners,
+            volume_listeners,
             format_listener,
             routing_tx,
             routing_rx,
+            volume_tx,
             volume_rx,
             stop_rx,
         };
 
-        let join = std::thread::Builder::new()
+        let join = match std::thread::Builder::new()
             .name("se-audio-legacy-ctl".into())
             .spawn(move || runtime.run())
-            .map_err(|e| AudioCaptureError::Setup(format!("control thread spawn failed: {e}")))?;
+        {
+            Ok(j) => j,
+            Err(e) => {
+                // the runtime went down with the closure, and its Router's Drop restored the
+                // default output
+                volume_keys::unbind();
+                routing::release_watchdog_if_restored();
+                return Err(AudioCaptureError::Setup(format!(
+                    "control thread spawn failed: {e}"
+                )));
+            }
+        };
 
-        volume_keys::bind_device(our_device);
         let key_mechanism = if volume_keys::is_active() {
             "event_tap_fallback"
         } else {
@@ -194,16 +236,21 @@ impl AudioSource for LegacyVirtualDeviceSource {
 struct ControlRuntime {
     router: Router<HalDefaultDevicePort>,
     reader: Reader,
+    targets: CaptureTargets,
     playthrough: Option<Playthrough>,
     playthrough_target: AudioObjectID,
     our_device: AudioObjectID,
+    /// when our device last came back under a new id (a `coreaudiod` restart)
+    our_device_changed_at: Option<Instant>,
+    device_ages: DeviceAges,
     gain: Arc<MonitorGain>,
     mon_cons: Arc<ring::Consumer>,
     _routing_listeners: RoutingListeners,
-    _volume_listeners: VolumeListeners,
+    volume_listeners: VolumeListeners,
     format_listener: Option<routing::FormatListener>,
     routing_tx: crossbeam_channel::Sender<RoutingEvent>,
     routing_rx: crossbeam_channel::Receiver<RoutingEvent>,
+    volume_tx: crossbeam_channel::Sender<VolumeEvent>,
     volume_rx: crossbeam_channel::Receiver<VolumeEvent>,
     stop_rx: crossbeam_channel::Receiver<()>,
 }
@@ -234,10 +281,14 @@ impl ControlRuntime {
                 }
             }
         }
-        self.router.restore();
+        let restored = self.router.restore();
         // a clean stop leaves nothing for the post-crash agent to recover, so it goes with us
-        routing::uninstall_watchdog_agent();
-        crate::tprintln!("audio(legacy): stopped; default output restored");
+        routing::release_watchdog_if_restored();
+        if restored {
+            crate::tprintln!("audio(legacy): stopped; default output restored");
+        } else {
+            crate::teprintln!("audio(legacy): stopped; default output could not be restored");
+        }
     }
 
     /// Says when the monitor ring has run dry and what the drift loop paid for it. The setpoint
@@ -262,19 +313,12 @@ impl ControlRuntime {
 
     fn on_routing(&mut self, event: RoutingEvent) {
         match event {
-            RoutingEvent::DefaultOutput => match self.router.on_default_changed() {
-                DefaultChange::Ignore => {}
-                DefaultChange::UserSwitchedAway { new_uid } => {
-                    crate::tprintln!(
-                        "audio(legacy): user switched default output to {new_uid}; releasing"
-                    );
-                    self.playthrough = None;
-                    self.playthrough_target = 0;
-                    self.format_listener = None;
-                }
-            },
+            RoutingEvent::DefaultOutput => self.on_default_output(),
             RoutingEvent::DeviceList => {
                 probe::invalidate(); // the driver device may have just appeared or gone
+                self.reader.nudge();
+                self.refresh_device_ages(Instant::now());
+                self.refresh_our_device();
                 self.repoint_playthrough();
             }
             RoutingEvent::PlaythroughFormat => {
@@ -283,9 +327,91 @@ impl ControlRuntime {
                         "audio(legacy): playthrough device {} changed format; re-syncing",
                         self.playthrough_target
                     );
-                    self.set_playthrough(self.playthrough_target);
+                    self.set_playthrough(self.playthrough_target, false);
                 }
             }
+        }
+    }
+
+    fn on_default_output(&mut self) {
+        // the list notification can trail the default change: look now rather than wait for it,
+        // including for our own device coming back under a new id
+        probe::invalidate();
+        self.refresh_our_device();
+        let now = Instant::now();
+        self.refresh_device_ages(now);
+        let ages = &self.device_ages;
+        // after a coreaudiod restart macOS may pick a default before our device is back
+        let we_just_came_back = self
+            .our_device_changed_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= routing::ADOPT_WINDOW);
+        let change = self.router.on_default_changed(
+            |uid| we_just_came_back || routing::newly_connected(ages, uid, now),
+            routing::now_secs(),
+        );
+        match change {
+            DefaultChange::Ignore => {}
+            DefaultChange::Adopted { new_uid } => {
+                crate::tprintln!(
+                    "audio(legacy): macOS switched output to newly connected {new_uid}; playing \
+                     through it and keeping ScreenExtend Audio as the default"
+                );
+                let dev = hal::device_by_uid(&new_uid).unwrap_or(0);
+                if dev != self.playthrough_target || self.playthrough.is_none() {
+                    self.set_playthrough(dev, true);
+                }
+            }
+            DefaultChange::UserSwitchedAway { new_uid } => {
+                crate::tprintln!(
+                    "audio(legacy): default output switched to {new_uid}; system audio capture \
+                     stops for this session"
+                );
+                self.playthrough = None;
+                self.playthrough_target = 0;
+                self.format_listener = None;
+                volume_keys::unbind();
+            }
+        }
+    }
+
+    fn refresh_device_ages(&mut self, now: Instant) {
+        routing::note_devices(
+            &mut self.device_ages,
+            &routing::output_uids(branding::DEVICE_UID),
+            Some(now),
+        );
+    }
+
+    /// Device ids are not stable across a `coreaudiod` restart: when ours comes back under a new
+    /// one, everything holding the old id is re-pointed.
+    fn refresh_our_device(&mut self) {
+        let Some(dev) = probe::device_present() else {
+            return;
+        };
+        if dev == self.our_device {
+            return;
+        }
+        crate::tprintln!(
+            "audio(legacy): ScreenExtend Audio is now device {dev} (was {}); re-binding",
+            self.our_device
+        );
+        self.our_device = dev;
+        self.our_device_changed_at = Some(Instant::now());
+        self.volume_listeners = VolumeListeners::register(dev, self.volume_tx.clone());
+        if self.reader.transport() == Transport::HalInput {
+            self.reader.shutdown();
+            self.reader = shm_reader::start(dev, self.targets.clone());
+        }
+        if self.router.is_active() {
+            volume_keys::bind_device(dev);
+            // the old IOProc is on a dead object even if the output's id happens to match
+            let preferred = routing::preferred_playthrough_device(
+                branding::DEVICE_UID,
+                self.router.saved_uid(),
+            )
+            .unwrap_or(0);
+            // the reloaded driver is back at full volume
+            self.set_playthrough(preferred, true);
         }
     }
 
@@ -299,14 +425,20 @@ impl ControlRuntime {
         if preferred == self.playthrough_target && self.playthrough.is_some() {
             return;
         }
-        self.set_playthrough(preferred);
+        let seed = preferred != self.playthrough_target;
+        self.set_playthrough(preferred, seed);
     }
 
-    fn set_playthrough(&mut self, device: AudioObjectID) {
+    /// `seed`: take the virtual device's volume from this device first. Only on a change of
+    /// device; a format re-sync must not reset what the user set.
+    fn set_playthrough(&mut self, device: AudioObjectID, seed: bool) {
         self.playthrough = None; // drop stops the old IOProc first (RAII)
         self.format_listener = None; // and its format listener
         self.playthrough_target = device;
         if device != 0 {
+            if seed {
+                volume_proxy::seed_from_real(self.our_device, device);
+            }
             self.playthrough =
                 Playthrough::start(device, Arc::clone(&self.mon_cons), Arc::clone(&self.gain));
             self.format_listener =

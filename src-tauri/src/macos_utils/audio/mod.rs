@@ -110,6 +110,9 @@ pub trait AudioSource: Send {
     fn nonsilent_samples(&self) -> u64 {
         0
     }
+    /// Work a capture callback asked for and cannot do itself (allocate, log). Called from the
+    /// worker loop.
+    fn maintain(&mut self) {}
 }
 
 /// What each capability probe answered, as plain data, so the ranking can be tested without the
@@ -345,6 +348,59 @@ pub fn start_capture(pkt_sink: AudioSink) -> Result<AudioCapture> {
     })
 }
 
+/// What the worker does after a failed re-acquire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    Retry(Duration),
+    /// stop this backend and walk the tier list again
+    RerunTiers,
+}
+
+/// Failed re-acquires in a row before the worker gives up on the backend.
+pub(crate) const REACQUIRE_ATTEMPTS: u32 = 4;
+/// How long a re-acquired stream must run before the failure count starts over.
+pub(crate) const REACQUIRE_STABLE: Duration = Duration::from_secs(5);
+
+/// `failures` counts the one that just happened: retry after 250 ms, 500 ms, 1 s, then move on.
+pub(crate) fn after_reacquire_failure(failures: u32) -> Recovery {
+    if failures >= REACQUIRE_ATTEMPTS {
+        Recovery::RerunTiers
+    } else {
+        Recovery::Retry(Duration::from_millis(
+            250u64 << failures.saturating_sub(1).min(8),
+        ))
+    }
+}
+
+/// Wait before walking the tier list again after `attempt` (1-based) walks started nothing:
+/// 1 s doubling to 30 s, the same as the forwarders' capture retry.
+pub(crate) fn tier_retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(1u64 << attempt.saturating_sub(1).min(5)).min(Duration::from_secs(30))
+}
+
+/// The first candidate that starts, best first.
+fn start_first(
+    candidates: &[AudioBackend],
+    sink: &AudioFrameSink,
+    diagnostics: &AudioDiagnostics,
+) -> Option<Box<dyn AudioSource>> {
+    for kind in candidates {
+        let mut b = make_backend(*kind);
+        match b.start(sink.clone()) {
+            Ok(()) => {
+                crate::tprintln!("audio: capture backend = {}", b.backend_name());
+                diagnostics.set_tier(tier_label(*kind));
+                return Some(b);
+            }
+            Err(e) => crate::teprintln!(
+                "audio: {} backend failed to start ({e}); trying next",
+                kind.as_str()
+            ),
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     candidates: Vec<AudioBackend>,
@@ -368,27 +424,22 @@ fn worker(
     crate::tprintln!("{}", encoder.describe_state());
     let lookahead = encoder.lookahead_samples();
 
-    let mut backend: Box<dyn AudioSource> = 'pick: {
-        for kind in &candidates {
-            let mut b = make_backend(*kind);
-            match b.start(sink.clone()) {
-                Ok(()) => {
-                    crate::tprintln!("audio: capture backend = {}", b.backend_name());
-                    diagnostics.set_tier(tier_label(*kind));
-                    break 'pick b;
-                }
-                Err(e) => crate::teprintln!(
-                    "audio: {} backend failed to start ({e}); trying next",
-                    kind.as_str()
-                ),
-            }
-        }
+    let Some(first) = start_first(&candidates, &sink, &diagnostics) else {
         let _ = ready_tx.send(Err(anyhow::anyhow!(
             "all capable audio backends failed to start"
         )));
         return;
     };
+    let mut backend: Option<Box<dyn AudioSource>> = Some(first);
     let _ = ready_tx.send(Ok(lookahead));
+    // a failed re-acquire is retried, and enough of them in a row drop the backend and rerun
+    // the tier list, instead of leaving capture dead for the rest of the session
+    let mut retry_at: Option<Instant> = None;
+    let mut reacquire_failures = 0u32;
+    // a rebuilt stream that stops again within REACQUIRE_STABLE counts as a failure, so a
+    // start-then-stop loop backs off instead of spinning
+    let mut reacquired_at: Option<Instant> = None;
+    let mut tier_walks = 0u32;
 
     let mut frame = [0.0f32; FRAME_INTERLEAVED];
     let mut seq: u32 = 0;
@@ -404,11 +455,96 @@ fn worker(
     while !stop.load(Ordering::Relaxed) {
         while let Ok(ControlMsg::Reacquire) = ctrl_rx.try_recv() {
             diagnostics.device_changes.fetch_add(1, Ordering::Relaxed);
-            if let Err(e) = backend.reacquire() {
-                crate::teprintln!("audio: re-acquire failed: {e}");
+            if backend.is_some() && retry_at.is_none() {
+                let now = Instant::now();
+                // a burst of these is one re-acquire
+                retry_at = Some(now);
+                if reacquired_at
+                    .take()
+                    .is_some_and(|t| now - t < REACQUIRE_STABLE)
+                {
+                    reacquire_failures += 1;
+                    if let Recovery::Retry(delay) = after_reacquire_failure(reacquire_failures) {
+                        crate::teprintln!(
+                            "audio: the rebuilt capture stopped again within {REACQUIRE_STABLE:?}; \
+                             re-acquiring in {delay:?}"
+                        );
+                        retry_at = Some(now + delay);
+                    }
+                }
             }
             pending_flags |= FLAG_DISCONTINUITY;
             next_capture_ns = None; // new device, new timeline
+        }
+
+        if retry_at.is_some_and(|at| Instant::now() >= at) {
+            retry_at = None;
+            let now = Instant::now();
+            match backend.as_mut() {
+                Some(b) if reacquire_failures >= REACQUIRE_ATTEMPTS => {
+                    crate::teprintln!(
+                        "audio: the capture kept stopping after {reacquire_failures} re-acquires; \
+                         trying the other tiers"
+                    );
+                    b.stop();
+                    backend = None;
+                    reacquire_failures = 0;
+                    reacquired_at = None;
+                    tier_walks = 0;
+                    retry_at = Some(now);
+                }
+                Some(b) => match b.reacquire() {
+                    Ok(()) => reacquired_at = Some(now),
+                    Err(e) => {
+                        reacquire_failures += 1;
+                        match after_reacquire_failure(reacquire_failures) {
+                            Recovery::Retry(delay) => {
+                                crate::teprintln!(
+                                    "audio: re-acquire failed ({e}); retrying in {delay:?}"
+                                );
+                                retry_at = Some(now + delay);
+                            }
+                            Recovery::RerunTiers => {
+                                crate::teprintln!(
+                                    "audio: re-acquire failed {reacquire_failures} times ({e}); \
+                                     trying the other tiers"
+                                );
+                                b.stop();
+                                backend = None;
+                                reacquire_failures = 0;
+                                tier_walks = 0;
+                                retry_at = Some(now);
+                            }
+                        }
+                    }
+                },
+                None => {
+                    tier_walks += 1;
+                    match start_first(&capable_backends(), &sink, &diagnostics) {
+                        Some(b) => {
+                            backend = Some(b);
+                            tier_walks = 0;
+                            pending_flags |= FLAG_DISCONTINUITY;
+                            next_capture_ns = None;
+                        }
+                        None => {
+                            let delay = tier_retry_delay(tier_walks);
+                            crate::teprintln!(
+                                "audio: no capture backend would start; trying again in {delay:?}"
+                            );
+                            retry_at = Some(now + delay);
+                        }
+                    }
+                }
+            }
+        }
+
+        if reacquired_at.is_some_and(|t| t.elapsed() >= REACQUIRE_STABLE) {
+            reacquired_at = None;
+            reacquire_failures = 0;
+        }
+        if let Some(b) = backend.as_mut() {
+            b.maintain();
         }
 
         let mut produced = false;
@@ -468,23 +604,22 @@ fn worker(
         // it would erase the legacy reader's count.
 
         if last_diag.elapsed() >= DIAG_LOG_INTERVAL {
+            let name = backend.as_ref().map_or("none", |b| b.backend_name());
             crate::tprintln!(
-                "[{}] {}, clock_resyncs={resyncs}",
-                backend.backend_name(),
+                "[{name}] {}, clock_resyncs={resyncs}",
                 diagnostics.summary()
             );
             if !warned_silent
                 && start_instant.elapsed() >= Duration::from_secs(5)
-                && backend.nonsilent_samples() == 0
+                && backend.as_ref().is_some_and(|b| b.nonsilent_samples() == 0)
             {
                 // not the classic tap-list UID mismatch (`noErr` and pure silence):
                 // `process_tap.rs` builds the sub-tap dictionary from the description's own
                 // `UUIDString`. That leaves consent and exclusivity.
                 crate::teprintln!(
-                    "audio: {} has produced only silence for 5s. If the host IS playing audio, \
-                     check Screen Recording / audio permissions and whether another process \
-                     holds an exclusive tap on the output device",
-                    backend.backend_name()
+                    "audio: {name} has produced only silence for 5s. If the host IS playing \
+                     audio, check Screen Recording / audio permissions and whether another \
+                     process holds an exclusive tap on the output device"
                 );
                 warned_silent = true;
             }
@@ -496,7 +631,9 @@ fn worker(
         }
     }
 
-    backend.stop();
+    if let Some(mut b) = backend {
+        b.stop();
+    }
     crate::tprintln!("audio: macOS capture stopped");
 }
 

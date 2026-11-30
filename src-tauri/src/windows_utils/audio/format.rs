@@ -208,56 +208,7 @@ pub fn convert_into(
     }
 }
 
-/// A streaming linear-interpolation rate converter for interleaved stereo.
-///
-/// Only the userspace fallback needs one: when the engine refuses `AUTOCONVERTPCM`, capture runs
-/// at the endpoint's own rate, while the Opus encoder and every timestamp downstream assume
-/// 48 kHz (unconverted, a 44.1 kHz endpoint plays 8.8 % fast). Linear interpolation images above
-/// the source band, but it needs no allocation and no lookahead.
-#[derive(Debug, Clone, Copy)]
-pub struct StereoResampler {
-    /// Source frames per output frame.
-    step: f64,
-    /// Position of the next output frame, in source frames after `prev`.
-    pos: f64,
-    prev: [f32; 2],
-}
-
-impl StereoResampler {
-    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
-        Self {
-            step: src_rate.max(1) as f64 / dst_rate.max(1) as f64,
-            pos: 0.0,
-            prev: [0.0, 0.0],
-        }
-    }
-
-    /// Feed one source frame; push every output frame that falls before it.
-    #[inline]
-    pub fn push(&mut self, l: f32, r: f32, out: &mut Vec<f32>) {
-        while self.pos < 1.0 {
-            let t = self.pos as f32;
-            out.push(self.prev[0] + (l - self.prev[0]) * t);
-            out.push(self.prev[1] + (r - self.prev[1]) * t);
-            self.pos += self.step;
-        }
-        self.pos -= 1.0;
-        self.prev = [l, r];
-    }
-
-    /// Feed `frames` frames of digital silence.
-    pub fn push_silence(&mut self, frames: usize, out: &mut Vec<f32>) {
-        for _ in 0..frames {
-            self.push(0.0, 0.0, out);
-        }
-    }
-
-    /// Forget the interpolation history, so a gap in the source is not bridged by a ramp.
-    pub fn reset(&mut self) {
-        self.pos = 0.0;
-        self.prev = [0.0, 0.0];
-    }
-}
+pub use crate::streamer::audio::resample::StereoResampler;
 
 #[inline]
 fn downmix_frame(src: &[u8], base: usize, bps: usize, fmt: &MixFormat) -> (f32, f32) {

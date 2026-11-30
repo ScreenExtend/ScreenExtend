@@ -1266,7 +1266,7 @@ unsafe fn acquire_endpoint(enumerator: &IMMDeviceEnumerator) -> Result<Session> 
                     "audio: engine refused AUTOCONVERTPCM ({e}); capturing the endpoint's own \
                      {source} and converting in userspace{}",
                     if m.sample_rate != OUT_SAMPLE_RATE {
-                        " (with a linear resampler to 48 kHz)"
+                        " (resampled to 48 kHz)"
                     } else {
                         ""
                     }

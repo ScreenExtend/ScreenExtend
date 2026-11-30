@@ -1,6 +1,8 @@
 pub mod encoder;
 pub mod opus_sys;
+pub mod pcm;
 pub mod protocol;
+pub mod resample;
 
 #[cfg(test)]
 mod opus_abi;

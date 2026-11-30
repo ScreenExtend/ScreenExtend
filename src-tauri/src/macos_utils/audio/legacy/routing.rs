@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use objc2_core_audio::{
     kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultOutputDevice,
@@ -83,7 +85,74 @@ impl RoutingState {
 #[derive(Debug, PartialEq, Eq)]
 pub enum DefaultChange {
     Ignore,
-    UserSwitchedAway { new_uid: String },
+    /// macOS moved the default to a device that had just connected (AirPods, an HDMI display):
+    /// it is now the device we play through and restore to, and ours is default again.
+    Adopted {
+        new_uid: String,
+    },
+    UserSwitchedAway {
+        new_uid: String,
+    },
+}
+
+/// The output to fall back to when the saved one is gone: built-in if there is one, else the
+/// first other output. Never ours, which would leave the Mac silent.
+pub fn choose_fallback(outputs: &[(String, bool)], our_uid: &str) -> Option<String> {
+    let others = || outputs.iter().filter(|(uid, _)| uid != our_uid);
+    others()
+        .find(|(_, built_in)| *built_in)
+        .or_else(|| others().next())
+        .map(|(uid, _)| uid.clone())
+}
+
+/// Which device local monitoring plays to: the saved device if it is still there, then the
+/// current default unless that is ours, then [`choose_fallback`].
+pub fn pick_playthrough_uid(
+    saved: Option<&str>,
+    default_uid: Option<&str>,
+    outputs: &[(String, bool)],
+    our_uid: &str,
+) -> Option<String> {
+    let present = |uid: &&str| *uid != our_uid && outputs.iter().any(|(u, _)| u == uid);
+    saved
+        .filter(present)
+        .or(default_uid.filter(present))
+        .map(str::to_string)
+        .or_else(|| choose_fallback(outputs, our_uid))
+}
+
+/// Put the default output back on `saved`, or on a fallback if that device is gone. False if
+/// nothing could be switched to.
+fn switch_back<P: DefaultDevicePort>(port: &P, saved: Option<&str>, our_uid: &str) -> bool {
+    if let Some(uid) = saved.filter(|u| !u.is_empty() && *u != our_uid) {
+        if port.set_default_uid(uid) {
+            return true;
+        }
+        crate::teprintln!("audio(legacy): saved output {uid} is gone; trying a fallback");
+    }
+    match port.fallback_output_uid().filter(|u| u != our_uid) {
+        Some(uid) => port.set_default_uid(&uid),
+        None => false,
+    }
+}
+
+/// How recently a device must have appeared for a switch to it to count as macOS auto-routing.
+pub const ADOPT_WINDOW: Duration = Duration::from_secs(2);
+
+/// Output devices by uid: `None` if present when the session started, else when it appeared.
+pub type DeviceAges = HashMap<String, Option<Instant>>;
+
+/// Fold the current device list in. `now` is `None` for the session's first snapshot. A device
+/// that leaves is forgotten, so plugging it back in counts as new.
+pub fn note_devices(ages: &mut DeviceAges, present: &[String], now: Option<Instant>) {
+    ages.retain(|uid, _| present.contains(uid));
+    for uid in present {
+        ages.entry(uid.clone()).or_insert(now);
+    }
+}
+
+pub fn newly_connected(ages: &DeviceAges, uid: &str, now: Instant) -> bool {
+    matches!(ages.get(uid), Some(Some(t)) if now.saturating_duration_since(*t) <= ADOPT_WINDOW)
 }
 
 pub struct Router<P: DefaultDevicePort> {
@@ -109,46 +178,77 @@ impl<P: DefaultDevicePort> Router<P> {
         let current = self.port.current_default_uid();
         let saved: Option<String> = match current {
             Some(uid) if uid != self.our_uid => Some(uid),
+            // already ours (a crash nobody recovered): what that run saved beats a guess
             _ => self
                 .saved_uid
                 .clone()
+                .or_else(|| {
+                    let st = RoutingState::load(&self.state_path);
+                    (st.changed && !st.saved_uid.is_empty() && st.saved_uid != self.our_uid)
+                        .then_some(st.saved_uid)
+                })
                 .or_else(|| self.port.fallback_output_uid()),
         };
-        self.saved_uid = saved.clone();
+        self.saved_uid = saved;
         if !self.port.set_default_uid(&self.our_uid) {
             return Err("failed to set ScreenExtend Audio as default output".into());
         }
         self.active = true;
+        self.save_state(now_secs);
+        Ok(())
+    }
+
+    fn save_state(&self, now_secs: u64) {
         RoutingState {
-            saved_uid: saved.unwrap_or_default(),
+            saved_uid: self.saved_uid.clone().unwrap_or_default(),
             changed: true,
             timestamp: now_secs,
             owner_pid: std::process::id(),
         }
         .save(&self.state_path);
-        Ok(())
     }
 
-    pub fn restore(&mut self) {
+    /// Hand the default output back. The state file is cleared only once that worked, so a
+    /// failed restore is still picked up by the watchdog or the next launch.
+    pub fn restore(&mut self) -> bool {
         if !self.active {
-            return;
-        }
-        if let Some(saved) = self.saved_uid.clone() {
-            if saved != self.our_uid {
-                self.port.set_default_uid(&saved);
-            }
+            return true;
         }
         self.active = false;
-        RoutingState::clear(&self.state_path);
+        let still_ours = match self.port.current_default_uid() {
+            Some(uid) => uid == self.our_uid,
+            None => true,
+        };
+        // someone else already moved it: leave their choice alone
+        if !still_ours || switch_back(&self.port, self.saved_uid.as_deref(), &self.our_uid) {
+            RoutingState::clear(&self.state_path);
+            return true;
+        }
+        crate::teprintln!(
+            "audio(legacy): could not move the default output off ScreenExtend Audio; the \
+             recovery agent will retry"
+        );
+        false
     }
 
-    pub fn on_default_changed(&mut self) -> DefaultChange {
+    /// `is_new` says whether a device just connected (see [`newly_connected`]); a switch to one
+    /// is macOS auto-routing, not the user, and is adopted instead of ending capture.
+    pub fn on_default_changed(
+        &mut self,
+        is_new: impl FnOnce(&str) -> bool,
+        now_secs: u64,
+    ) -> DefaultChange {
         if !self.active {
             return DefaultChange::Ignore;
         }
         match self.port.current_default_uid() {
             Some(uid) if uid == self.our_uid => DefaultChange::Ignore,
             Some(new_uid) => {
+                if is_new(&new_uid) && self.port.set_default_uid(&self.our_uid) {
+                    self.saved_uid = Some(new_uid.clone());
+                    self.save_state(now_secs);
+                    return DefaultChange::Adopted { new_uid };
+                }
                 self.active = false;
                 self.saved_uid = Some(new_uid.clone());
                 RoutingState::clear(&self.state_path);
@@ -172,6 +272,13 @@ impl<P: DefaultDevicePort> Router<P> {
     }
 }
 
+impl<P: DefaultDevicePort> Drop for Router<P> {
+    // an error path between `activate` and the control thread must not leave the Mac on us
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 pub fn recover<P: DefaultDevicePort>(port: &P, our_uid: &str, state_path: &Path) -> bool {
     let state = RoutingState::load(state_path);
     if !state.changed {
@@ -184,11 +291,17 @@ pub fn recover<P: DefaultDevicePort>(port: &P, our_uid: &str, state_path: &Path)
         return false;
     }
     let is_us = port.current_default_uid().as_deref() == Some(our_uid);
-    if is_us && !state.saved_uid.is_empty() && state.saved_uid != our_uid {
-        port.set_default_uid(&state.saved_uid);
+    if !is_us {
+        RoutingState::clear(state_path);
+        return false;
     }
-    RoutingState::clear(state_path);
-    is_us
+    if switch_back(port, Some(&state.saved_uid), our_uid) {
+        RoutingState::clear(state_path);
+        return true;
+    }
+    // keep the state so the next pass (watchdog, launch, quit) tries again
+    crate::teprintln!("audio(legacy): recovery found no output device to switch back to");
+    false
 }
 
 pub struct HalDefaultDevicePort;
@@ -211,14 +324,8 @@ impl DefaultDevicePort for HalDefaultDevicePort {
     }
 
     fn fallback_output_uid(&self) -> Option<String> {
-        hal::all_devices().into_iter().find_map(|d| {
-            let uid = hal::device_uid(d)?;
-            if uid != super::branding::DEVICE_UID && hal::has_output_channels(d) {
-                Some(uid)
-            } else {
-                None
-            }
-        })
+        let ours = super::branding::DEVICE_UID;
+        choose_fallback(&hal::output_devices(ours), ours)
     }
 }
 
@@ -273,7 +380,14 @@ pub fn watchdog_recover() {
         return; // the host is alive and owns the routing; nothing to recover
     }
     recover_on_launch();
-    uninstall_watchdog_agent();
+    release_watchdog_if_restored();
+}
+
+/// Remove the recovery agent unless a restore is still pending.
+pub fn release_watchdog_if_restored() {
+    if !RoutingState::load(&default_state_path()).changed {
+        uninstall_watchdog_agent();
+    }
 }
 
 const WATCHDOG_LABEL: &str = "app.screenextend.desktop.audiowatchdog";
@@ -541,19 +655,23 @@ pub fn preferred_playthrough_device(
     our_uid: &str,
     saved_uid: Option<&str>,
 ) -> Option<AudioObjectID> {
-    if let Some(uid) = saved_uid {
-        if let Some(dev) = hal::device_by_uid(uid) {
-            if hal::has_output_channels(dev) {
-                return Some(dev);
-            }
-        }
-    }
-    let dev = hal::default_output_device();
-    if dev != 0 && hal::device_uid(dev).as_deref() != Some(our_uid) && hal::has_output_channels(dev)
-    {
-        return Some(dev);
-    }
-    None
+    let outputs = hal::output_devices(our_uid);
+    let default_dev = hal::default_output_device();
+    let default_uid = if default_dev == 0 {
+        None
+    } else {
+        hal::device_uid(default_dev)
+    };
+    let uid = pick_playthrough_uid(saved_uid, default_uid.as_deref(), &outputs, our_uid)?;
+    hal::device_by_uid(&uid)
+}
+
+/// Uids of every output device but ours.
+pub fn output_uids(our_uid: &str) -> Vec<String> {
+    hal::output_devices(our_uid)
+        .into_iter()
+        .map(|(uid, _)| uid)
+        .collect()
 }
 
 pub fn now_secs() -> u64 {

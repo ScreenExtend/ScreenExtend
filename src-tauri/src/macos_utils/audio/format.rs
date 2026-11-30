@@ -1,231 +1,130 @@
 use anyhow::{bail, Result};
 use objc2_core_audio_types::{
-    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsSignedInteger,
-    AudioStreamBasicDescription,
+    kAudioFormatFlagIsAlignedHigh, kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat,
+    kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger,
+    kAudioFormatLinearPCM, AudioStreamBasicDescription,
 };
 
-const M3DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
+pub use crate::streamer::audio::pcm::{
+    convert_interleaved, convert_planar, convert_planes, AudioFormatDesc, SampleKind, OUT_CHANNELS,
+};
 
-pub const OUT_CHANNELS: usize = 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SampleKind {
-    F32,
-    I16,
-    I32,
-}
-
-impl SampleKind {
-    #[inline]
-    fn bytes(self) -> usize {
-        match self {
-            SampleKind::F32 | SampleKind::I32 => 4,
-            SampleKind::I16 => 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct AudioFormatDesc {
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub kind: SampleKind,
-    pub non_interleaved: bool,
-}
-
-impl AudioFormatDesc {
-    /// source is already Opus-ready: 48 kHz, stereo, float32, interleaved
-    pub fn is_fast_path(&self) -> bool {
-        self.sample_rate == 48000
-            && self.channels == 2
-            && self.kind == SampleKind::F32
-            && !self.non_interleaved
-    }
-}
-
+/// Any linear PCM ASBD: float 32/64, integers of 1 to 4 bytes (signed or not, packed or in a
+/// wider word, high- or low-aligned), either byte order, interleaved or not, any channel count.
 pub fn parse_asbd(asbd: &AudioStreamBasicDescription) -> Result<AudioFormatDesc> {
+    if asbd.mFormatID != kAudioFormatLinearPCM {
+        let id = asbd.mFormatID.to_be_bytes();
+        bail!(
+            "not linear PCM (format '{}')",
+            String::from_utf8_lossy(&id).escape_default()
+        );
+    }
     let flags = asbd.mFormatFlags;
     let bits = asbd.mBitsPerChannel;
     let channels = asbd.mChannelsPerFrame;
-    if channels == 0 {
-        bail!("ASBD reports 0 channels");
+    if channels == 0 || channels > u16::MAX as u32 {
+        bail!("ASBD reports {channels} channels");
     }
-
-    let is_float = flags & kAudioFormatFlagIsFloat != 0;
-    let is_signed_int = flags & kAudioFormatFlagIsSignedInteger != 0;
+    if !asbd.mSampleRate.is_finite() || asbd.mSampleRate < 1.0 {
+        bail!("ASBD sample rate {}", asbd.mSampleRate);
+    }
     let non_interleaved = flags & kAudioFormatFlagIsNonInterleaved != 0;
-
-    let kind = if is_float {
-        if bits != 32 {
-            bail!("float ASBD with {bits} bits (expected 32)");
-        }
-        SampleKind::F32
-    } else if is_signed_int {
-        match bits {
-            16 => SampleKind::I16,
-            32 => SampleKind::I32,
-            other => bail!("unsupported signed-int ASBD bit depth {other}"),
-        }
+    // a non-interleaved ASBD describes one channel's buffer
+    let per_buffer = if non_interleaved { 1 } else { channels };
+    let frame_bytes = asbd.mBytesPerFrame;
+    let container = if frame_bytes > 0 && frame_bytes.is_multiple_of(per_buffer) {
+        frame_bytes / per_buffer
     } else {
-        bail!("unsupported ASBD format flags 0x{flags:08x} ({bits}-bit): not float or signed int");
+        bits.div_ceil(8)
     };
 
-    Ok(AudioFormatDesc {
-        sample_rate: asbd.mSampleRate as u32,
-        channels: channels as u16,
+    let kind = if flags & kAudioFormatFlagIsFloat != 0 {
+        match (bits, container) {
+            (32, 4) => SampleKind::F32,
+            (64, 8) => SampleKind::F64,
+            _ => bail!("float ASBD with {bits} bits in {container} bytes"),
+        }
+    } else {
+        if !(1..=32).contains(&bits) || !(1..=4).contains(&container) || bits > 8 * container {
+            bail!("integer ASBD with {bits} bits in {container} bytes");
+        }
+        let packed = flags & kAudioFormatFlagIsPacked != 0 || bits == 8 * container;
+        SampleKind::Int {
+            container: container as u8,
+            valid_bits: bits as u8,
+            aligned_high: packed || flags & kAudioFormatFlagIsAlignedHigh != 0,
+            signed: flags & kAudioFormatFlagIsSignedInteger != 0,
+        }
+    };
+
+    let mut desc = AudioFormatDesc::new(
+        asbd.mSampleRate.round() as u32,
+        channels as u16,
         kind,
         non_interleaved,
-    })
-}
-
-#[inline]
-fn read_sample(kind: SampleKind, bytes: &[u8], off: usize) -> f32 {
-    match kind {
-        SampleKind::F32 => {
-            f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        }
-        // divide by 32768, not 32767: the int16 range is asymmetric (-32768..=32767)
-        SampleKind::I16 => {
-            let v = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
-            (v as f32) / 32768.0
-        }
-        SampleKind::I32 => {
-            let v =
-                i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-            (v as f32) / 2_147_483_648.0 // 2^31
-        }
+    );
+    desc.big_endian = flags & kAudioFormatFlagIsBigEndian != 0;
+    if !non_interleaved && frame_bytes as usize > desc.frame_stride {
+        desc.frame_stride = frame_bytes as usize;
     }
+    Ok(desc)
 }
 
-/// BS.775 downmix to (L, R); mirror of `windows_utils/audio/format.rs::downmix_frame`
-#[inline]
-fn downmix_channels(ch: &[f32]) -> (f32, f32) {
-    match ch.len() {
-        0 => (0.0, 0.0),
-        1 => (ch[0], ch[0]),
-        2 => (ch[0], ch[1]),
-        // 3ch: FL, FR, FC
-        3 => {
-            let c = ch[2] * M3DB;
-            (ch[0] + c, ch[1] + c)
-        }
-        // quad: FL, FR, BL, BR
-        4 => (ch[0] + ch[2] * M3DB, ch[1] + ch[3] * M3DB),
-        // 5.1: FL, FR, FC, LFE, BL, BR (LFE dropped)
-        6 => {
-            let c = ch[2] * M3DB;
-            (ch[0] + c + ch[4] * M3DB, ch[1] + c + ch[5] * M3DB)
-        }
-        // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR (LFE dropped)
-        8 => {
-            let c = ch[2] * M3DB;
-            (
-                ch[0] + c + (ch[4] + ch[6]) * M3DB,
-                ch[1] + c + (ch[5] + ch[7]) * M3DB,
-            )
-        }
-        // unknown layout: average everything into both channels (attenuated to avoid clipping)
-        n => {
-            let m = ch.iter().sum::<f32>() / n as f32;
-            (m, m)
-        }
-    }
-}
-
-/// interleaved source PCM → interleaved stereo f32; returns f32 written. `out` holds ≥ `2*frames`,
-/// `src` holds ≥ `frames * channels * bytes_per_sample`
-pub fn convert_interleaved(
-    src: &[u8],
-    frames: usize,
+/// One buffer list of `desc` to 48 kHz interleaved stereo, in pieces that fit `scratch`. Each
+/// piece goes to `emit(samples, first_source_frame)`; the frame offset lets a caller stamp it.
+/// Any channel count, either layout; a short or null buffer ends the list there.
+///
+/// # Safety
+/// Every non-null `mData` in `bufs` points at `mDataByteSize` readable bytes for the call.
+pub unsafe fn convert_buffer_list(
+    bufs: &[objc2_core_audio_types::AudioBuffer],
     desc: &AudioFormatDesc,
-    out: &mut [f32],
-) -> usize {
-    let ch = desc.channels as usize;
-    let bps = desc.kind.bytes();
-    let stride = ch * bps;
-
-    // 48 kHz stereo f32 interleaved is already the encoder's layout: one copy plus a clamp pass
-    // instead of per-sample byte reads, on the real-time capture thread where the cost is
-    // IOProc deadline-miss risk.
-    if desc.is_fast_path() {
-        let n = (frames * OUT_CHANNELS)
-            .min(out.len())
-            .min(src.len() / std::mem::size_of::<f32>());
-        // SAFETY: `out` is `&mut [f32]`, so it is f32-aligned and every bit pattern copied into
-        // it is a valid f32. The source is read as bytes, so its alignment does not matter.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                src.as_ptr(),
-                out.as_mut_ptr() as *mut u8,
-                n * std::mem::size_of::<f32>(),
-            );
-        }
-        for s in out[..n].iter_mut() {
-            *s = s.clamp(-1.0, 1.0);
-        }
-        return n;
-    }
-
-    let mut scratch = [0.0f32; 8];
-    let mut written = 0;
-    for f in 0..frames {
-        let base = f * stride;
-        if base + stride > src.len() || written + OUT_CHANNELS > out.len() {
-            break;
-        }
-        let (l, r) = if ch <= scratch.len() {
-            for (c, slot) in scratch[..ch].iter_mut().enumerate() {
-                *slot = read_sample(desc.kind, src, base + c * bps);
-            }
-            downmix_channels(&scratch[..ch])
+    scratch: &mut [f32],
+    to48k: &mut crate::streamer::audio::resample::To48k,
+    mut emit: impl FnMut(&[f32], usize),
+) {
+    let bytes = |i: usize| -> &[u8] {
+        let b = &bufs[i];
+        if b.mData.is_null() {
+            &[]
         } else {
-            // >8 channels: average without the fixed scratch
-            let mut acc = 0.0f32;
-            for c in 0..ch {
-                acc += read_sample(desc.kind, src, base + c * bps);
-            }
-            let m = acc / ch as f32;
-            (m, m)
+            // SAFETY: the caller's contract
+            unsafe { std::slice::from_raw_parts(b.mData as *const u8, b.mDataByteSize as usize) }
+        }
+    };
+    // one buffer per channel when the format says so (or the list has several buffers)
+    let planar = desc.non_interleaved || bufs.len() > 1;
+    let chunk = scratch.len() / OUT_CHANNELS;
+    let unit = if planar {
+        desc.bytes_per_sample()
+    } else {
+        desc.frame_stride
+            .max(desc.channels as usize * desc.bytes_per_sample())
+    };
+    if chunk == 0 || unit == 0 || bufs.is_empty() {
+        return;
+    }
+    let planes = if planar {
+        bufs.len().min(desc.channels.max(1) as usize)
+    } else {
+        1
+    };
+    let total = (0..planes)
+        .map(|i| bytes(i).len() / unit)
+        .min()
+        .unwrap_or(0);
+    let mut done = 0;
+    while done < total {
+        let n = (total - done).min(chunk);
+        let written = if planar {
+            convert_planes(planes, |c| &bytes(c)[done * unit..], n, desc, scratch)
+        } else {
+            convert_interleaved(&bytes(0)[done * unit..], n, desc, scratch)
         };
-        out[written] = l.clamp(-1.0, 1.0);
-        out[written + 1] = r.clamp(-1.0, 1.0);
-        written += OUT_CHANNELS;
+        if written == 0 {
+            return;
+        }
+        emit(to48k.convert(desc.sample_rate, &scratch[..written]), done);
+        done += n;
     }
-    written
-}
-
-/// planar source PCM (one slice per channel) → interleaved stereo f32; the SCK / non-interleaved tap layout
-pub fn convert_planar(
-    planes: &[&[u8]],
-    frames: usize,
-    desc: &AudioFormatDesc,
-    out: &mut [f32],
-) -> usize {
-    let ch = planes.len().min(desc.channels as usize);
-    let bps = desc.kind.bytes();
-    let mut scratch = [0.0f32; 8];
-    let mut written = 0;
-    for f in 0..frames {
-        let off = f * bps;
-        if written + OUT_CHANNELS > out.len() {
-            break;
-        }
-        let mut short = false;
-        let n = ch.min(scratch.len());
-        for (c, slot) in scratch[..n].iter_mut().enumerate() {
-            if off + bps > planes[c].len() {
-                short = true;
-                break;
-            }
-            *slot = read_sample(desc.kind, planes[c], off);
-        }
-        if short {
-            break;
-        }
-        let (l, r) = downmix_channels(&scratch[..n]);
-        out[written] = l.clamp(-1.0, 1.0);
-        out[written + 1] = r.clamp(-1.0, 1.0);
-        written += OUT_CHANNELS;
-    }
-    written
 }

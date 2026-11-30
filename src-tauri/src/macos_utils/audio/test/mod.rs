@@ -1,5 +1,6 @@
 mod clock;
 mod format;
+mod reacquire;
 mod tiering;
 
 /// Without a native system-audio API the answer must be the driver (an action the user can take),

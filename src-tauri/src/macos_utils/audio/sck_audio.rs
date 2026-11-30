@@ -1,7 +1,7 @@
 use std::cell::UnsafeCell;
 use std::ffi::{c_void, CStr};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentif
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
-use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
+use objc2_core_audio_types::AudioBufferList;
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{
     kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
@@ -21,7 +21,7 @@ use objc2_core_media::{
 use objc2_foundation::NSString;
 
 use super::format::{self, AudioFormatDesc};
-use super::{AudioCaptureError, AudioFrameSink, AudioSource};
+use super::{AudioCaptureError, AudioFrameSink, AudioSource, ControlMsg};
 use crate::macos_utils::streamer::mach;
 use crate::streamer::audio::AudioDiagnostics;
 
@@ -30,15 +30,47 @@ const SILENCE_THRESHOLD: f32 = 1.0 / 32768.0;
 
 const DELEGATE_CLASS_NAME: &CStr = c"ScreenExtendSckAudioOutput";
 const CTX_IVAR_NAME: &CStr = c"ctx";
+/// The delegate's own state for `stream:didStopWithError:`, which SCK calls on a queue of its
+/// own, not the sample-handler queue `teardown` drains: an `Arc<StopState>` released only in the
+/// delegate's `dealloc`, so a late callback never reads what `teardown` freed.
+const STOP_IVAR_NAME: &CStr = c"stop";
+
+struct StopState {
+    stopped: AtomicBool,
+    control_tx: Option<crossbeam_channel::Sender<ControlMsg>>,
+}
+
+type Converter = crate::streamer::audio::resample::To48k;
 
 struct OutputCtx {
     producer: Arc<super::ring::Producer>,
     abl_scratch: UnsafeCell<Box<[u8]>>,
     f32_scratch: UnsafeCell<Box<[f32]>>,
+    /// converts blocks SCK delivers off 48 kHz (built for 44.1 kHz up front); 48 kHz passes
+    to48k: UnsafeCell<Converter>,
     nonsilent_samples: AtomicU64,
     diag: Arc<AudioDiagnostics>,
-    /// last delivered sample rate, so a mismatch is reported once rather than per callback
-    seen_rate: AtomicU32,
+    /// the first rate off 48 kHz SCK delivered (0: none yet), logged by the control side
+    off_rate: AtomicU32,
+    /// A rate the converter is not built for: the delivery queue never allocates, so it drops
+    /// those blocks and asks; the worker builds a converter into `fresh`, the queue swaps it in
+    /// and leaves the old one in `retired` for the worker to free.
+    wanted_rate: AtomicU32,
+    built_rate: AtomicU32,
+    fresh: AtomicPtr<Converter>,
+    retired: AtomicPtr<Converter>,
+}
+
+impl Drop for OutputCtx {
+    fn drop(&mut self) {
+        for slot in [&self.fresh, &self.retired] {
+            let p = slot.swap(ptr::null_mut(), Ordering::Acquire);
+            if !p.is_null() {
+                // SAFETY: both slots only ever hold `Box::into_raw` converters
+                drop(unsafe { Box::from_raw(p) });
+            }
+        }
+    }
 }
 
 /// How long to wait on each of SCK's async-to-sync bridges.
@@ -46,6 +78,13 @@ struct OutputCtx {
 /// SCK has no non-blocking variant, and each wait holds up every other session's audio subscribe
 /// and unsubscribe. A display list or stream start that has not arrived in 1.5 s will not succeed.
 const SCK_CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// The display list is retried this long: right after a wake, a display change or a fresh grant
+/// it can come back empty or late (the video path allows 5 s too).
+const CONTENT_DEADLINE: Duration = Duration::from_secs(5);
+const CONTENT_RETRY: Duration = Duration::from_millis(250);
+const CONTENT_ATTEMPTS: u32 = 4;
+/// Source frames converted per piece.
+const SCRATCH_FRAMES: usize = 8192;
 
 pub struct SckAudioCapture {
     stream: Option<Retained<AnyObject>>,
@@ -55,6 +94,8 @@ pub struct SckAudioCapture {
     _queue: Option<DispatchRetained<DispatchQueue>>,
     ctx: *mut OutputCtx,
     nonsilent_probe: *const AtomicU64,
+    sink: Option<AudioFrameSink>,
+    off_rate_logged: u32,
 }
 
 // SAFETY: the retained objc2/dispatch objects are thread-safe to create/release
@@ -70,14 +111,28 @@ impl SckAudioCapture {
             _queue: None,
             ctx: ptr::null_mut(),
             nonsilent_probe: ptr::null(),
+            sink: None,
+            off_rate_logged: 0,
         }
     }
 
+    /// SCK itself arrived in 12.3, its audio in 13.0: a Monterey stream configuration has no
+    /// `setCapturesAudio:` and sending it aborts the process.
     pub fn runtime_available() -> bool {
+        let Some(config) = AnyClass::get(c"SCStreamConfiguration") else {
+            return false;
+        };
         AnyClass::get(c"SCStream").is_some()
             && AnyClass::get(c"SCShareableContent").is_some()
             && AnyClass::get(c"SCContentFilter").is_some()
-            && AnyClass::get(c"SCStreamConfiguration").is_some()
+            && [
+                sel!(setCapturesAudio:),
+                sel!(setSampleRate:),
+                sel!(setChannelCount:),
+                sel!(setExcludesCurrentProcessAudio:),
+            ]
+            .into_iter()
+            .all(|s| config.responds_to(s))
     }
 
     fn build_and_start(&mut self, sink: &AudioFrameSink) -> Result<(), AudioCaptureError> {
@@ -97,7 +152,7 @@ impl SckAudioCapture {
                     .into(),
             ));
         };
-        let display = resolve_any_display(cls_content, permit)?;
+        let display = resolve_display(cls_content, permit)?;
 
         let arr_cls = runtime_class(c"NSArray")?;
         // SAFETY: standard runtime construction, mirroring the video sck.rs
@@ -137,23 +192,38 @@ impl SckAudioCapture {
         }
 
         let abl_scratch = vec![0u8; 4096].into_boxed_slice();
-        let f32_scratch = vec![0.0f32; 8192 * format::OUT_CHANNELS].into_boxed_slice();
+        let f32_scratch = vec![0.0f32; SCRATCH_FRAMES * format::OUT_CHANNELS].into_boxed_slice();
         let ctx = Box::into_raw(Box::new(OutputCtx {
             producer: Arc::clone(&sink.producer),
             abl_scratch: UnsafeCell::new(abl_scratch),
             f32_scratch: UnsafeCell::new(f32_scratch),
+            // 44.1 kHz is the rate SCK falls back to; any other is built by the worker
+            to48k: UnsafeCell::new(Converter::with_rate(44_100, SCRATCH_FRAMES)),
             nonsilent_samples: AtomicU64::new(0),
-            seen_rate: AtomicU32::new(0),
+            off_rate: AtomicU32::new(0),
+            wanted_rate: AtomicU32::new(0),
+            built_rate: AtomicU32::new(44_100),
+            fresh: AtomicPtr::new(ptr::null_mut()),
+            retired: AtomicPtr::new(ptr::null_mut()),
             diag: Arc::clone(&sink.diagnostics),
         }));
+        // owned from here on, so every failure below goes through `teardown`
+        self.ctx = ctx;
         self.nonsilent_probe = unsafe { &(*ctx).nonsilent_samples as *const AtomicU64 };
 
         let delegate = unsafe {
             let d: *mut AnyObject = msg_send![delegate_class(), new];
             let d = retain_new(d).ok_or_else(err_setup)?;
             set_ctx_ivar(&d, ctx);
+            let stop = Arc::new(StopState {
+                stopped: AtomicBool::new(false),
+                control_tx: sink.control_tx.clone(),
+            });
+            ivar_slot(&d, STOP_IVAR_NAME)
+                .store(Arc::into_raw(stop) as *mut c_void, Ordering::Release);
             d
         };
+        self.delegate = Some(delegate.clone());
 
         // the delegate doubles as SCStreamDelegate for invalidation
         let stream = unsafe {
@@ -161,6 +231,9 @@ impl SckAudioCapture {
             let s: *mut AnyObject = msg_send![alloc, initWithFilter: &*filter, configuration: &*config, delegate: &*delegate];
             retain_new(s).ok_or_else(err_setup)?
         };
+        self.stream = Some(stream.clone());
+        self._content_filter = Some(filter);
+        self._config = Some(config);
 
         // UserInteractive serial delivery queue, same as the video path
         let ui_target = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
@@ -168,6 +241,7 @@ impl SckAudioCapture {
         ));
         let queue =
             DispatchQueue::new_with_target("com.screenextend.sck.audio", None, Some(&ui_target));
+        self._queue = Some(queue.clone());
 
         let mut add_err: *mut AnyObject = ptr::null_mut();
         let added: bool = unsafe {
@@ -181,8 +255,7 @@ impl SckAudioCapture {
             r.as_bool()
         };
         if !added {
-            // SAFETY: the stream never took the output; reclaim the ctx
-            drop(unsafe { Box::from_raw(ctx) });
+            self.teardown();
             return Err(AudioCaptureError::Setup(
                 "addStreamOutput(audio) failed".into(),
             ));
@@ -201,16 +274,18 @@ impl SckAudioCapture {
             let _: () =
                 msg_send![&*stream, startCaptureWithCompletionHandler: RcBlock::as_ptr(&handler)];
         }
+        // a start that fails or answers late may still be running: stop it, blank the ivar and
+        // drain the queue before the ctx is freed
         match rx.recv_timeout(SCK_CALL_TIMEOUT) {
             Ok(None) => {}
             Ok(Some(detail)) => {
-                drop(unsafe { Box::from_raw(ctx) });
+                self.teardown();
                 return Err(AudioCaptureError::Setup(format!(
                     "SCK startCapture failed: {detail}"
                 )));
             }
             Err(_) => {
-                drop(unsafe { Box::from_raw(ctx) });
+                self.teardown();
                 return Err(AudioCaptureError::Setup(
                     "SCK startCapture timed out".into(),
                 ));
@@ -224,12 +299,6 @@ impl SckAudioCapture {
             .channels
             .store(format::OUT_CHANNELS as u32, Ordering::Relaxed);
 
-        self.ctx = ctx;
-        self.stream = Some(stream);
-        self.delegate = Some(delegate);
-        self._content_filter = Some(filter);
-        self._config = Some(config);
-        self._queue = Some(queue);
         crate::tprintln!("audio: ScreenCaptureKit audio started (48kHz stereo + 2x2 dummy video)");
         Ok(())
     }
@@ -237,10 +306,84 @@ impl SckAudioCapture {
 
 impl AudioSource for SckAudioCapture {
     fn start(&mut self, sink: AudioFrameSink) -> Result<(), AudioCaptureError> {
+        self.sink = Some(sink.clone());
         self.build_and_start(&sink)
     }
 
+    /// SCK stopped the stream (a display went away, the system revoked capture): build a new
+    /// one. A failure leaves nothing running and is returned.
+    fn reacquire(&mut self) -> Result<(), AudioCaptureError> {
+        self.log_off_rate();
+        crate::tprintln!("audio: rebuilding the ScreenCaptureKit audio stream");
+        self.teardown();
+        match self.sink.clone() {
+            Some(sink) => self.build_and_start(&sink),
+            None => Ok(()),
+        }
+    }
+
     fn stop(&mut self) {
+        self.log_off_rate();
+        self.teardown();
+        self.sink = None;
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "screencapturekit"
+    }
+
+    fn maintain(&mut self) {
+        if self.ctx.is_null() {
+            return;
+        }
+        // SAFETY: ctx is live until teardown, which runs on this same thread
+        let ctx = unsafe { &*self.ctx };
+        let old = ctx.retired.swap(ptr::null_mut(), Ordering::Acquire);
+        if !old.is_null() {
+            // SAFETY: the queue handed this converter back and no longer touches it
+            drop(unsafe { Box::from_raw(old) });
+        }
+        let want = ctx.wanted_rate.load(Ordering::Relaxed);
+        if want != 0 && want != ctx.built_rate.load(Ordering::Relaxed) {
+            let built = Box::into_raw(Box::new(Converter::with_rate(want, SCRATCH_FRAMES)));
+            ctx.built_rate.store(want, Ordering::Relaxed);
+            let prev = ctx.fresh.swap(built, Ordering::AcqRel);
+            if !prev.is_null() {
+                // SAFETY: never taken by the queue (it swaps `fresh` to null when it does)
+                drop(unsafe { Box::from_raw(prev) });
+            }
+        }
+        self.log_off_rate();
+    }
+
+    fn nonsilent_samples(&self) -> u64 {
+        if self.nonsilent_probe.is_null() {
+            0
+        } else {
+            // SAFETY: the counter lives in the boxed ctx, alive until stop() nulls this pointer
+            unsafe { &*self.nonsilent_probe }.load(Ordering::Relaxed)
+        }
+    }
+}
+
+impl SckAudioCapture {
+    /// The once-only note that SCK ignored the requested rate, read off the delivery queue.
+    fn log_off_rate(&mut self) {
+        if self.ctx.is_null() || self.off_rate_logged != 0 {
+            return;
+        }
+        // SAFETY: ctx is live until teardown frees it
+        let rate = unsafe { &*self.ctx }.off_rate.load(Ordering::Relaxed);
+        if rate != 0 {
+            self.off_rate_logged = rate;
+            crate::tprintln!(
+                "audio: ScreenCaptureKit delivered {rate} Hz, not the 48000 it was asked for; \
+                 converted to 48000 Hz"
+            );
+        }
+    }
+
+    fn teardown(&mut self) {
         // order matters: releasing the stream, delegate and queue does not drain blocks already
         // enqueued, and `stopCaptureWithCompletionHandler:` is not documented as a barrier against
         // an in-flight `stream:didOutputSampleBuffer:ofType:` (unlike the Process Tap's
@@ -292,25 +435,12 @@ impl AudioSource for SckAudioCapture {
             self.ctx = ptr::null_mut();
         }
     }
-
-    fn backend_name(&self) -> &'static str {
-        "screencapturekit"
-    }
-
-    fn nonsilent_samples(&self) -> u64 {
-        if self.nonsilent_probe.is_null() {
-            0
-        } else {
-            // SAFETY: the counter lives in the boxed ctx, alive until stop() nulls this pointer
-            unsafe { &*self.nonsilent_probe }.load(Ordering::Relaxed)
-        }
-    }
 }
 
 impl Drop for SckAudioCapture {
     fn drop(&mut self) {
         if self.stream.is_some() || !self.ctx.is_null() {
-            self.stop();
+            self.teardown();
         }
     }
 }
@@ -326,6 +456,13 @@ fn delegate_class() -> &'static AnyClass {
         let mut builder = ClassBuilder::new(DELEGATE_CLASS_NAME, superclass)
             .expect("ClassBuilder for SCK audio delegate");
         builder.add_ivar::<*mut c_void>(CTX_IVAR_NAME);
+        builder.add_ivar::<*mut c_void>(STOP_IVAR_NAME);
+        unsafe {
+            builder.add_method(
+                sel!(dealloc),
+                delegate_dealloc as unsafe extern "C-unwind" fn(*mut AnyObject, Sel),
+            );
+        }
         unsafe {
             builder.add_method(
                 sel!(stream:didOutputSampleBuffer:ofType:),
@@ -339,13 +476,66 @@ fn delegate_class() -> &'static AnyClass {
                     ),
             );
         }
-        if let Some(proto) = objc2::runtime::AnyProtocol::get(c"SCStreamOutput") {
-            builder.add_protocol(proto);
+        unsafe {
+            builder.add_method(
+                sel!(stream:didStopWithError:),
+                did_stop
+                    as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
+        }
+        for name in [c"SCStreamOutput", c"SCStreamDelegate"] {
+            if let Some(proto) = objc2::runtime::AnyProtocol::get(name) {
+                builder.add_protocol(proto);
+            }
         }
         builder.register() as *const AnyClass as usize
     });
     // SAFETY: the stored usize is a `&'static AnyClass`
     unsafe { &*(ptr as *const AnyClass) }
+}
+
+/// SCK ended the stream on its own. Asks the capture thread for a rebuild, once per stream.
+/// Reads only the delegate's own `StopState`: SCK calls this off the sample-handler queue.
+extern "C-unwind" fn did_stop(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _stream: *mut AnyObject,
+    error: *mut AnyObject,
+) {
+    let Some(this) = NonNull::new(this) else {
+        return;
+    };
+    // SAFETY: `this` is a live instance of our delegate class for the call, and SCK holds it
+    // for the call, so its `dealloc` cannot run underneath
+    let stop = unsafe { ivar_slot(this.as_ref(), STOP_IVAR_NAME) }.load(Ordering::Acquire);
+    if stop.is_null() {
+        return;
+    }
+    // SAFETY: set from `Arc::into_raw` at creation, released only in `dealloc`
+    let stop = unsafe { &*(stop as *const StopState) };
+    if stop.stopped.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::teprintln!(
+        "audio: ScreenCaptureKit stopped the audio stream ({}); rebuilding it",
+        nserror_description(error)
+    );
+    if let Some(tx) = &stop.control_tx {
+        let _ = tx.try_send(ControlMsg::Reacquire);
+    }
+}
+
+/// Releases the delegate's `StopState`, then lets NSObject finish.
+unsafe extern "C-unwind" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    // SAFETY: called once, by the runtime, on a live instance of our class
+    unsafe {
+        let p = ivar_slot(&*this, STOP_IVAR_NAME).swap(ptr::null_mut(), Ordering::AcqRel);
+        if !p.is_null() {
+            drop(Arc::from_raw(p as *const StopState));
+        }
+        let superclass = AnyClass::get(c"NSObject").expect("NSObject present");
+        let _: () = msg_send![super(&*this, superclass), dealloc];
+    }
 }
 
 extern "C-unwind" fn did_output_audio(
@@ -391,19 +581,16 @@ fn handle_audio_sample(sample: &CMSampleBuffer, ctx: &OutputCtx) {
         return;
     };
 
-    // `setSampleRate: 48000` is only a request and nothing downstream resamples, so another rate
-    // would be encoded as 48 kHz (about 9% fast, ~80 ms of A/V drift per second): drop the block
-    // and log once per rate
+    // `setSampleRate: 48000` is only a request; another rate is converted. Noted for the
+    // control side to log, no allocation here.
     if desc.sample_rate != 48_000 {
-        if ctx.seen_rate.swap(desc.sample_rate, Ordering::Relaxed) != desc.sample_rate {
-            crate::teprintln!(
-                "audio: ScreenCaptureKit delivered {} Hz, not the 48000 it was asked for;                  dropping these blocks (nothing in the macOS audio path resamples)",
-                desc.sample_rate
-            );
-        }
-        return;
+        let _ = ctx.off_rate.compare_exchange(
+            0,
+            desc.sample_rate,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
-    ctx.seen_rate.store(desc.sample_rate, Ordering::Relaxed);
 
     // SAFETY: single-thread access to the scratch cells on the SCK delivery queue
     let abl_bytes: &mut [u8] = unsafe { &mut *ctx.abl_scratch.get() };
@@ -439,72 +626,42 @@ fn handle_audio_sample(sample: &CMSampleBuffer, ctx: &OutputCtx) {
     // SAFETY: `mBuffers` is a flexible array of `mNumberBuffers` AudioBuffers
     let bufs = unsafe { std::slice::from_raw_parts(list.mBuffers.as_ptr(), nbuf) };
 
-    let bps = match desc.kind {
-        format::SampleKind::F32 | format::SampleKind::I32 => 4,
-        format::SampleKind::I16 => 2,
-    };
-    // SAFETY: single-thread scratch access on the delivery queue
-    let out: &mut [f32] = unsafe { &mut *ctx.f32_scratch.get() };
-
-    let written = if desc.non_interleaved || nbuf > 1 {
-        let ch = nbuf.min(8);
-        let mut planes: [&[u8]; 8] = [&[][..]; 8];
-        let frames = if bufs[0].mData.is_null() {
-            0
-        } else {
-            bufs[0].mDataByteSize as usize / bps
-        };
-        let mut ok = true;
-        for (i, p) in planes.iter_mut().enumerate().take(ch) {
-            let b: &AudioBuffer = &bufs[i];
-            if b.mData.is_null() {
-                ok = false;
-                break;
+    // SAFETY: single-thread access on the delivery queue
+    let (out, to48k) = unsafe { (&mut *ctx.f32_scratch.get(), &mut *ctx.to48k.get()) };
+    if desc.sample_rate != 48_000 && to48k.rate() != desc.sample_rate {
+        // take a converter the worker built, handing the old one back; never allocate here
+        if ctx.retired.load(Ordering::Acquire).is_null() {
+            let p = ctx.fresh.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !p.is_null() {
+                // SAFETY: `p` came from `Box::into_raw` and is ours until stored in `retired`
+                std::mem::swap(to48k, unsafe { &mut *p });
+                ctx.retired.store(p, Ordering::Release);
             }
-            // SAFETY: channel `i`'s plane, `mDataByteSize` bytes
-            *p = unsafe {
-                std::slice::from_raw_parts(b.mData as *const u8, b.mDataByteSize as usize)
-            };
         }
-        if !ok {
+        if to48k.rate() != desc.sample_rate {
+            ctx.wanted_rate.store(desc.sample_rate, Ordering::Relaxed);
             return;
         }
-        format::convert_planar(&planes[..ch], frames, &desc, out)
-    } else {
-        let b0 = &bufs[0];
-        if b0.mData.is_null() {
-            return;
-        }
-        let stride = desc.channels as usize * bps;
-        if stride == 0 {
-            return;
-        }
-        let frames = b0.mDataByteSize as usize / stride;
-        // SAFETY: interleaved buffer of `mDataByteSize` bytes
-        let src =
-            unsafe { std::slice::from_raw_parts(b0.mData as *const u8, b0.mDataByteSize as usize) };
-        format::convert_interleaved(src, frames, &desc, out)
-    };
-
-    if written == 0 {
-        return;
     }
-    let frame = &out[..written];
-    let mut nonsilent = 0u64;
-    for &x in frame.iter() {
-        if x.abs() > SILENCE_THRESHOLD {
-            nonsilent += 1;
-        }
-    }
-    if nonsilent > 0 {
-        ctx.nonsilent_samples
-            .fetch_add(nonsilent, Ordering::Relaxed);
-    }
-    let dropped = ctx.producer.push_at(frame, sample_host_ns(sample));
-    if dropped > 0 {
-        ctx.diag
-            .dropped_backpressure
-            .fetch_add(dropped as u64, Ordering::Relaxed);
+    let t0 = sample_host_ns(sample);
+    let rate = desc.sample_rate.max(1) as u64;
+    // SAFETY: the block buffer retained above keeps every `mData` alive for this call
+    unsafe {
+        format::convert_buffer_list(bufs, &desc, out, to48k, |frame, offset| {
+            let nonsilent = frame.iter().filter(|x| x.abs() > SILENCE_THRESHOLD).count() as u64;
+            if nonsilent > 0 {
+                ctx.nonsilent_samples
+                    .fetch_add(nonsilent, Ordering::Relaxed);
+            }
+            let dropped = ctx
+                .producer
+                .push_at(frame, t0 + offset as u64 * 1_000_000_000 / rate);
+            if dropped > 0 {
+                ctx.diag
+                    .dropped_backpressure
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+        });
     }
 }
 
@@ -548,39 +705,94 @@ fn err_setup() -> AudioCaptureError {
     AudioCaptureError::Setup("SCK Obj-C construction returned nil".into())
 }
 
-unsafe fn set_ctx_ivar(delegate: &AnyObject, ctx: *mut OutputCtx) {
+/// A pointer ivar of our delegate class, read and written atomically: the sample-handler queue,
+/// SCK's own queue and the capture thread all touch these.
+unsafe fn ivar_slot<'a>(delegate: &'a AnyObject, name: &CStr) -> &'a AtomicPtr<c_void> {
     let ivar = delegate
         .class()
-        .instance_variable(CTX_IVAR_NAME)
-        .expect("SCK audio delegate must have the ctx ivar");
-    // SAFETY: the ivar was declared as `*mut c_void` on this exact class
-    let slot = unsafe { ivar.load_ptr::<*mut c_void>(delegate) };
-    unsafe { *slot = ctx.cast::<c_void>() };
+        .instance_variable(name)
+        .expect("SCK audio delegate ivar");
+    // SAFETY: declared as `*mut c_void` on this class; `AtomicPtr` has the same layout
+    unsafe { &*(ivar.load_ptr::<*mut c_void>(delegate) as *const AtomicPtr<c_void>) }
+}
+
+unsafe fn set_ctx_ivar(delegate: &AnyObject, ctx: *mut OutputCtx) {
+    // SAFETY: the caller passes our delegate
+    unsafe { ivar_slot(delegate, CTX_IVAR_NAME) }.store(ctx.cast(), Ordering::Release);
 }
 
 unsafe fn get_ctx_ivar(delegate: &AnyObject) -> *mut OutputCtx {
-    let Some(ivar) = delegate.class().instance_variable(CTX_IVAR_NAME) else {
+    if delegate.class().instance_variable(CTX_IVAR_NAME).is_none() {
         return ptr::null_mut();
-    };
-    // SAFETY: declared as `*mut c_void` on this class
-    let slot = unsafe { ivar.load_ptr::<*mut c_void>(delegate) };
-    unsafe { (*slot).cast::<OutputCtx>() }
+    }
+    // SAFETY: the caller passes our delegate
+    unsafe { ivar_slot(delegate, CTX_IVAR_NAME) }
+        .load(Ordering::Acquire)
+        .cast()
 }
 
 /// `SCShareableContent` is a prompting API while unauthorized, hence the permit.
-fn resolve_any_display(
+///
+/// Audio rides any display, so it takes the one least likely to vanish: the main display
+/// unless this process created it, else the first display not ours, else any. An empty list
+/// or a late answer is retried (right after a wake or a display change both happen).
+fn resolve_display(
     cls_content: &AnyClass,
-    _permit: crate::macos_utils::permissions::PromptPermit,
+    permit: crate::macos_utils::permissions::PromptPermit,
 ) -> Result<Retained<AnyObject>, AudioCaptureError> {
-    let (tx, rx) = mpsc::channel::<Option<usize>>();
+    let deadline = std::time::Instant::now() + CONTENT_DEADLINE;
+    let mut last = AudioCaptureError::Setup("SCShareableContent was not asked".into());
+    for attempt in 0..CONTENT_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(CONTENT_RETRY);
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match fetch_display(cls_content, &permit, left) {
+            Ok(d) => return Ok(d),
+            Err(e) => {
+                crate::teprintln!(
+                    "audio: ScreenCaptureKit display list, attempt {} of {CONTENT_ATTEMPTS}: {e}",
+                    attempt + 1
+                );
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+fn fetch_display(
+    cls_content: &AnyClass,
+    _permit: &crate::macos_utils::permissions::PromptPermit,
+    timeout: Duration,
+) -> Result<Retained<AnyObject>, AudioCaptureError> {
+    let ours = crate::macos_utils::virtual_display::our_display_ids();
+    // SAFETY: floor-present CoreGraphics call
+    let main = unsafe { objc2_core_graphics::CGMainDisplayID() };
+    let (tx, rx) = mpsc::channel::<Result<Option<usize>, String>>();
     let handler = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
-        if !error.is_null() || content.is_null() {
-            let _ = tx.send(None);
+        if !error.is_null() {
+            // SAFETY: a valid NSError for the block's duration
+            let code: isize = unsafe { msg_send![&*error, code] };
+            let _ = tx.send(Err(format!("{} (code {code})", nserror_description(error))));
+            return;
+        }
+        if content.is_null() {
+            let _ = tx.send(Err("no content and no error".into()));
             return;
         }
         // SAFETY: `content` is a valid (+0) SCShareableContent for the block's duration
-        let found = unsafe { first_display(&*content) };
-        let _ = tx.send(found.map(|d| Retained::into_raw(d) as usize));
+        let found = unsafe { pick_display(&*content, main, &ours) };
+        // a reply after the wait gave up has no receiver: release the display it retained
+        if let Err(std::sync::mpsc::SendError(Ok(Some(raw)))) =
+            tx.send(Ok(found.map(|d| Retained::into_raw(d) as usize)))
+        {
+            // SAFETY: the +1 from `Retained::into_raw` above
+            drop(unsafe { Retained::from_raw(raw as *mut AnyObject) });
+        }
     });
     // SAFETY: standard class method; the block is copied by SCK and invoked once
     unsafe {
@@ -589,31 +801,66 @@ fn resolve_any_display(
             getShareableContentWithCompletionHandler: RcBlock::as_ptr(&handler),
         ];
     }
-    match rx.recv_timeout(SCK_CALL_TIMEOUT) {
-        Ok(Some(raw)) => {
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(Some(raw))) => {
             let ptr = NonNull::new(raw as *mut AnyObject).ok_or(AudioCaptureError::Setup(
                 "no display available for SCK audio".into(),
             ))?;
             // SAFETY: re-wrap the +1 retain leaked across the channel
             Ok(unsafe { Retained::from_raw(ptr.as_ptr()).unwrap() })
         }
-        Ok(None) => Err(AudioCaptureError::Setup(
-            "SCShareableContent had no displays (Screen Recording permission?)".into(),
+        Ok(Ok(None)) => Err(AudioCaptureError::Setup(
+            "SCShareableContent listed no displays".into(),
         )),
-        Err(_) => Err(AudioCaptureError::Setup(
-            "SCShareableContent fetch timed out".into(),
-        )),
+        Ok(Err(e)) => Err(AudioCaptureError::Setup(format!(
+            "SCShareableContent failed: {e}"
+        ))),
+        Err(_) => Err(AudioCaptureError::Setup(format!(
+            "SCShareableContent did not answer within {} ms",
+            timeout.as_millis()
+        ))),
     }
 }
 
-unsafe fn first_display(content: &AnyObject) -> Option<Retained<AnyObject>> {
+/// The main display unless it is one of ours, else the first not ours, else the first.
+unsafe fn pick_display(
+    content: &AnyObject,
+    main: u32,
+    ours: &std::collections::HashSet<u32>,
+) -> Option<Retained<AnyObject>> {
     let displays: Retained<AnyObject> = unsafe { msg_send![content, displays] };
     let count: usize = unsafe { msg_send![&*displays, count] };
-    if count == 0 {
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let d: *mut AnyObject = unsafe { msg_send![&*displays, objectAtIndex: i] };
+        if d.is_null() {
+            continue;
+        }
+        let id: u32 = unsafe { msg_send![&*d, displayID] };
+        ids.push((i, id));
+    }
+    let pick = display_choice(
+        &ids.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+        main,
+        ours,
+    )?;
+    let d: *mut AnyObject = unsafe { msg_send![&*displays, objectAtIndex: ids[pick].0] };
+    NonNull::new(d).map(|_| unsafe { Retained::retain(d).unwrap() })
+}
+
+/// Index into `ids` of the display to capture audio on.
+pub(crate) fn display_choice(
+    ids: &[u32],
+    main: u32,
+    ours: &std::collections::HashSet<u32>,
+) -> Option<usize> {
+    if ids.is_empty() {
         return None;
     }
-    let d: *mut AnyObject = unsafe { msg_send![&*displays, objectAtIndex: 0usize] };
-    NonNull::new(d).map(|_| unsafe { Retained::retain(d).unwrap() })
+    ids.iter()
+        .position(|&id| id == main && !ours.contains(&id))
+        .or_else(|| ids.iter().position(|id| !ours.contains(id)))
+        .or(Some(0))
 }
 
 fn nserror_description(error: *mut AnyObject) -> String {

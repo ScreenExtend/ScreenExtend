@@ -177,11 +177,20 @@ fn wide_limit_passes_overs_up_to_two() {
 /// Frames and zero-crossing frequency of the left channel of interleaved stereo at 48 kHz.
 fn measure(out: &[f32]) -> (usize, f64) {
     let frames = out.len() / 2;
+    // sign changes between samples clear of zero: the filter's onset ringing sits near 1e-8
+    // and would count as crossings
     let mut crossings = 0usize;
-    for i in 1..frames {
-        if (out[2 * (i - 1)] < 0.0) != (out[2 * i] < 0.0) {
+    let mut last: Option<bool> = None;
+    for i in 0..frames {
+        let x = out[2 * i];
+        if x.abs() < 1e-3 {
+            continue;
+        }
+        let neg = x < 0.0;
+        if last.is_some_and(|l| l != neg) {
             crossings += 1;
         }
+        last = Some(neg);
     }
     (frames, crossings as f64 / 2.0 / (frames as f64 / 48_000.0))
 }

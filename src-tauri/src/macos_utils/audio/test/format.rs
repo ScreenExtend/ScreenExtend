@@ -65,12 +65,7 @@ fn parses_interleaved_float_stereo_fast_path() {
 
 #[test]
 fn interleaved_stereo_f32_passthrough() {
-    let d = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 2,
-        kind: SampleKind::F32,
-        non_interleaved: false,
-    };
+    let d = AudioFormatDesc::new(48000, 2, SampleKind::F32, false);
     let src = f32_bytes(&[0.25, -0.5, 0.75, -1.0]);
     let mut out = [0.0f32; 4];
     let n = convert_interleaved(&src, 2, &d, &mut out);
@@ -80,12 +75,7 @@ fn interleaved_stereo_f32_passthrough() {
 
 #[test]
 fn interleaved_mono_duplicates_to_stereo() {
-    let d = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 1,
-        kind: SampleKind::F32,
-        non_interleaved: false,
-    };
+    let d = AudioFormatDesc::new(48000, 1, SampleKind::F32, false);
     let src = f32_bytes(&[0.3, -0.6]);
     let mut out = [0.0f32; 4];
     let n = convert_interleaved(&src, 2, &d, &mut out);
@@ -95,12 +85,7 @@ fn interleaved_mono_duplicates_to_stereo() {
 
 #[test]
 fn i16_scales_by_32768_not_32767() {
-    let d = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 2,
-        kind: SampleKind::I16,
-        non_interleaved: false,
-    };
+    let d = AudioFormatDesc::new(48000, 2, SampleKind::I16, false);
     let mut src = Vec::new();
     src.extend_from_slice(&i16::MIN.to_le_bytes()); // L = -1.0
     src.extend_from_slice(&i16::MAX.to_le_bytes()); // R ~ 0.99997
@@ -114,12 +99,7 @@ fn i16_scales_by_32768_not_32767() {
 #[test]
 fn downmix_5_1_uses_bs775_coefficients() {
     // 5.1 order: FL, FR, FC, LFE, BL, BR; LFE dropped, FC/BL/BR at -3 dB
-    let d = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 6,
-        kind: SampleKind::F32,
-        non_interleaved: false,
-    };
+    let d = AudioFormatDesc::new(48000, 6, SampleKind::F32, false);
     let (fl, fr, fc, lfe, bl, br) = (0.1f32, 0.2, 0.4, 0.9, 0.05, 0.06);
     let src = f32_bytes(&[fl, fr, fc, lfe, bl, br]);
     let mut out = [0.0f32; 2];
@@ -133,12 +113,7 @@ fn downmix_5_1_uses_bs775_coefficients() {
 #[test]
 fn clamps_out_of_range_sums() {
     // quad where the back channels push the sum past 1.0: must clamp, not wrap
-    let d = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 4,
-        kind: SampleKind::F32,
-        non_interleaved: false,
-    };
+    let d = AudioFormatDesc::new(48000, 4, SampleKind::F32, false);
     let src = f32_bytes(&[0.9, 0.9, 0.9, 0.9]);
     let mut out = [0.0f32; 2];
     convert_interleaved(&src, 1, &d, &mut out);
@@ -149,12 +124,7 @@ fn clamps_out_of_range_sums() {
 #[test]
 fn planar_stereo_f32_interleaves() {
     // two separate channel planes (the SCK layout)
-    let d = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 2,
-        kind: SampleKind::F32,
-        non_interleaved: true,
-    };
+    let d = AudioFormatDesc::new(48000, 2, SampleKind::F32, true);
     let left = f32_bytes(&[0.1, 0.2, 0.3]);
     let right = f32_bytes(&[-0.1, -0.2, -0.3]);
     let planes: [&[u8]; 2] = [&left, &right];
@@ -165,29 +135,87 @@ fn planar_stereo_f32_interleaves() {
 }
 
 #[test]
-fn parse_rejects_unknown_format() {
-    // no float flag, no signed-int flag: unsupported
-    let a = asbd(48000.0, 2, 0, 24, 6);
+fn parse_rejects_compressed_audio_and_reads_unsigned_pcm() {
+    let mut a = asbd(48000.0, 2, kAudioFormatFlagIsFloat, 32, 8);
+    a.mFormatID = u32::from_be_bytes(*b"aac ");
     assert!(parse_asbd(&a).is_err());
+    // no float flag, no signed flag: unsigned integers
+    let d = parse_asbd(&asbd(48000.0, 2, kAudioFormatFlagIsPacked, 8, 2)).unwrap();
+    assert_eq!(d.kind, SampleKind::U8);
+}
+
+#[test]
+fn parses_every_integer_layout_coreaudio_describes() {
+    use objc2_core_audio_types::{
+        kAudioFormatFlagIsAlignedHigh, kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsSignedInteger,
+    };
+    let s = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    let d = parse_asbd(&asbd(44100.0, 2, s, 24, 6)).unwrap();
+    assert_eq!(d.kind, SampleKind::I24);
+    assert_eq!(d.frame_stride, 6);
+    // 24 bits in a 32-bit word, low-aligned (no AlignedHigh flag, not packed)
+    let d = parse_asbd(&asbd(48000.0, 2, kAudioFormatFlagIsSignedInteger, 24, 8)).unwrap();
+    assert_eq!(
+        d.kind,
+        SampleKind::Int {
+            container: 4,
+            valid_bits: 24,
+            aligned_high: false,
+            signed: true
+        }
+    );
+    let d = parse_asbd(&asbd(
+        48000.0,
+        2,
+        kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsAlignedHigh,
+        24,
+        8,
+    ))
+    .unwrap();
+    assert_eq!(
+        d.kind,
+        SampleKind::Int {
+            container: 4,
+            valid_bits: 24,
+            aligned_high: true,
+            signed: true
+        }
+    );
+    let d = parse_asbd(&asbd(96000.0, 1, s | kAudioFormatFlagIsBigEndian, 16, 2)).unwrap();
+    assert!(d.big_endian);
+    let d = parse_asbd(&asbd(
+        44100.0,
+        2,
+        kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        64,
+        16,
+    ))
+    .unwrap();
+    assert_eq!(d.kind, SampleKind::F64);
+    // planar: mBytesPerFrame is one channel's sample
+    let d = parse_asbd(&asbd(
+        48000.0,
+        12,
+        kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsNonInterleaved,
+        32,
+        4,
+    ))
+    .unwrap();
+    assert_eq!(
+        (d.kind, d.channels, d.non_interleaved),
+        (SampleKind::I32, 12, true)
+    );
+    // a fractional nominal rate rounds
+    let d = parse_asbd(&asbd(44099.6, 2, kAudioFormatFlagIsFloat, 32, 8)).unwrap();
+    assert_eq!(d.sample_rate, 44100);
 }
 
 /// The fast path is a `copy_nonoverlapping` plus a clamp pass, so it has to agree with the
 /// per-sample general path.
 #[test]
 fn the_fast_path_agrees_with_the_general_one() {
-    let fast = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 2,
-        kind: SampleKind::F32,
-        non_interleaved: false,
-    };
+    let fast = AudioFormatDesc::new(48000, 2, SampleKind::F32, false);
     assert!(fast.is_fast_path());
-    // same layout, a rate the fast path does not claim, so this one goes the long way round
-    let slow = AudioFormatDesc {
-        sample_rate: 44100,
-        ..fast
-    };
-    assert!(!slow.is_fast_path());
 
     let vals: Vec<f32> = (0..64)
         .map(|i| (i as f32 - 32.0) / 16.0) // spans well past +-1 in both directions
@@ -197,7 +225,8 @@ fn the_fast_path_agrees_with_the_general_one() {
     let mut a = vec![0.0f32; vals.len()];
     let mut b = vec![0.0f32; vals.len()];
     let n_fast = convert_interleaved(&src, vals.len() / 2, &fast, &mut a);
-    let n_slow = convert_interleaved(&src, vals.len() / 2, &slow, &mut b);
+    let n_slow =
+        crate::streamer::audio::pcm::convert_frames(&src, vals.len() / 2, 8, &fast, &mut b);
     assert_eq!(n_fast, n_slow);
     assert_eq!(a, b);
     // and it still clamps, which is the one thing a bare memcpy would drop
@@ -209,12 +238,7 @@ fn the_fast_path_agrees_with_the_general_one() {
 /// A short source must not be read past, and a short destination must not be written past.
 #[test]
 fn the_fast_path_stops_at_whichever_buffer_runs_out_first() {
-    let d = AudioFormatDesc {
-        sample_rate: 48000,
-        channels: 2,
-        kind: SampleKind::F32,
-        non_interleaved: false,
-    };
+    let d = AudioFormatDesc::new(48000, 2, SampleKind::F32, false);
     let src = f32_bytes(&[0.1, 0.2, 0.3, 0.4]);
 
     let mut small = [0.0f32; 2];

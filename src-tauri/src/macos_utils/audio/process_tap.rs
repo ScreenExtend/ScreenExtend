@@ -12,13 +12,13 @@ use objc2_core_audio::{
     kAudioAggregateDeviceSubDeviceListKey, kAudioAggregateDeviceTapAutoStartKey,
     kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePropertyDeviceUID,
     kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioHardwarePropertyDefaultSystemOutputDevice, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioSubDeviceUIDKey,
-    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
-    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
-    AudioDeviceStop, AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice,
-    AudioObjectAddPropertyListener, AudioObjectGetPropertyData, AudioObjectID,
-    AudioObjectPropertyAddress, AudioObjectPropertyListenerProc, AudioObjectRemovePropertyListener,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
+    kAudioTapPropertyFormat, AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID,
+    AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop, AudioHardwareCreateAggregateDevice,
+    AudioHardwareDestroyAggregateDevice, AudioObjectAddPropertyListener,
+    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
+    AudioObjectPropertyListenerProc, AudioObjectRemovePropertyListener,
 };
 use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, AudioTimeStampFlags};
 use objc2_core_foundation::CFString;
@@ -28,6 +28,8 @@ use super::{AudioCaptureError, AudioFrameSink, AudioSource, ControlMsg};
 use crate::streamer::audio::AudioDiagnostics;
 
 const SILENCE_THRESHOLD: f32 = 1.0 / 32768.0;
+/// Source frames converted per piece; an IOProc block larger than this is taken in pieces.
+const SCRATCH_FRAMES: usize = 8192;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const CATAP_UNMUTED: isize = 0;
 
@@ -63,6 +65,8 @@ struct IoCtx {
     producer: Arc<super::ring::Producer>,
     desc: AudioFormatDesc,
     scratch: UnsafeCell<Box<[f32]>>,
+    /// converts a tap that stayed off 48 kHz; a pass-through at 48 kHz
+    to48k: UnsafeCell<crate::streamer::audio::resample::To48k>,
     nonsilent_samples: AtomicU64,
     diag: Arc<AudioDiagnostics>,
 }
@@ -107,72 +111,30 @@ extern "C-unwind" fn tap_ioproc(
     let bufs = unsafe { std::slice::from_raw_parts(list.mBuffers.as_ptr(), nbuf) };
 
     let desc = &ctx.desc;
-    let bps = match desc.kind {
-        format::SampleKind::F32 | format::SampleKind::I32 => 4,
-        format::SampleKind::I16 => 2,
-    };
-    // SAFETY: only this thread touches the scratch cell
-    let scratch: &mut [f32] = unsafe { &mut *ctx.scratch.get() };
-
-    let written = if desc.non_interleaved {
-        let ch = nbuf.min(8);
-        let mut planes: [&[u8]; 8] = [&[][..]; 8];
-        let frames = if bufs[0].mData.is_null() {
-            0
-        } else {
-            bufs[0].mDataByteSize as usize / bps
-        };
-        let mut ok = true;
-        for (i, p) in planes.iter_mut().enumerate().take(ch) {
-            let b = &bufs[i];
-            if b.mData.is_null() {
-                ok = false;
-                break;
+    // SAFETY: only this thread touches the scratch and the converter
+    let (scratch, to48k) = unsafe { (&mut *ctx.scratch.get(), &mut *ctx.to48k.get()) };
+    let t0 = block_host_ns(in_input_time);
+    let rate = desc.sample_rate.max(1) as u64;
+    // SAFETY: the HAL's buffers are live for the callback
+    unsafe {
+        format::convert_buffer_list(bufs, desc, scratch, to48k, |frame, offset| {
+            let nonsilent = frame.iter().filter(|x| x.abs() > SILENCE_THRESHOLD).count() as u64;
+            if nonsilent > 0 {
+                ctx.nonsilent_samples
+                    .fetch_add(nonsilent, Ordering::Relaxed);
             }
-            // SAFETY: `mData` points at `mDataByteSize` bytes of channel `i`'s plane
-            *p = unsafe {
-                std::slice::from_raw_parts(b.mData as *const u8, b.mDataByteSize as usize)
+            let at = if t0 == 0 {
+                0
+            } else {
+                t0 + offset as u64 * 1_000_000_000 / rate
             };
-        }
-        if !ok {
-            return 0;
-        }
-        format::convert_planar(&planes[..ch], frames, desc, scratch)
-    } else {
-        let b0 = &bufs[0];
-        if b0.mData.is_null() {
-            return 0;
-        }
-        let stride = desc.channels as usize * bps;
-        if stride == 0 {
-            return 0;
-        }
-        let frames = b0.mDataByteSize as usize / stride;
-        // SAFETY: `mData` points at `mDataByteSize` bytes of interleaved frames
-        let src =
-            unsafe { std::slice::from_raw_parts(b0.mData as *const u8, b0.mDataByteSize as usize) };
-        format::convert_interleaved(src, frames, desc, scratch)
-    };
-
-    if written == 0 {
-        return 0;
-    }
-    let frame = &scratch[..written];
-    let mut nonsilent = 0u64;
-    for &x in frame.iter() {
-        if x.abs() > SILENCE_THRESHOLD {
-            nonsilent += 1;
-        }
-    }
-    if nonsilent > 0 {
-        ctx.nonsilent_samples
-            .fetch_add(nonsilent, Ordering::Relaxed);
-    }
-    let dropped = ctx.producer.push_at(frame, block_host_ns(in_input_time));
-    if dropped > 0 {
-        ctx.diag
-            .dropped_backpressure
-            .fetch_add(dropped as u64, Ordering::Relaxed);
+            let dropped = ctx.producer.push_at(frame, at);
+            if dropped > 0 {
+                ctx.diag
+                    .dropped_backpressure
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+        });
     }
     0
 }
@@ -184,21 +146,24 @@ struct TapResources {
     io_proc: AudioDeviceIOProcID,
     ctx: *mut IoCtx,
     started: bool,
-    /// the user's default output device, and its rate before it was forced to 48 kHz
-    restore_rate: Option<(AudioObjectID, f64)>,
+    /// The output device whose rate change rebuilds the tap at the new rate.
+    rate_listener: Option<(AudioObjectID, *mut ListenerCtx)>,
 }
 
 impl Drop for TapResources {
     fn drop(&mut self) {
-        if let Some((dev, rate)) = self.restore_rate.take() {
-            let st = set_nominal_sample_rate(dev, rate);
-            if st == 0 {
-                crate::tprintln!("audio: restored output device {dev} to {rate} Hz");
-            } else {
-                crate::teprintln!(
-                    "audio: could not restore output device {dev} to {rate} Hz (OSStatus {st}); \
-                     it is still at 48000 Hz"
+        if let Some((dev, ctx)) = self.rate_listener.take() {
+            let addr = rate_listener_address();
+            let listener: AudioObjectPropertyListenerProc = Some(default_device_listener);
+            // SAFETY: removing the listener registered with this address and clientData
+            unsafe {
+                let _ = AudioObjectRemovePropertyListener(
+                    dev,
+                    NonNull::from(&addr),
+                    listener,
+                    ctx as *mut c_void,
                 );
+                drop(Box::from_raw(ctx));
             }
         }
         unsafe {
@@ -243,6 +208,14 @@ extern "C-unwind" fn default_device_listener(
     let ctx = unsafe { &*(client_data as *const ListenerCtx) };
     let _ = ctx.tx.try_send(ControlMsg::Reacquire);
     0
+}
+
+fn rate_listener_address() -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyNominalSampleRate,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    }
 }
 
 fn default_device_listener_address() -> AudioObjectPropertyAddress {
@@ -314,36 +287,17 @@ impl ProcessTapCapture {
             io_proc: None,
             ctx: ptr::null_mut(),
             started: false,
-            restore_rate: None,
+            rate_listener: None,
         };
 
         let asbd = read_tap_format(tap_id)?;
         let desc = format::parse_asbd(&asbd)
             .map_err(|e| AudioCaptureError::Setup(format!("tap ASBD parse: {e}")))?;
 
-        let output_dev = read_default_system_output_device()?;
+        // the output the user hears; the tap captures what plays on it, at its own rate, and the
+        // converter takes any rate to 48 kHz, so the user's device is left as it is
+        let output_dev = read_default_output_device()?;
         let output_uid = read_device_uid(output_dev)?;
-
-        // the tap delivers at the output device's rate and nothing downstream resamples, so force
-        // 48 kHz; it is the user's own interface, so the old rate is restored on teardown
-        let prior_rate = super::legacy::hal::nominal_sample_rate(output_dev);
-        match prior_rate {
-            Some(r) if (r - 48_000.0).abs() < 1.0 => {}
-            _ => {
-                let st = set_nominal_sample_rate(output_dev, 48_000.0);
-                crate::tprintln!(
-                    "audio: output device {output_dev} was {} Hz; set to 48000 (OSStatus {st})",
-                    prior_rate
-                        .map(|r| format!("{r}"))
-                        .unwrap_or_else(|| "unreadable".into())
-                );
-                if st == 0 {
-                    if let Some(r) = prior_rate {
-                        resources.restore_rate = Some((output_dev, r));
-                    }
-                }
-            }
-        }
 
         let aggregate_id = create_aggregate_device(&output_uid, &tap_uuid_string)?;
         resources.aggregate_id = aggregate_id;
@@ -371,18 +325,16 @@ impl ProcessTapCapture {
                 desc
             }
         };
-        if desc.sample_rate != 48_000 {
-            return Err(AudioCaptureError::Setup(format!(
-                "tap delivers {} Hz, not 48000; deferring to SCK backend",
-                desc.sample_rate
-            )));
-        }
-
-        let scratch = vec![0.0f32; 8192 * format::OUT_CHANNELS].into_boxed_slice();
+        let scratch = vec![0.0f32; SCRATCH_FRAMES * format::OUT_CHANNELS].into_boxed_slice();
         let ctx = Box::into_raw(Box::new(IoCtx {
             producer: Arc::clone(&sink.producer),
             desc,
             scratch: UnsafeCell::new(scratch),
+            // built here, never in the IOProc
+            to48k: UnsafeCell::new(crate::streamer::audio::resample::To48k::with_rate(
+                desc.sample_rate,
+                SCRATCH_FRAMES,
+            )),
             nonsilent_samples: AtomicU64::new(0),
             diag: Arc::clone(&sink.diagnostics),
         }));
@@ -418,6 +370,29 @@ impl ProcessTapCapture {
             )));
         }
         resources.started = true;
+
+        // another app changing the device's rate changes what the tap delivers; rebuild then
+        if let Some(tx) = sink.control_tx.clone() {
+            let ctx = Box::into_raw(Box::new(ListenerCtx { tx }));
+            let addr = rate_listener_address();
+            let listener: AudioObjectPropertyListenerProc = Some(default_device_listener);
+            // SAFETY: `ctx` outlives the registration; TapResources removes it before freeing
+            let st = unsafe {
+                AudioObjectAddPropertyListener(
+                    output_dev,
+                    NonNull::from(&addr),
+                    listener,
+                    ctx as *mut c_void,
+                )
+            };
+            if st == 0 {
+                resources.rate_listener = Some((output_dev, ctx));
+            } else {
+                // SAFETY: not registered
+                drop(unsafe { Box::from_raw(ctx) });
+                crate::teprintln!("audio: output rate listener registration failed ({st})");
+            }
+        }
 
         sink.diagnostics
             .sample_rate
@@ -576,19 +551,19 @@ unsafe fn get_property<T: Copy>(obj: AudioObjectID, selector: u32, out: &mut T) 
     }
 }
 
-fn read_default_system_output_device() -> Result<AudioObjectID, AudioCaptureError> {
+fn read_default_output_device() -> Result<AudioObjectID, AudioCaptureError> {
     let mut dev: AudioObjectID = 0;
     // SAFETY: reading an AudioObjectID property off the system object
     let st = unsafe {
         get_property(
             kAudioObjectSystemObject as AudioObjectID,
-            kAudioHardwarePropertyDefaultSystemOutputDevice,
+            kAudioHardwarePropertyDefaultOutputDevice,
             &mut dev,
         )
     };
     if st != 0 || dev == 0 {
         return Err(AudioCaptureError::Setup(format!(
-            "read default system output device failed (OSStatus {st})"
+            "read default output device failed (OSStatus {st})"
         )));
     }
     Ok(dev)
@@ -668,26 +643,6 @@ fn set_aggregate_buffer_size(aggregate_id: AudioObjectID, diagnostics: &AudioDia
         before.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
         granted as f64 / 48.0
     );
-}
-
-fn set_nominal_sample_rate(dev: AudioObjectID, rate: f64) -> i32 {
-    let addr = AudioObjectPropertyAddress {
-        mSelector: kAudioDevicePropertyNominalSampleRate,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut r = rate;
-    // SAFETY: setting a f64 device property
-    unsafe {
-        objc2_core_audio::AudioObjectSetPropertyData(
-            dev,
-            NonNull::from(&addr),
-            0,
-            ptr::null(),
-            std::mem::size_of::<f64>() as u32,
-            NonNull::new(&mut r as *mut f64 as *mut c_void).unwrap(),
-        )
-    }
 }
 
 #[repr(C)]

@@ -266,3 +266,24 @@ pub fn buffer_frame_size(dev: AudioObjectID) -> Option<u32> {
 pub fn set_buffer_frame_size(dev: AudioObjectID, frames: u32) -> i32 {
     set_pod(dev, &global(SEL_BUFFER_FRAME_SIZE), &frames)
 }
+
+const SEL_TRANSPORT_TYPE: u32 = u32::from_be_bytes(*b"tran");
+const TRANSPORT_BUILT_IN: u32 = u32::from_be_bytes(*b"bltn");
+
+pub fn is_built_in(dev: AudioObjectID) -> bool {
+    get_pod::<u32>(dev, &global(SEL_TRANSPORT_TYPE)) == Some(TRANSPORT_BUILT_IN)
+}
+
+/// Every output-capable device other than `except_uid`, as `(uid, built_in)`, in HAL order.
+pub fn output_devices(except_uid: &str) -> Vec<(String, bool)> {
+    all_devices()
+        .into_iter()
+        .filter_map(|d| {
+            let uid = device_uid(d)?;
+            if uid == except_uid || !has_output_channels(d) {
+                return None;
+            }
+            Some((uid, is_built_in(d)))
+        })
+        .collect()
+}

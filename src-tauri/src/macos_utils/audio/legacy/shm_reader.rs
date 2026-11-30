@@ -4,7 +4,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2_core_audio::{
     AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
@@ -103,29 +103,143 @@ impl CaptureTargets {
     }
 }
 
+/// What identifies one instance of the segment. The driver unlinks and recreates it every time
+/// it loads (a `coreaudiod` restart), and a mapping of the old one stays valid but frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SegmentId {
+    /// `st_ino` from `fstat`, 0 where the kernel does not fill it in for shared memory
+    pub inode: u64,
+    pub write_pos: u64,
+    pub read_pos: u64,
+    pub generation: u64,
+}
+
+/// Is `fresh` a different segment from `current`? The inode decides when both have one;
+/// otherwise the counters do, read while `current` is stalled so its side is not moving.
+pub(crate) fn segment_replaced(current: SegmentId, fresh: SegmentId) -> bool {
+    if current.inode != 0 && fresh.inode != 0 {
+        return current.inode != fresh.inode;
+    }
+    current.write_pos != fresh.write_pos
+        || current.read_pos != fresh.read_pos
+        || current.generation != fresh.generation
+}
+
+/// How long `writePos` may stand still before the reader checks the segment was not replaced.
+/// Silence also stalls it (no client doing IO), so this is a cheap check, not an error.
+pub(crate) const STALL_RECHECK: Duration = Duration::from_millis(500);
+
+pub(crate) fn recheck_due(since_progress: Duration, since_check: Duration, nudged: bool) -> bool {
+    nudged || (since_progress >= STALL_RECHECK && since_check >= STALL_RECHECK)
+}
+
 struct ShmMap {
     base: *mut c_void,
     /// False when the segment could only be opened read-only: `readPos` cannot be published and
     /// the driver's overrun accounting stays off.
     writable: bool,
+    inode: u64,
 }
 
 unsafe impl Send for ShmMap {}
 
+/// `shm_open` read-write if allowed, else read-only. `(fd, writable)`.
+fn open_segment_fd() -> Option<(i32, bool)> {
+    let cname = CString::new(SHM_NAME).ok()?;
+    // Read-write first, so the driver can be told how far behind we are; a segment created
+    // under a restrictive coreaudiod umask may still grant read-only, which works for capture.
+    let (fd, writable) = unsafe {
+        match libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0) {
+            d if d >= 0 => (d, true),
+            _ => (libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0), false),
+        }
+    };
+    (fd >= 0).then_some((fd, writable))
+}
+
+fn fd_inode(fd: i32) -> u64 {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        st.st_ino
+    } else {
+        0
+    }
+}
+
+/// What the probe makes of the segment's header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentLayout {
+    Current,
+    /// our magic with another layout: an older driver, which needs updating
+    Stale,
+    /// absent, unreadable or mid-rewrite: capture would fall back to HAL input
+    Unavailable,
+}
+
+/// Classify the segment by its header alone. Maps one page read-only, so a short segment from
+/// an older layout can still be read, and logs nothing: the probe runs every couple of seconds.
+pub fn segment_layout() -> SegmentLayout {
+    let Some((fd, _)) = open_segment_fd() else {
+        return SegmentLayout::Unavailable;
+    };
+    let base = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            HEADER_BYTES,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    unsafe { libc::close(fd) };
+    if base == libc::MAP_FAILED {
+        return SegmentLayout::Unavailable;
+    }
+    let u32_at =
+        |off: usize| unsafe { ptr::read_unaligned((base as *const u8).add(off) as *const u32) };
+    let layout = if u32_at(OFF_MAGIC) != SHM_MAGIC {
+        SegmentLayout::Unavailable
+    } else if header_mismatch(u32_at).is_some() {
+        SegmentLayout::Stale
+    } else {
+        SegmentLayout::Current
+    };
+    unsafe { libc::munmap(base, HEADER_BYTES) };
+    layout
+}
+
+/// The first header field that is not what this build expects, as `(name, got, want)`.
+fn header_mismatch(u32_at: impl Fn(usize) -> u32) -> Option<(&'static str, u32, u32)> {
+    let checks = [
+        ("magic", u32_at(OFF_MAGIC), SHM_MAGIC),
+        ("version", u32_at(OFF_VERSION), LAYOUT_VERSION),
+        (
+            "header_bytes",
+            u32_at(OFF_HEADER_BYTES),
+            HEADER_BYTES as u32,
+        ),
+        ("capacity", u32_at(OFF_CAPACITY), RING_CAPACITY as u32),
+        ("channels", u32_at(OFF_CHANNELS), 2),
+        ("sample_rate", u32_at(OFF_SAMPLE_RATE), 48_000),
+        (
+            "sample_format",
+            u32_at(OFF_SAMPLE_FORMAT),
+            FORMAT_F32_INTERLEAVED,
+        ),
+    ];
+    checks.into_iter().find(|(_, got, want)| got != want)
+}
+
 impl ShmMap {
     fn open() -> Option<ShmMap> {
-        let cname = CString::new(SHM_NAME).ok()?;
-        // Read-write first, so the driver can be told how far behind we are; a segment created
-        // under a restrictive coreaudiod umask may still grant read-only, which works for capture.
-        let (fd, writable) = unsafe {
-            match libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0) {
-                d if d >= 0 => (d, true),
-                _ => (libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0), false),
-            }
-        };
-        if fd < 0 {
-            return None;
-        }
+        Self::open_inner(false)
+    }
+
+    /// `quiet` for the stall recheck, which may find a half-written header every 500 ms.
+    fn open_inner(quiet: bool) -> Option<ShmMap> {
+        let (fd, writable) = open_segment_fd()?;
+        let inode = fd_inode(fd);
         let prot = if writable {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
@@ -145,11 +259,24 @@ impl ShmMap {
         if base == libc::MAP_FAILED {
             return None;
         }
-        let map = ShmMap { base, writable };
-        if !map.header_valid() {
+        let map = ShmMap {
+            base,
+            writable,
+            inode,
+        };
+        if !map.header_valid(quiet) {
             return None;
         }
         Some(map)
+    }
+
+    fn id(&self) -> SegmentId {
+        SegmentId {
+            inode: self.inode,
+            write_pos: self.atomic_u64_at(OFF_WRITE_POS).load(Ordering::Acquire),
+            read_pos: self.atomic_u64_at(OFF_READ_POS).load(Ordering::Acquire),
+            generation: self.atomic_u64_at(OFF_GENERATION).load(Ordering::Acquire),
+        }
     }
 
     #[inline]
@@ -230,34 +357,17 @@ impl ShmMap {
         }
     }
 
-    fn header_valid(&self) -> bool {
-        let checks = [
-            ("magic", self.u32_at(OFF_MAGIC), SHM_MAGIC),
-            ("version", self.u32_at(OFF_VERSION), LAYOUT_VERSION),
-            (
-                "header_bytes",
-                self.u32_at(OFF_HEADER_BYTES),
-                HEADER_BYTES as u32,
-            ),
-            ("capacity", self.u32_at(OFF_CAPACITY), RING_CAPACITY as u32),
-            ("channels", self.u32_at(OFF_CHANNELS), 2),
-            ("sample_rate", self.u32_at(OFF_SAMPLE_RATE), 48_000),
-            (
-                "sample_format",
-                self.u32_at(OFF_SAMPLE_FORMAT),
-                FORMAT_F32_INTERLEAVED,
-            ),
-        ];
-        for (name, got, want) in checks {
-            if got != want {
-                crate::teprintln!(
-                    "audio(legacy): shared segment header rejected: {name} is {got}, expected \
-                     {want} (driver and host layouts differ: reinstall the audio driver)"
-                );
-                return false;
-            }
+    fn header_valid(&self, quiet: bool) -> bool {
+        let Some((name, got, want)) = header_mismatch(|off| self.u32_at(off)) else {
+            return true;
+        };
+        if !quiet {
+            crate::teprintln!(
+                "audio(legacy): shared segment header rejected: {name} is {got}, expected {want} \
+                 (driver and host layouts differ: reinstall the audio driver)"
+            );
         }
-        true
+        false
     }
 }
 
@@ -274,16 +384,25 @@ pub struct Reader {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     hal_input: Option<HalInputProc>,
+    nudge: Arc<AtomicBool>,
 }
 
 impl Reader {
     pub fn transport(&self) -> Transport {
         self.transport
     }
+
+    /// Ask the shm thread to check the segment was not replaced, without waiting for a stall.
+    /// For a device-list change, which is how a `coreaudiod` restart shows up.
+    pub fn nudge(&self) {
+        self.nudge.store(true, Ordering::Relaxed);
+    }
 }
 
-impl Drop for Reader {
-    fn drop(&mut self) {
+impl Reader {
+    /// Stop pushing into the targets. Idempotent; call before starting a replacement, since the
+    /// encoder ring takes one producer at a time.
+    pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -292,14 +411,22 @@ impl Drop for Reader {
     }
 }
 
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 pub fn start(device_id: AudioObjectID, mut targets: CaptureTargets) -> Reader {
     if let Some(map) = ShmMap::open() {
         let stop = Arc::new(AtomicBool::new(false));
+        let nudge = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let nudge_thread = Arc::clone(&nudge);
         let targets_for_fallback = targets.clone();
         match std::thread::Builder::new()
             .name("se-audio-shm".into())
-            .spawn(move || shm_reader_loop(map, targets, stop_thread))
+            .spawn(move || shm_reader_loop(map, targets, stop_thread, nudge_thread))
         {
             Ok(join) => {
                 crate::tprintln!("audio(legacy): capture transport = shm ({SHM_NAME})");
@@ -308,6 +435,7 @@ pub fn start(device_id: AudioObjectID, mut targets: CaptureTargets) -> Reader {
                     stop,
                     join: Some(join),
                     hal_input: None,
+                    nudge,
                 };
             }
             Err(e) => {
@@ -329,6 +457,7 @@ pub fn start(device_id: AudioObjectID, mut targets: CaptureTargets) -> Reader {
         stop: Arc::new(AtomicBool::new(false)),
         join: None,
         hal_input,
+        nudge: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -339,38 +468,73 @@ pub fn start(device_id: AudioObjectID, mut targets: CaptureTargets) -> Reader {
 /// cycle (128 frames at 48 kHz).
 const POLL_INTERVAL: Duration = Duration::from_micros(250);
 
-fn shm_reader_loop(map: ShmMap, targets: CaptureTargets, stop: Arc<AtomicBool>) {
+fn shm_reader_loop(
+    mut map: ShmMap,
+    targets: CaptureTargets,
+    stop: Arc<AtomicBool>,
+    nudge: Arc<AtomicBool>,
+) {
     // Not a Mach time-constraint policy: that declares a periodic deadline, and a thread that
     // sleeps on an unrelated interval cannot honour it and gets demoted anyway. A memcpy and a
     // ring push need only `user_interactive`.
     crate::macos_utils::streamer::qos::pin_current_thread_user_interactive();
 
     let mask = RING_CAPACITY - 1;
-    let write_pos = map.atomic_u64_at(OFF_WRITE_POS);
-    let generation = map.atomic_u64_at(OFF_GENERATION);
+    let write_pos = |m: &ShmMap| m.atomic_u64_at(OFF_WRITE_POS).load(Ordering::Acquire);
+    let generation = |m: &ShmMap| m.atomic_u64_at(OFF_GENERATION).load(Ordering::Acquire);
+    let reacquire = || {
+        if let Some(tx) = &targets.control_tx {
+            let _ = tx.try_send(ControlMsg::Reacquire);
+        }
+    };
 
-    let mut read_pos = write_pos.load(Ordering::Acquire);
-    let mut last_gen = generation.load(Ordering::Acquire);
+    let mut read_pos = write_pos(&map);
+    let mut last_gen = generation(&map);
     let mut scratch = vec![0.0f32; DRAIN_CHUNK];
     map.publish_read_pos(read_pos);
+    let mut last_progress = Instant::now();
+    let mut last_check = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let gen = generation.load(Ordering::Acquire);
+        let gen = generation(&map);
         if gen != last_gen {
             last_gen = gen;
-            read_pos = write_pos.load(Ordering::Acquire);
+            read_pos = write_pos(&map);
             map.publish_read_pos(read_pos);
-            if let Some(tx) = &targets.control_tx {
-                let _ = tx.try_send(ControlMsg::Reacquire);
-            }
+            reacquire();
             continue;
         }
 
-        let w0 = write_pos.load(Ordering::Acquire);
+        let w0 = write_pos(&map);
         if w0 == read_pos {
+            let now = Instant::now();
+            let nudged = nudge.swap(false, Ordering::Relaxed);
+            if recheck_due(now - last_progress, now - last_check, nudged) {
+                last_check = now;
+                // the driver recreated the segment (coreaudiod restarted): this mapping will
+                // never move again
+                let before = map.id();
+                if let Some(fresh) = ShmMap::open_inner(true) {
+                    let fresh_id = fresh.id();
+                    // a write landing between the two reads would look like a new segment
+                    if map.id() == before && segment_replaced(before, fresh_id) {
+                        crate::tprintln!(
+                            "audio(legacy): shared segment was recreated by the driver; remapped"
+                        );
+                        map = fresh;
+                        read_pos = write_pos(&map);
+                        last_gen = generation(&map);
+                        map.publish_read_pos(read_pos);
+                        last_progress = now;
+                        reacquire();
+                        continue;
+                    }
+                }
+            }
             std::thread::sleep(POLL_INTERVAL);
             continue;
         }
+        last_progress = Instant::now();
         let (new_read, avail, lapped) = clamp_read(read_pos, w0, RING_CAPACITY as u64);
         if lapped {
             targets
@@ -385,7 +549,7 @@ fn shm_reader_loop(map: ShmMap, targets: CaptureTargets, stop: Arc<AtomicBool>) 
         let block_ns = map.host_ns_at(read_pos);
         map.copy_ring((read_pos as usize) & mask, &mut scratch[..n]);
 
-        let w1 = write_pos.load(Ordering::Acquire);
+        let w1 = write_pos(&map);
         if w1.wrapping_sub(read_pos) > RING_CAPACITY as u64 {
             read_pos = w1;
             map.publish_read_pos(read_pos);
@@ -432,10 +596,7 @@ extern "C-unwind" fn input_ioproc(
         return 0;
     }
     let desc = &ctx.desc;
-    let bps = match desc.kind {
-        format::SampleKind::F32 | format::SampleKind::I32 => 4,
-        format::SampleKind::I16 => 2,
-    };
+    let bps = desc.bytes_per_sample();
     let scratch = unsafe { &mut *ctx.scratch.get() };
 
     // Run the delivered layout through the converter the native backends use instead of

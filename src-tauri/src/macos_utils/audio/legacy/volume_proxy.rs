@@ -19,19 +19,50 @@ pub fn compute_gain(scalar: f32, muted: bool) -> f32 {
     }
 }
 
+/// Software gain for the monitor once the real device has been asked to follow. A device that
+/// took the hardware volume already plays at that level, and scaling the samples as well would
+/// apply it twice (50% sounding like 25%).
+#[inline]
+pub fn monitor_gain(scalar: f32, muted: bool, hw_volume_ok: bool) -> f32 {
+    if hw_volume_ok {
+        compute_gain(1.0, muted)
+    } else {
+        compute_gain(scalar, muted)
+    }
+}
+
 pub fn apply(our_device: AudioObjectID, real_device: AudioObjectID, gain: &MonitorGain) {
     let scalar = hal::output_volume_scalar(our_device).unwrap_or(1.0);
     let muted = hal::output_mute(our_device).unwrap_or(false);
-    gain.set(compute_gain(scalar, muted));
 
-    if real_device != 0 {
-        // A device that rejects volume or mute control makes the volume keys look dead: report
-        // each refusal once per device, not per property notification (one per keystroke).
-        let vol = hal::set_output_volume_scalar(real_device, scalar);
-        let mute = hal::set_output_mute(real_device, muted);
-        if vol != 0 || mute != 0 {
-            warn_once(real_device, vol, mute);
-        }
+    if real_device == 0 {
+        gain.set(compute_gain(scalar, muted));
+        return;
+    }
+    // A device that rejects volume or mute control makes the volume keys look dead: report
+    // each refusal once per device, not per property notification (one per keystroke).
+    let vol = hal::set_output_volume_scalar(real_device, scalar);
+    let mute = hal::set_output_mute(real_device, muted);
+    if vol != 0 || mute != 0 {
+        warn_once(real_device, vol, mute);
+    }
+    gain.set(monitor_gain(scalar, muted, vol == 0));
+}
+
+/// Start the virtual device's volume and mute from the real device's.
+///
+/// The driver comes up at full volume, unmuted, and [`apply`] mirrors virtual onto real: without
+/// this the first session after boot (or after switching devices) would blast the real output.
+/// A device with no readable volume keeps whatever the virtual device has.
+pub fn seed_from_real(our_device: AudioObjectID, real_device: AudioObjectID) {
+    if real_device == 0 || our_device == 0 {
+        return;
+    }
+    if let Some(v) = hal::output_volume_scalar(real_device) {
+        let _ = hal::set_output_volume_scalar(our_device, v);
+    }
+    if let Some(m) = hal::output_mute(real_device) {
+        let _ = hal::set_output_mute(our_device, m);
     }
 }
 

@@ -75,6 +75,78 @@ pub fn setpoint_frames(dst_frames: usize, bump: usize) -> usize {
     base.saturating_add(bump).min(MAX_SETPOINT_FRAMES)
 }
 
+/// [`setpoint_frames`] in monitor-ring frames (48 kHz), which is what the backlog is counted in.
+/// `ratio` is 48 kHz over the output rate.
+#[inline]
+pub fn setpoint_src_frames(dst_frames: usize, bump: usize, ratio: f64) -> usize {
+    (setpoint_frames(dst_frames, bump) as f64 * ratio).round() as usize
+}
+
+/// Samples to throw away so a backlog of `available` comes down to `target`, kept to whole
+/// stereo frames.
+#[inline]
+pub fn backlog_to_drop(available: usize, target: usize) -> usize {
+    available.saturating_sub(target) & !1
+}
+
+/// Drain the monitor ring down to `target` samples. Whatever piled up while nothing was playing
+/// is stale, and the ring drops new samples when full, so it would otherwise sit in front of
+/// every sound from here on. Only call with no IOProc reading the ring.
+pub fn skip_backlog(monitor: &ring::Consumer, target: usize) -> usize {
+    let mut left = backlog_to_drop(monitor.available(), target);
+    let total = left;
+    let mut sink = [0.0f32; 1024];
+    while left > 0 {
+        let chunk = left.min(sink.len());
+        let n = monitor.pop(&mut sink[..chunk]);
+        if n == 0 {
+            break;
+        }
+        left -= n;
+    }
+    total - left
+}
+
+/// Write one output buffer of an IOProc. Channels are numbered across all the device's buffers:
+/// channel 0 gets left, 1 gets right, the rest silence, and a device with a single channel in
+/// total gets the mono mix. `stereo` is interleaved L/R; frames past its end are zeroed.
+///
+/// Per buffer, so a device with one stereo buffer per pair (Multi-Output, aggregates, USB
+/// interfaces) is laid out right instead of being treated as planar.
+pub fn fill_buffer(
+    out: &mut [f32],
+    channels: usize,
+    first_channel: usize,
+    total_channels: usize,
+    stereo: &[f32],
+) {
+    if channels == 0 || (total_channels > 1 && first_channel >= 2) {
+        out.fill(0.0);
+        return;
+    }
+    let frames = stereo.len() / 2;
+    let mut chunks = out.chunks_exact_mut(channels);
+    for (f, frame) in chunks.by_ref().enumerate() {
+        let (l, r) = if f < frames {
+            (stereo[2 * f], stereo[2 * f + 1])
+        } else {
+            (0.0, 0.0)
+        };
+        for (c, s) in frame.iter_mut().enumerate() {
+            *s = if total_channels == 1 {
+                (l + r) * 0.5
+            } else {
+                match first_channel + c {
+                    0 => l,
+                    1 => r,
+                    _ => 0.0,
+                }
+            };
+        }
+    }
+    chunks.into_remainder().fill(0.0);
+}
+
 struct IoCtx {
     monitor: Arc<ring::Consumer>,
     gain: Arc<MonitorGain>,
@@ -84,6 +156,8 @@ struct IoCtx {
     trim: UnsafeCell<f64>,
     hist: UnsafeCell<[f32; 2]>,
     src_scratch: UnsafeCell<Box<[f32]>>,
+    /// one callback's resampled, gained stereo, before it is laid out across the buffers
+    out_scratch: UnsafeCell<Box<[f32]>>,
     underruns: AtomicU32,
     /// extra setpoint frames bought by underruns; only ever read and written by the IOProc, but an
     /// atomic so the control thread can report it without a lock on the real-time path
@@ -114,16 +188,10 @@ extern "C-unwind" fn playthrough_ioproc(
     let out_bufs = unsafe { std::slice::from_raw_parts(out_list.mBuffers.as_ptr(), nbuf) };
 
     let b0 = &out_bufs[0];
-    if b0.mData.is_null() {
-        return 0;
-    }
-    let dst_channels = b0.mNumberChannels.max(1) as usize;
-    let interleaved = nbuf == 1;
-    let dst_frames = if interleaved {
-        (b0.mDataByteSize as usize) / 4 / dst_channels
-    } else {
-        (b0.mDataByteSize as usize) / 4
-    };
+    let b0_channels = b0.mNumberChannels.max(1) as usize;
+    let total_frames = (b0.mDataByteSize as usize) / 4 / b0_channels;
+    let out_scratch = unsafe { &mut *ctx.out_scratch.get() };
+    let dst_frames = total_frames.min(out_scratch.len() / 2);
     if dst_frames == 0 {
         return 0;
     }
@@ -131,7 +199,11 @@ extern "C-unwind" fn playthrough_ioproc(
     let avail_frames = ctx.monitor.available() / 2;
     let bump = ctx.setpoint_bump.load(Ordering::Relaxed);
     let trim = unsafe { &mut *ctx.trim.get() };
-    *trim = drift_trim(*trim, avail_frames, setpoint_frames(dst_frames, bump));
+    *trim = drift_trim(
+        *trim,
+        avail_frames,
+        setpoint_src_frames(dst_frames, bump, ctx.base_ratio),
+    );
     let ratio_eff = ctx.base_ratio * (1.0 + *trim);
 
     let src_frames_needed = ((dst_frames as f64) * ratio_eff).ceil() as usize + 2;
@@ -169,23 +241,6 @@ extern "C-unwind" fn playthrough_ioproc(
         }
     };
 
-    // build the destination slices once, not per frame
-    let mut out_il: &mut [f32] = &mut [];
-    let mut out_l: &mut [f32] = &mut [];
-    let mut out_r: &mut [f32] = &mut [];
-    if interleaved {
-        out_il = unsafe {
-            std::slice::from_raw_parts_mut(b0.mData as *mut f32, dst_frames * dst_channels)
-        };
-    } else {
-        out_l = unsafe { std::slice::from_raw_parts_mut(b0.mData as *mut f32, dst_frames) };
-        if nbuf >= 2 && !out_bufs[1].mData.is_null() {
-            out_r = unsafe {
-                std::slice::from_raw_parts_mut(out_bufs[1].mData as *mut f32, dst_frames)
-            };
-        }
-    }
-
     for f in 0..dst_frames {
         let p = *pos;
         let i0 = p.floor() as isize;
@@ -197,39 +252,26 @@ extern "C-unwind" fn playthrough_ioproc(
 
         *cur = ramp(*cur, target);
         let g = *cur;
-        let (lg, rg) = (l * g, r * g);
+        out_scratch[f * 2] = l * g;
+        out_scratch[f * 2 + 1] = r * g;
         *pos = p + ratio_eff;
-
-        if interleaved {
-            let base = f * dst_channels;
-            if dst_channels == 1 {
-                out_il[base] = (lg + rg) * 0.5;
-            } else {
-                out_il[base] = lg;
-                out_il[base + 1] = rg;
-                for c in 2..dst_channels {
-                    out_il[base + c] = 0.0;
-                }
-            }
-        } else {
-            if let Some(slot) = out_l.get_mut(f) {
-                *slot = lg;
-            }
-            if let Some(slot) = out_r.get_mut(f) {
-                *slot = rg;
-            }
-        }
     }
 
-    // The non-interleaved branch writes only buffers 0 and 1, and CoreAudio does not promise
-    // zeroed IOProc buffers (many drivers recycle them): a multichannel output would emit stale
-    // garbage on channels 3+. One memset per buffer per callback.
-    if !interleaved {
-        for b in out_bufs.iter().skip(2) {
-            if !b.mData.is_null() {
-                unsafe { ptr::write_bytes(b.mData as *mut u8, 0, b.mDataByteSize as usize) };
-            }
+    // Every buffer is written in full, silence included: CoreAudio does not promise zeroed IOProc
+    // buffers (many drivers recycle them), so a channel left alone plays stale garbage.
+    let total_channels: usize = out_bufs.iter().map(|b| b.mNumberChannels as usize).sum();
+    let stereo = &out_scratch[..dst_frames * 2];
+    let mut first_channel = 0;
+    for b in out_bufs {
+        let channels = b.mNumberChannels as usize;
+        if !b.mData.is_null() {
+            // SAFETY: `mData` points at `mDataByteSize` bytes of f32 samples for this buffer
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(b.mData as *mut f32, b.mDataByteSize as usize / 4)
+            };
+            fill_buffer(out, channels, first_channel, total_channels, stereo);
         }
+        first_channel += channels;
     }
 
     let consumed = pos.floor() as isize;
@@ -267,6 +309,14 @@ impl Playthrough {
         } else {
             1.0
         };
+        let io_frames = hal::buffer_frame_size(device).unwrap_or(512) as usize;
+        let skipped = skip_backlog(&monitor, setpoint_src_frames(io_frames, 0, ratio) * 2);
+        if skipped > 0 {
+            crate::tprintln!(
+                "audio(legacy): dropped {:.1} ms of stale monitor backlog",
+                skipped as f64 / 96.0
+            );
+        }
         let scratch = vec![0.0f32; 8192 * 2].into_boxed_slice();
         let ctx = Box::into_raw(Box::new(IoCtx {
             monitor,
@@ -277,6 +327,7 @@ impl Playthrough {
             trim: UnsafeCell::new(0.0),
             hist: UnsafeCell::new([0.0, 0.0]),
             src_scratch: UnsafeCell::new(scratch),
+            out_scratch: UnsafeCell::new(vec![0.0f32; 8192 * 2].into_boxed_slice()),
             underruns: AtomicU32::new(0),
             setpoint_bump: AtomicUsize::new(0),
         }));
