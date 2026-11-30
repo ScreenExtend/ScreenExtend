@@ -55,18 +55,17 @@
         vertical-align: 1px;
       }
     </style>
+    <script>var SE_I18N = __SE_I18N__;</script>
+    <script src="/i18n.js"></script>
   </head>
   <body>
     <div class="card">
-      <h1><span class="dot"></span>The display is already in use</h1>
-      <p>
-        Another device is using this Mac's extended display. This version of macOS can only drive one at a time.
-      </p>
-      <p class="last">
-        Disconnect the other device to free it up, or use a Mac running macOS 10.15 Catalina or later, where ScreenExtend can create a display per device.
-      </p>
+      <h1><span class="dot"></span><span data-i18n="atCapacity.title"></span></h1>
+      <p data-i18n="atCapacity.body"></p>
+      <p class="last" data-i18n="atCapacity.hint"></p>
     </div>
     <script>
+      applyI18n(document);
       setInterval(function () {
         var x = new XMLHttpRequest();
         x.open("GET", "/", true);

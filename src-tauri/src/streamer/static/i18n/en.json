@@ -1,0 +1,66 @@
+{
+  "$comment": "The client page's sentences and phrases: index.html, at-capacity.html and the scripts they load. The server embeds this file into each page as `SE_I18N` (no fetch), and /i18n.js reads it with seT('a.b', { name: value }) and applyI18n(root) for data-i18n / data-i18n-attr elements. Short labels (button names, field labels) stay in the markup. Keep the {placeholders} intact.",
+  "common": {
+    "contactUs": "contact us"
+  },
+  "atCapacity": {
+    "title": "The display is already in use",
+    "body": "Another device is using this Mac's extended display. This version of macOS can only drive one at a time.",
+    "hint": "Disconnect the other device to free it up, or use a Mac running macOS 10.15 Catalina or later, where ScreenExtend can create a display per device."
+  },
+  "join": {
+    "desc": "Enter the OTP from the settings screen",
+    "footer": "For persistent errors, please {link} with your device information.",
+    "fullscreenDesc": "Locks this tab fullscreen for a true second screen. Turn it off to keep everything else working while you multitask.",
+    "forceFullscreenDesc": "Fills the screen through the system video player. Slower, and remote control (touch and keyboard) does not work in this mode.",
+    "forceFullscreenDescHomeScreen": "Fills the screen through the system video player. Slower, and remote control (touch and keyboard) does not work in this mode. For a true full screen with remote control, add this page to the Home Screen."
+  },
+  "status": {
+    "connecting": "Connecting",
+    "preparingDisplay": "Preparing the display…",
+    "reconnecting": "Reconnecting…",
+    "offline": "Offline, waiting for your network",
+    "tapToPlay": "Tap to start playback"
+  },
+  "error": {
+    "connectionFailed": "Connection failed.",
+    "invalidCredentials": "Invalid session ID or OTP.",
+    "answerTimeout": "The host did not answer in time.",
+    "whepPostFailed": "WHEP POST failed: {status} {body}",
+    "hostNotReady": "The host's screen did not become ready.",
+    "hostUnreachable": "The host is no longer reachable.",
+    "disconnected": "Disconnected, reconnect to continue.",
+    "hostStopped": "The host stopped sharing this screen.",
+    "removedByHost": "This device was removed by the host. Enter the code to join again.",
+    "removed": "You have been removed from this session."
+  },
+  "https": {
+    "title": "Switch to HTTPS: faster and more secure",
+    "body": "This page is on an insecure (HTTP) connection. Your browser only unlocks the low-latency video and audio paths on a secure one, so switching makes the screen faster as well as private. You will see a one-time warning about the self-signed certificate; that is expected. Choose Advanced (or More Info), then continue to the site."
+  },
+  "compat": {
+    "titleLimited": "Limited Browser Support",
+    "titleUnsupported": "Unsupported Browser",
+    "introLimited": "This browser is missing some features. ScreenExtend can continue, but the following will be limited:",
+    "introUnsupported": "This browser is missing features ScreenExtend needs to stream:",
+    "outroUnsupported": "Please open this session in an up-to-date browser (recent Chrome, Edge, Safari, or Firefox), or {link}.",
+    "dontShowAgain": "Don't show this message again",
+    "api": {
+      "webrtc": "Required to receive the live screen stream.",
+      "fetch": "Required to negotiate the connection and to pick up display changes made on the host.",
+      "webcodecsVideo": "Enables the lowest-latency video path. Without it, playback uses a higher-latency compatibility mode and audio can no longer be lined up with the picture.",
+      "webcodecsAudio": "Enable the lowest-latency audio path. Without them the system audio the host sends still plays, but over a standard audio track the browser buffers on its own.",
+      "dataChannels": "Carry remote control. Without them this device is view-only, and keyboard, mouse and clipboard stay on the host.",
+      "pointerEvents": "Send your touches and mouse moves to the host. Without them the screen is view-only for touch; a physical keyboard and the clipboard still work.",
+      "fullscreen": "Without it, fullscreen mode only fills the browser window, so the address bar and tabs stay on screen."
+    }
+  },
+  "sameDevice": {
+    "title": "You're on the device being controlled",
+    "body": "This browser is running on the same computer ScreenExtend is extending. To use it as a second screen, open this page on an additional device, like a phone, tablet, or another laptop."
+  },
+  "mic": {
+    "title": "Allow microphone access",
+    "body": "To let the host choose where this device plays audio (a specific speaker, or the phone's earpiece), ScreenExtend needs brief microphone access to detect the available outputs. Your microphone is never recorded or streamed."
+  }
+}

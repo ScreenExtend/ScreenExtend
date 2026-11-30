@@ -22,6 +22,7 @@ const HARNESSES = [
   ['index.html frame watchdog never demotes a painting session', 'test-client-watchdog.mjs'],
   ['index.html /reconfig epochs and kick', 'test-client-reconfig.mjs'],
   ['index.html join path: setup failures, the full restore after a failed join, the load-time warm-up', 'test-client-join.mjs'],
+  ['i18n.js string table: seT, applyI18n, and every key the pages name', 'test-client-i18n.mjs'],
 ];
 
 let failed = 0;

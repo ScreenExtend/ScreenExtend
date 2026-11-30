@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod bitrate;
+pub mod client_i18n;
 pub mod cloud;
 pub mod config;
 pub mod congestion;

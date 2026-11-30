@@ -522,6 +522,7 @@ fn router(state: AppState) -> Router {
         .route("/nosleep.js", get(nosleep_js))
         .route("/logo.svg", get(logo))
         .route("/styles.css", get(styles))
+        .route("/i18n.js", get(i18n_js))
         .route("/ice-config", get(ice_config))
         .route("/net-config", get(net_config))
         .route("/reconfig", get(reconfig))
@@ -557,10 +558,10 @@ fn same_device_page(same_device: bool) -> &'static str {
     static REMOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let cell = if same_device { &SAME } else { &REMOTE };
     cell.get_or_init(|| {
-        include_str!("static/index.html").replace(
+        super::client_i18n::embed(&include_str!("static/index.html").replace(
             "__SAME_DEVICE_FLAG__",
             if same_device { "true" } else { "false" },
-        )
+        ))
     })
 }
 
@@ -640,11 +641,13 @@ fn resolve_join(
 }
 
 fn at_capacity_page() -> Response {
-    const PAGE: &str = include_str!("static/at-capacity.html");
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let page =
+        PAGE.get_or_init(|| super::client_i18n::embed(include_str!("static/at-capacity.html")));
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        PAGE,
+        page.as_str(),
     )
         .into_response()
 }
@@ -760,6 +763,12 @@ async fn styles(headers: HeaderMap) -> Response {
     const BODY: &str = include_str!("static/styles.css");
     const TAG: u64 = asset_hash(BODY.as_bytes());
     asset("text/css", &asset_etag(TAG), &headers, BODY)
+}
+
+async fn i18n_js(headers: HeaderMap) -> Response {
+    const BODY: &str = include_str!("static/i18n.js");
+    const TAG: u64 = asset_hash(BODY.as_bytes());
+    asset("text/javascript", &asset_etag(TAG), &headers, BODY)
 }
 
 async fn ice_config(
