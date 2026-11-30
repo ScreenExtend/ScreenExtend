@@ -41,6 +41,8 @@ dead_code = "allow"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# libsamplerate (vendor/libsamplerate), built statically
+cc = "1"
 
 [dependencies]
 # `bench record` only: per-frame LZ4 and CRC-32 in raw takes.

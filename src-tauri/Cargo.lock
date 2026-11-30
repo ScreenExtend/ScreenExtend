@@ -5141,6 +5141,7 @@ dependencies = [
  "base64 0.22.1",
  "block2 0.6.1",
  "bytes",
+ "cc",
  "crc32fast",
  "crossbeam-channel",
  "ctrlc",

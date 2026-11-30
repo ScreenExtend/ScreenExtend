@@ -196,3 +196,5 @@ Issues and pull requests are welcome. This is a small project, so there is no pr
 ## License
 
 [AGPL-3.0](LICENSE). TLDR: Reuse it, but keep the copyright notice and license text, keep the source public and available to users, and mark what you changed.
+
+The app includes [libsamplerate](https://github.com/libsndfile/libsamplerate) 0.2.2 (Copyright (c) 2012-2016, Erik de Castro Lopo; BSD-2-Clause, see [`src-tauri/vendor/libsamplerate/COPYING`](src-tauri/vendor/libsamplerate/COPYING)) for audio sample rate conversion.

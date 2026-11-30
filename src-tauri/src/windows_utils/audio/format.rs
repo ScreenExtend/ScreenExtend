@@ -206,6 +206,10 @@ pub fn convert_into(
             }
         }
     }
+    // the resampler converts what it queued in one call per packet
+    if let Some(rs) = resampler {
+        rs.flush(out);
+    }
 }
 
 pub use crate::streamer::audio::resample::StereoResampler;

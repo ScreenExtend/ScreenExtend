@@ -23,6 +23,8 @@ src-tauri/resources/nvenc-headers/** text eol=lf
 # does not rewrite it. Its one image is binary.
 src-tauri/vendor/webrtc-sctp/**       text eol=lf
 src-tauri/vendor/webrtc-sctp/**/*.png binary
+# libsamplerate (src-tauri/vendor/libsamplerate/README.md) is upstream source byte for byte; same reason.
+src-tauri/vendor/libsamplerate/** text eol=lf
 
 # `sha256sum -c` reads a trailing CR as part of the filename, so these must be LF
 # on every checkout or the verification job fails on the developer's machine.
