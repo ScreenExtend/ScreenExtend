@@ -258,7 +258,7 @@ impl PliBackoff {
     /// Loss on a link the governor has already cut for is not news: the page's own request and
     /// the keyframe for an unrepairable loss cover a stuck decoder, and the periodic PLI must not
     /// become a periodic keyframe.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn withdraw_evidence(&mut self) {
         self.evidence = false;
     }

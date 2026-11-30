@@ -240,7 +240,7 @@ impl KeyframeRequester {
             return true;
         }
         // tagged only when a keyframe is coming: a repair leaves no request behind
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.tag(key_origin::LAG);
         tprintln!("keyframe requested: {reason}");
         self.pipeline.request_idr();
@@ -254,7 +254,7 @@ impl KeyframeRequester {
             return false;
         }
         if !self.pipeline.request_repair() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             self.tag(key_origin::START);
             self.pipeline.request_idr();
         }
@@ -273,7 +273,7 @@ impl KeyframeRequester {
         if !self.gate.allow(audio::host_now_ns()) {
             return false;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.tag(key_origin::START);
         tprintln!("keyframe requested: {reason}");
         self.pipeline.request_idr();
@@ -301,7 +301,7 @@ impl KeyframeRequester {
             _ => {}
         }
         if matches!(asked, DistanceAsk::Admitted | DistanceAsk::Forced) {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             self.tag(key_origin::DISTANCE);
             self.pipeline.request_idr();
         }
@@ -313,20 +313,20 @@ impl KeyframeRequester {
         if !self.gate.allow(audio::host_now_ns()) {
             return false;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.tag(key_origin::PLI);
         self.pipeline.request_idr();
         true
     }
 
     /// Where the request came from, for the encode thread's keyframe policy.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn tag(&self, origin: u32) {
         self.pipeline.telemetry.link.note_key_origin(origin);
     }
 
     /// A keyframe for `origin`, through the gate, without a log line.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn request_keyframe_from(&self, origin: u32) -> bool {
         if !self.gate.allow(audio::host_now_ns()) {
             return false;
@@ -337,8 +337,8 @@ impl KeyframeRequester {
     }
 }
 
-#[cfg(windows)]
-use crate::windows_utils::streamer::governor::key_origin;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::streamer::link::governor::key_origin;
 
 /// The `transport_tier` a client reports when it reads frames through `RTCRtpScriptTransform`
 /// (`telemetry::transport_tier_name`).
@@ -578,13 +578,13 @@ fn media_socket_by_default() -> bool {
 
 /// Below this a pacer wait is slept precisely (`pacer_precise_wait`); the async timer rounds
 /// every deadline up to the next whole millisecond, which here is most of the wait.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const PRECISE_WAIT_BELOW: Duration = Duration::from_millis(2);
 
 /// A short pacer wait slept on a blocking thread: `std::thread::sleep` uses a high-resolution
 /// waitable timer on Windows, and the wait holds no runtime worker. A spin on the writer's task
 /// would hold one, and the workers are also what notice arriving datagrams and input.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn pace_sleep_precise(wait: Duration) {
     if wait >= PRECISE_WAIT_BELOW
         || tokio::task::spawn_blocking(move || std::thread::sleep(wait))
@@ -593,6 +593,17 @@ async fn pace_sleep_precise(wait: Duration) {
     {
         tokio::time::sleep(wait).await;
     }
+}
+
+/// Windows candidate `pacer_precise_wait`. macOS sleeps on the async timer.
+#[cfg(windows)]
+fn precise_pacer_wait() -> bool {
+    crate::windows_utils::streamer::tune::candidate("pacer_precise_wait")
+}
+
+#[cfg(target_os = "macos")]
+fn precise_pacer_wait() -> bool {
+    false
 }
 
 /// Bind the tuned media socket to the adapter this streamer serves (`Config::bind_ip`), or
@@ -645,34 +656,33 @@ fn lan_media_socket(bind: std::net::IpAddr) -> Option<MediaSocket> {
     })
 }
 
-/// Windows `rtx_budget`: the RTP writer answers video NACKs itself, under a byte budget, instead
+/// `rtx_budget`: the RTP writer answers video NACKs itself, under a byte budget, instead
 /// of the stock responder resending everything asked for. Read once per session.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn rtx_budget_enabled() -> bool {
     // without the link governor nothing ever engages, and the stock responder is what runs
-    crate::windows_utils::streamer::tune::on("rtx_budget")
-        && crate::windows_utils::streamer::tune::on("link_governor")
+    super::link::tune::on("rtx_budget") && super::link::tune::on("link_governor")
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn rtx_budget_enabled() -> bool {
     false
 }
 
 /// What the writer keeps of a sent packet to send it again: the header and payload as written,
 /// and the transport-wide sequence it carried, which a resend repeats as the stock responder did.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct RtxItem {
     pkt: webrtc::rtp::packet::Packet,
     twcc: Option<u16>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type NackRx = tokio::sync::mpsc::Receiver<
     Vec<webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair>,
 >;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn next_nack(
     rx: &mut Option<NackRx>,
 ) -> Option<Vec<webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair>> {
@@ -684,11 +694,11 @@ async fn next_nack(
 
 /// Answer one NACK from the writer's own history: each packet the budget admits goes out
 /// through the same pacer as media. False when the track refused a write.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 async fn answer_nack(
     pairs: &[webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair],
-    rtx: &mut crate::windows_utils::streamer::rtx::Retransmitter<RtxItem>,
+    rtx: &mut crate::streamer::link::rtx::Retransmitter<RtxItem>,
     extensions: &mut [webrtc::rtp::extension::HeaderExtension],
     track: &TrackLocalStaticRTP,
     pacer: &mut Pacer,
@@ -698,7 +708,7 @@ async fn answer_nack(
     link: &mut LinkPace,
     keyframes: &KeyframeRequester,
 ) -> bool {
-    use crate::windows_utils::streamer::rtx;
+    use crate::streamer::link::rtx;
     let rtt = rtx::client_rtt(telemetry.client.get().as_ref(), audio::host_now_ns());
     pacer.begin_frame();
     let pace = telemetry.link.pace_bps();
@@ -776,24 +786,21 @@ async fn answer_nack(
 
 /// The writer's pacing to the link while the link side paces (`link_pace`), and whether it has
 /// already asked for a keyframe for a loss it could not repair.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
 struct LinkPace {
-    pacer: crate::windows_utils::streamer::governor::LinkPacer,
+    pacer: crate::streamer::link::governor::LinkPacer,
     key_needed: bool,
 }
 
 /// The interceptors every session registers: the stock set, or with `budgeted_rtx` the same set
 /// without video retransmission, which the writer then answers.
 fn interceptors(media_engine: &mut MediaEngine, budgeted_rtx: bool) -> Result<Registry> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if budgeted_rtx {
-        return crate::windows_utils::streamer::rtx::register_interceptors(
-            Registry::new(),
-            media_engine,
-        );
+        return crate::streamer::link::rtx::register_interceptors(Registry::new(), media_engine);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = budgeted_rtx;
     register_default_interceptors(Registry::new(), media_engine)
         .context("register default interceptors")
@@ -1329,7 +1336,7 @@ pub struct PendingWhep {
     locality: SessionLocality,
     /// The writer answers video NACKs itself (`rtx_budget`): the interceptors were built without
     /// the stock video responder.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     rtx_budget: bool,
     /// The transport this one replaces when it is a renegotiation in place: the client has
     /// already abandoned it, and it is closed the moment this one connects.
@@ -1539,7 +1546,7 @@ pub async fn prepare_whep(
         playout_delay_max,
         twcc_offered,
         locality,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         rtx_budget,
         superseded,
     })
@@ -1594,7 +1601,7 @@ pub(crate) async fn activate_session(
         playout_delay_max,
         twcc_offered,
         locality,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         rtx_budget,
         superseded,
     } = pending;
@@ -1761,9 +1768,9 @@ pub(crate) async fn activate_session(
                                 last_idr_request = Some(now);
                                 // via the requester: this floor stops a looping client, the gate
                                 // stops a decoder's backlog from being answered with IDRs
-                                #[cfg(windows)]
+                                #[cfg(any(windows, target_os = "macos"))]
                                 idr_keyframes.request_keyframe_from(key_origin::PAGE);
-                                #[cfg(not(windows))]
+                                #[cfg(not(any(windows, target_os = "macos")))]
                                 idr_keyframes.request_keyframe_for_client_quietly();
                             }
                         }
@@ -1788,9 +1795,9 @@ pub(crate) async fn activate_session(
     }
 
     // video NACKs go to the writer, which holds what was sent and the pacer
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let (nack_tx, mut nack_rx) = if rtx_budget {
-        let (tx, rx) = tokio::sync::mpsc::channel(crate::windows_utils::streamer::rtx::NACK_QUEUE);
+        let (tx, rx) = tokio::sync::mpsc::channel(crate::streamer::link::rtx::NACK_QUEUE);
         pipeline.telemetry.rtx.active.store(true, Ordering::Relaxed);
         (Some(tx), Some(rx))
     } else {
@@ -1819,7 +1826,7 @@ pub(crate) async fn activate_session(
             let mut rtcp_buf = vec![0u8; 1500];
             let mut deltas: Vec<f64> = Vec::with_capacity(256);
             // the video stream's SSRC, read once it is bound: a NACK for anything else is not ours
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let mut video_ssrc = 0u32;
             loop {
                 let packets = match rtp_sender.read(&mut rtcp_buf).await {
@@ -1828,9 +1835,9 @@ pub(crate) async fn activate_session(
                         packets
                     }
                     // the resends ride this reader: one packet that does not parse must not end it
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     Err(e) => {
-                        use crate::windows_utils::streamer::rtx::{rtcp_read_error, RtcpReadError};
+                        use crate::streamer::link::rtx::{rtcp_read_error, RtcpReadError};
                         match rtcp_read_error(&e) {
                             RtcpReadError::Skip => {
                                 if telemetry.rtx.rtcp_unparsed.fetch_add(1, Ordering::Relaxed) == 0
@@ -1857,7 +1864,7 @@ pub(crate) async fn activate_session(
                             }
                         }
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     Err(_) => break,
                 };
                 for p in &packets {
@@ -1912,7 +1919,7 @@ pub(crate) async fn activate_session(
                             .nacks_received
                             .fetch_add(lost.max(1), Ordering::Relaxed);
                         pli_backoff.note_evidence();
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         if telemetry.link.engaged() {
                             pli_backoff.withdraw_evidence();
                         }
@@ -1920,7 +1927,7 @@ pub(crate) async fn activate_session(
                         // What still differs while nothing is engaged: a resend goes out between
                         // frames rather than from its own task, through the whole interceptor
                         // chain (so sender reports count it), and a full queue drops a batch
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         if video_ssrc == 0 && nack_tx.is_some() {
                             video_ssrc = rtp_sender
                                 .get_parameters()
@@ -1929,7 +1936,7 @@ pub(crate) async fn activate_session(
                                 .first()
                                 .map_or(0, |e| e.ssrc);
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         if let Some(tx) = nack_tx.as_ref().filter(|_| nack.media_ssrc == video_ssrc)
                         {
                             use tokio::sync::mpsc::error::TrySendError;
@@ -1950,14 +1957,14 @@ pub(crate) async fn activate_session(
                         };
                         if summary.reported > 0 {
                             feedback.record_report(&summary);
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             telemetry
                                 .link
                                 .on_feedback(&summary.path, audio::host_now_ns());
                         }
                         if summary.lost > 0 {
                             pli_backoff.note_evidence();
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             if telemetry.link.engaged() {
                                 pli_backoff.withdraw_evidence();
                             }
@@ -2039,10 +2046,9 @@ pub(crate) async fn activate_session(
                 mtu,
                 pipeline.frame_duration,
             );
-            #[cfg(windows)]
-            let precise_wait =
-                crate::windows_utils::streamer::tune::candidate("pacer_precise_wait");
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
+            let precise_wait = precise_pacer_wait();
+            #[cfg(any(windows, target_os = "macos"))]
             let mut link_pace = LinkPace::default();
             let mut warned_unbound = false;
             let mut last_rtp_ts: Option<u32> = None;
@@ -2064,7 +2070,7 @@ pub(crate) async fn activate_session(
             } else {
                 *feedback.history.lock_recover() = None;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let mut rtx = nack_rx.is_some().then(|| {
                 // the same extensions the frame path writes; a resend fills in its own sequence
                 let mut ext = vec![webrtc::rtp::extension::HeaderExtension::PlayoutDelay(
@@ -2079,13 +2085,13 @@ pub(crate) async fn activate_session(
                     ));
                 }
                 (
-                    crate::windows_utils::streamer::rtx::Retransmitter::<RtxItem>::new(),
+                    crate::streamer::link::rtx::Retransmitter::<RtxItem>::new(),
                     ext,
                 )
             });
             loop {
                 // a repair goes ahead of the next frame: the decoder is waiting on it
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let received = tokio::select! {
                     biased;
                     _ = &mut writer_stopped => break,
@@ -2117,7 +2123,7 @@ pub(crate) async fn activate_session(
                     }
                     received = rx.recv() => received,
                 };
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let received = tokio::select! {
                     biased;
                     _ = &mut writer_stopped => break,
@@ -2165,9 +2171,9 @@ pub(crate) async fn activate_session(
                         // paced to the link: the session's own pacer stands aside for this frame
                         // and says when the frame will have left. Not paced, the mode it always
                         // had, which changes nothing
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         let link_bps = telemetry.link.pace_bps();
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         if link_bps > 0 {
                             pacer.set_mode(PacingMode::Off);
                             link_pace.pacer.set_rate(link_bps);
@@ -2197,11 +2203,11 @@ pub(crate) async fn activate_session(
                         let missed_before = pacer.deadline_misses();
                         // what the waits really took: the async timer makes them longer than the
                         // pacer asked for (`pacer_precise_wait` records this instead)
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         let mut slept_ns = 0u64;
                         for (i, payload) in payloads.drain(..).enumerate() {
                             let wire_len = payload.len() + 12;
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             if link_bps > 0 {
                                 let wait = link_pace.pacer.schedule(wire_len, Instant::now());
                                 if !wait.is_zero() {
@@ -2217,7 +2223,7 @@ pub(crate) async fn activate_session(
                             // `PacingMode::Off`: no clock read, no bucket, no sleep
                             if pacer.mode() != PacingMode::Off {
                                 let wait = pacer.schedule(wire_len, Instant::now());
-                                #[cfg(windows)]
+                                #[cfg(any(windows, target_os = "macos"))]
                                 let wait = if !wait.is_zero() && precise_wait {
                                     let started = Instant::now();
                                     pace_sleep_precise(wait).await;
@@ -2230,7 +2236,7 @@ pub(crate) async fn activate_session(
                                     tokio::time::sleep(wait).await;
                                 }
                             }
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             let mut sent_twcc: Option<u16> = None;
                             if twcc_offered {
                                 // stamped here: the stock `twcc::sender::Sender` interceptor keeps
@@ -2244,7 +2250,7 @@ pub(crate) async fn activate_session(
                                     })
                                 };
                                 if let Some(seq) = transport_seq {
-                                    #[cfg(windows)]
+                                    #[cfg(any(windows, target_os = "macos"))]
                                     {
                                         sent_twcc = Some(seq);
                                     }
@@ -2267,12 +2273,12 @@ pub(crate) async fn activate_session(
                                 payload,
                             };
                             // a header with no extensions and a refcounted payload: no allocation
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             let kept = rtx.as_ref().map(|_| pkt.clone());
                             match track.write_rtp_with_extensions(&pkt, &extensions).await {
                                 Ok(n) => {
                                     written += n;
-                                    #[cfg(windows)]
+                                    #[cfg(any(windows, target_os = "macos"))]
                                     if let (Some((history, _)), Some(pkt)) = (rtx.as_mut(), kept) {
                                         history.sent(
                                             pkt.header.sequence_number,
@@ -2321,7 +2327,7 @@ pub(crate) async fn activate_session(
                             );
                             refused_frames = 0;
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         if frame_idr {
                             link_pace.key_needed = false;
                         }
@@ -2369,7 +2375,7 @@ pub(crate) async fn activate_session(
                         // only the sleeping, not the writes interleaved with it: the cost of pacing
                         // has to be separable from the cost of sending
                         let pace_wait = pacer.total_wait_ns().saturating_sub(waited_before);
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         let pace_wait = if precise_wait || link_bps > 0 {
                             slept_ns
                         } else {
@@ -2422,8 +2428,8 @@ pub(crate) async fn activate_session(
     let grace_cancel_rx_closure = grace_cancel_rx.clone();
     let expected_locality = locality;
     let superseded = Mutex::new(superseded);
-    // a new candidate pair is a new path: the Windows QP governor forgets the old one's delay
-    #[cfg(windows)]
+    // a new candidate pair is a new path: the QP governor forgets the old one's delay
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let path_telemetry = Arc::clone(&pipeline.telemetry);
         pc.sctp()
@@ -2473,11 +2479,11 @@ pub(crate) async fn activate_session(
             }
             // the first moment the track can carry an IDR: before the binding `write_rtp` returns
             // `Ok(0)`, and with an infinite GOP nothing else would produce a keyframe
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if keyframes_state.request_keyframe_from(key_origin::START) {
                 tprintln!("keyframe requested: connection is up and the track is bound");
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             keyframes_state.request("connection is up and the track is bound");
             if !locality_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let pc = pc_state.clone();
@@ -3500,10 +3506,10 @@ mod tests {
 
     /// A loss answered by a long-term-reference repair leaves no keyframe request behind; one
     /// answered by an IDR is tagged as the lagging viewer's.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_repair_from_a_long_term_reference_leaves_no_keyframe_origin_behind() {
-        use crate::windows_utils::streamer::governor::key_origin;
+        use crate::streamer::link::governor::key_origin;
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::Arc;
         struct Control {

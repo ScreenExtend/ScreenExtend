@@ -182,15 +182,15 @@ pub struct FeedbackSummary {
     /// picture the encoder must stop referencing, or every frame predicted from it is undecodable
     /// on this client.
     pub lost_capture_ns: Vec<u64>,
-    /// The same report as the Windows QP governor reads it.
-    #[cfg(windows)]
+    /// The same report as the link governor reads it.
+    #[cfg(any(windows, target_os = "macos"))]
     pub path: PathSample,
 }
 
 /// One report's packets on both clocks: what was sent over what span, what arrived over what
 /// span, and the one-way delay (client arrival clock minus host send clock, so offset by an
 /// unknown constant; only its changes mean anything).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PathSample {
     pub reported: u32,
@@ -281,7 +281,7 @@ pub fn interpret(
         let received = !matches!(sym, SymbolTypeTcc::PacketNotReceived);
         if let Some(p) = history.lookup(seq) {
             verdicts.push((p.frame, received));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             summary.path.note_sent(p.bytes, p.send_us);
         }
         match sym {
@@ -308,7 +308,7 @@ pub fn interpret(
         bytes += sent.bytes as u64;
         first_arrival.get_or_insert(arrival_us);
         last_arrival = arrival_us;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         summary
             .path
             .note_arrived(sent.bytes, sent.send_us, arrival_us);
@@ -343,7 +343,7 @@ pub fn interpret(
         fb.base_sequence_number
             .wrapping_add(symbols.len().saturating_sub(1) as u16),
     );
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         summary.path.reported = summary.reported;
         summary.path.lost = summary.lost;
@@ -351,7 +351,7 @@ pub fn interpret(
     summary
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl PathSample {
     fn note_sent(&mut self, bytes: u32, send_us: i64) {
         if self.known == 0 {

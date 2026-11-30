@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::streamer::keyframe::{KeyframeGate, PliBackoff, PLI_BACKOFF_CAP_MS};
-use crate::windows_utils::streamer::rtx::{Refusal, Retransmitter};
+use crate::streamer::link::rtx::{Refusal, Retransmitter};
 
 const PKT: u32 = 1_200;
 const FPS: u64 = 60;

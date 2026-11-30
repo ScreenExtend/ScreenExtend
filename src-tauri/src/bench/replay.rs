@@ -862,6 +862,7 @@ pub fn run(spec: &RunSpec) -> Json {
             let tag = FrameTag {
                 capture: Instant::now(),
                 hold_push: false,
+                qp: 0,
                 timing: FrameTiming {
                     // the bench's own tag: this field carries the source index, so a callback
                     // can be paired with its frame even when the encoder reorders

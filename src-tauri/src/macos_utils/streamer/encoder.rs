@@ -121,6 +121,8 @@ pub struct FrameTag {
     pub timing: FrameTiming,
     /// A hold push (`pipeline.rs`), so the drain thread can count what pushes cost in bytes.
     pub hold_push: bool,
+    /// The QP the frame was submitted at, for the link governor; 0 when nothing governs it.
+    pub qp: u8,
 }
 
 pub struct CompressedSample {
@@ -2716,6 +2718,7 @@ mod tests {
             capture: Instant::now(),
             timing: FrameTiming::entering_capture(),
             hold_push: false,
+            qp: 0,
         }
     }
 

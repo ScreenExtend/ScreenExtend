@@ -664,6 +664,11 @@ pub struct SessionTelemetry {
     /// The newest encoded frame sizes (bytes), a ring indexed by `frame_size_seq % 16`, written by
     /// the macOS drain thread and read by the QP governor's per-frame fast path.
     pub frame_sizes: [AtomicU64; 16],
+    /// Beside `frame_sizes`, same slot: when the drain thread had the access unit (host ns), and
+    /// `qp | keyframe << 8`, the QP it was submitted at (0: not governed). The link governor's
+    /// record of what left.
+    pub frame_emit_ns: [AtomicU64; 16],
+    pub frame_qp_key: [AtomicU64; 16],
     pub frame_size_seq: AtomicU64,
     /// The macOS QP governor (`BaseFrameQp` only): the QP in force, the user's QP, the ceiling,
     /// time spent above the user's QP and the number of changes. The block is absent while the
@@ -695,13 +700,13 @@ pub struct SessionTelemetry {
     /// backend has no such tiering.
     pub capture_features: Slot<String>,
     pub client: Slot<Option<ClientStats>>,
-    /// The Windows QP and frame-rate governor: feedback in from the transport, the frame-rate
+    /// The QP and frame-rate governor: feedback in from the transport, the frame-rate
     /// divisor out to the capture gate, and its state for `status --json` (`link_governor`).
-    #[cfg(windows)]
-    pub link: crate::windows_utils::streamer::governor::LinkShared,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub link: crate::streamer::link::governor::LinkShared,
     /// Video retransmission under its byte budget (`rtx_budget`), for `status --json`.
-    #[cfg(windows)]
-    pub rtx: crate::windows_utils::streamer::rtx::RtxCounters,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub rtx: crate::streamer::link::rtx::RtxCounters,
 }
 
 /// One value behind a lock.
@@ -1047,11 +1052,11 @@ impl SessionTelemetry {
                 "steps": self.qp_ceiling_steps.load(Ordering::Relaxed),
             });
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(v) = self.link.to_json() {
             out["link_governor"] = v;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(v) = self.rtx.to_json() {
             out["retransmission"] = v;
         }

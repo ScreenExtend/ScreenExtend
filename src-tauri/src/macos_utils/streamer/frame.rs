@@ -72,6 +72,8 @@ unsafe impl Sync for Frame {}
 pub struct FrameSink {
     latest: ArcSwapOption<Frame>,
     wake_tx: Sender<()>,
+    /// Frames replaced by a newer one before the encode loop took them.
+    superseded: std::sync::atomic::AtomicU64,
 }
 
 pub struct FrameSource {
@@ -84,6 +86,7 @@ pub fn frame_channel() -> (Arc<FrameSink>, FrameSource) {
     let sink = Arc::new(FrameSink {
         latest: ArcSwapOption::empty(),
         wake_tx,
+        superseded: std::sync::atomic::AtomicU64::new(0),
     });
     let source = FrameSource {
         sink: sink.clone(),
@@ -95,7 +98,10 @@ pub fn frame_channel() -> (Arc<FrameSink>, FrameSource) {
 impl FrameSink {
     #[inline]
     pub fn publish(&self, frame: Frame) {
-        self.latest.store(Some(Arc::new(frame)));
+        if self.latest.swap(Some(Arc::new(frame))).is_some() {
+            self.superseded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let _ = self.wake_tx.try_send(());
     }
 }
@@ -128,6 +134,13 @@ impl FrameSource {
         let _ = self.wake_rx.try_recv();
     }
 
+    /// Frames replaced before they were taken, since the channel was made.
+    pub fn superseded(&self) -> u64 {
+        self.sink
+            .superseded
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn wake_sender(&self) -> Sender<()> {
         self.sink.wake_tx.clone()
     }
@@ -158,6 +171,20 @@ mod tests {
         let got = source.try_take_latest().expect("a frame");
         assert_eq!(got.arrived_mach, 3, "stale frames must be dropped");
         assert!(source.try_take_latest().is_none(), "slot drains to empty");
+    }
+
+    #[test]
+    fn counts_frames_replaced_before_they_were_taken() {
+        let (sink, source) = frame_channel();
+        assert_eq!(source.superseded(), 0);
+        sink.publish(frame(1));
+        assert_eq!(source.superseded(), 0, "nothing was waiting");
+        sink.publish(frame(2));
+        sink.publish(frame(3));
+        assert_eq!(source.superseded(), 2);
+        assert_eq!(source.try_take_latest().expect("a frame").arrived_mach, 3);
+        sink.publish(frame(4));
+        assert_eq!(source.superseded(), 2, "the slot was empty again");
     }
 
     #[test]

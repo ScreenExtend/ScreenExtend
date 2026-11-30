@@ -112,6 +112,7 @@ pub fn run(spec: &RunSpec) -> Json {
             let tag = FrameTag {
                 capture: Instant::now(),
                 hold_push: false,
+                qp: 0,
                 timing: FrameTiming::entering_capture(),
             };
             let st = enc.submit_ex(&pb, f == 0, tag);

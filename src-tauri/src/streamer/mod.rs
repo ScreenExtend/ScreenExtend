@@ -6,6 +6,8 @@ pub mod congestion;
 pub mod display_plan;
 pub mod input;
 pub mod keyframe;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod link;
 pub mod liveness;
 pub mod lock;
 pub mod negotiate;

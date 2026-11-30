@@ -595,9 +595,9 @@ mod gpu_toggle_tests {
 }
 
 /// The "highest quality, no matter what" switch (`disableLinkGovernor`): with it on, nothing lowers
-/// a stream's quality or frame rate for the link or the bitrate. On Windows that is the link
-/// governor (and everything it gates: paced resends, the slow-link notice); on macOS the QP
-/// ceiling governor. Read when a session starts, so it applies from the next join on.
+/// a stream's quality or frame rate for the link or the bitrate: the link governor and everything
+/// it gates (paced resends, and on Windows the slow-link notice), and on macOS the QP ceiling
+/// governor too. Read when a session starts, so it applies from the next join on.
 static LINK_GOVERNOR_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

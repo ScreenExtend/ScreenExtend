@@ -1764,9 +1764,9 @@ fn spawn_drain(
             let mut au: Vec<u8> = Vec::with_capacity(256 * 1024);
             let mut real_encode = RealEncodeTime::default();
             while let Ok(mut sample) = output.recv() {
-                let (mut capture, mut timing, hold_push) = match sample.tag.take() {
-                    Some(t) => (t.capture, t.timing, t.hold_push),
-                    None => (Instant::now(), FrameTiming::entering_capture(), false),
+                let (mut capture, mut timing, hold_push, qp) = match sample.tag.take() {
+                    Some(t) => (t.capture, t.timing, t.hold_push, t.qp),
+                    None => (Instant::now(), FrameTiming::entering_capture(), false, 0),
                 };
                 let emit = sample.callback_at;
                 let emit_ns = crate::streamer::audio::host_instant_to_ns(emit);
@@ -1791,7 +1791,7 @@ fn spawn_drain(
                     real_encode.note(emit_ns.saturating_sub(timing.encode_submit_ns));
                 }
                 timing.mark_encode_done();
-                sample.to_annexb(&mut au);
+                let keyframe = sample.to_annexb(&mut au);
                 if au.is_empty() {
                     continue;
                 }
@@ -1800,10 +1800,14 @@ fn spawn_drain(
                     .bytes_encoded
                     .fetch_add(au.len() as u64, Ordering::Relaxed);
                 let n = telemetry.frame_size_seq.load(Ordering::Relaxed) + 1;
-                telemetry.frame_sizes[(n % 16) as usize].store(
+                let slot = (n % 16) as usize;
+                telemetry.frame_sizes[slot].store(
                     (au.len() as u64) << 1 | u64::from(timing.repeated || hold_push),
                     Ordering::Relaxed,
                 );
+                telemetry.frame_emit_ns[slot].store(emit_ns, Ordering::Relaxed);
+                telemetry.frame_qp_key[slot]
+                    .store(u64::from(qp) | u64::from(keyframe) << 8, Ordering::Relaxed);
                 telemetry.frame_size_seq.store(n, Ordering::Release);
                 if hold_push {
                     // what pushes cost: ~21 KB each on `gva` (it refines the repeated picture and
@@ -2135,6 +2139,12 @@ fn run_encode_loop(l: EncodeLoop) {
     } else {
         super::tune::record_skipped("hold_push");
     }
+    // armed before the ceiling, which then publishes its own ceiling over the link side's
+    let mut link = new_link_path(&cfg, &telemetry);
+    let q_user = cfg.qp.map_or(0, |q| q.clamp(1, 51));
+    let mut base_qp = BaseQp::new(q_user);
+    // a keyframe request taken while the link governor held frames back, for the next submit
+    let mut deferred_idr = false;
     let mut qp_gov = new_qp_governor(&encoder, &cfg, &telemetry);
     let mut qp_seen_seq = telemetry.frame_size_seq.load(Ordering::Relaxed);
     let mut encoder = Some(encoder);
@@ -2286,6 +2296,7 @@ fn run_encode_loop(l: EncodeLoop) {
                     .as_ref()
                     .and_then(|e| new_qp_governor(e, &cfg, &telemetry))
                     .map(|g| g.carry(qp_gov.as_ref()));
+                encoder_replaced(&mut base_qp, link.as_mut(), &telemetry);
                 idr_request.store(true, Ordering::Relaxed);
                 continue;
             }
@@ -2311,7 +2322,8 @@ fn run_encode_loop(l: EncodeLoop) {
             // the per-frame fast path first, over every frame emitted since the last look
             let seq = telemetry.frame_size_seq.load(Ordering::Acquire);
             let mut fast = None;
-            for k in (seq.saturating_sub(15).max(qp_seen_seq + 1))..=seq {
+            // 15 back at most: slot seq + 1 is the one the drain thread writes next
+            for k in (seq.saturating_sub(14).max(qp_seen_seq + 1))..=seq {
                 let v = telemetry.frame_sizes[(k % 16) as usize].load(Ordering::Relaxed);
                 let (b, repeat) = (v >> 1, v & 1 == 1);
                 if repeat {
@@ -2325,15 +2337,22 @@ fn run_encode_loop(l: EncodeLoop) {
             let change =
                 fast.or_else(|| g.observe(now, telemetry.bytes_encoded.load(Ordering::Relaxed)));
             if let Some((q, why)) = change {
-                let r =
-                    enc.set_frame_opt("BaseFrameQP", Some(super::vt_recipe::Val::Int(q as i64)));
-                if r.as_ref().map(|r| r.outcome) != Some(super::vt_recipe::Outcome::Included) {
-                    teprintln!("[vt] QP governor: BaseFrameQP {q} not applied: {r:?}");
+                // the higher of this and the link governor's QP goes in
+                let was = base_qp.ceiling;
+                base_qp.ceiling = q;
+                if let Err(e) = apply_base_qp(enc, &mut base_qp) {
+                    teprintln!("[vt] QP governor: {e:#}");
                 }
-                let was = telemetry.qp_effective.swap(q as u64, Ordering::Relaxed);
+                // the link side sizes its moves from the QP really in force
+                if let Some(lp) = link.as_mut() {
+                    lp.qp.set_external_qp(base_qp.ceiling);
+                }
+                telemetry
+                    .qp_effective
+                    .store(base_qp.applied as u64, Ordering::Relaxed);
                 // every change is logged: they are rare by construction (a raise waits a window,
                 // a step down a full second)
-                let what = if was == g.q_user as u64 {
+                let what = if was == g.q_user {
                     "engaged"
                 } else if q == g.q_user {
                     "released"
@@ -2434,7 +2453,31 @@ fn run_encode_loop(l: EncodeLoop) {
                 fresh_waited = true;
             }
         }
-        let fresh = if at_capacity {
+        // the link governor: what left since the last look, then whether the sender can take a
+        // frame now. A frame held back stays in the source, where a newer one replaces it
+        let held_back = match link.as_mut() {
+            Some(lp) => {
+                lp.feed(&telemetry, q_user);
+                let gate = LinkGate {
+                    busy: telemetry.link.sender_busy(),
+                    divisor: telemetry.link.frame_divisor(),
+                    period: frame_duration,
+                };
+                let (held, skips) = lp.gate(Instant::now(), gate, source.superseded());
+                for _ in 0..skips {
+                    telemetry.link.note_skip();
+                }
+                held
+            }
+            None => false,
+        };
+        if held_back {
+            deferred_idr |= std::mem::take(&mut force_idr);
+        } else {
+            force_idr |= std::mem::take(&mut deferred_idr);
+        }
+        let keepalive_due = last_emit.elapsed() >= KEEPALIVE;
+        let fresh = if at_capacity || held_back {
             None
         } else {
             source.try_take_latest()
@@ -2461,6 +2504,16 @@ fn run_encode_loop(l: EncodeLoop) {
                     crate::streamer::audio::host_instant_to_ns(frame.captured_at),
                     Ordering::Relaxed,
                 );
+                let mut qp = 0;
+                if let Some(lp) = link.as_mut() {
+                    if submitted_since_create > 0 {
+                        force_idr = lp.qp.admit_keyframe(force_idr);
+                    }
+                    lp.before_submit(enc, &mut base_qp, force_idr);
+                    lp.last_real = Some(Instant::now());
+                    qp = base_qp.applied;
+                    telemetry.qp_effective.store(qp as u64, Ordering::Relaxed);
+                }
                 submitted = Some(submit_one(
                     enc,
                     frame.captured_at,
@@ -2468,6 +2521,7 @@ fn run_encode_loop(l: EncodeLoop) {
                     pixbuf,
                     force_idr,
                     false,
+                    qp,
                 ));
                 submitted_kind = SubmitKind::Real;
                 // only a captured frame starts or extends the performance hold's linger
@@ -2475,25 +2529,46 @@ fn run_encode_loop(l: EncodeLoop) {
             }
             seen_capture = true;
             last_frame = Some(frame);
-        } else if force_idr || last_emit.elapsed() >= KEEPALIVE {
+        } else if !held_back
+            && (force_idr || keepalive_due || link.as_ref().is_some_and(|lp| lp.qp.keyframe_due()))
+        {
             if let Some(frame) = last_frame.as_ref() {
                 if let Some(pixbuf) = frame.pixel_buffer() {
-                    // the picture did not change: counted as a repeat and kept out of the
-                    // capture-relative histograms
-                    telemetry
-                        .degradation
-                        .frames_repeated
-                        .fetch_add(1, Ordering::Relaxed);
-                    // its own submit instant, not the repeated frame's capture: the RTP timestamp
-                    // comes from it, and the original capture reads seconds old on the client
-                    submitted = Some(submit_one(
-                        enc,
-                        Instant::now(),
-                        FrameTiming::repeating(),
-                        pixbuf,
-                        force_idr,
-                        false,
-                    ));
+                    let mut qp = 0;
+                    let mut go = true;
+                    if let Some(lp) = link.as_mut() {
+                        // a keyframe the governor held goes on the first repeat it may
+                        if submitted_since_create > 0 {
+                            force_idr = lp.qp.admit_keyframe(force_idr);
+                        }
+                        // a held keyframe request is not a reason to send the same picture again
+                        go = force_idr || keepalive_due;
+                        if go {
+                            lp.before_submit(enc, &mut base_qp, force_idr);
+                            qp = base_qp.applied;
+                            telemetry.qp_effective.store(qp as u64, Ordering::Relaxed);
+                        }
+                    }
+                    if go {
+                        // the picture did not change: counted as a repeat and kept out of the
+                        // capture-relative histograms
+                        telemetry
+                            .degradation
+                            .frames_repeated
+                            .fetch_add(1, Ordering::Relaxed);
+                        // its own submit instant, not the repeated frame's capture: the RTP
+                        // timestamp comes from it, and the original capture reads seconds old on
+                        // the client
+                        submitted = Some(submit_one(
+                            enc,
+                            Instant::now(),
+                            FrameTiming::repeating(),
+                            pixbuf,
+                            force_idr,
+                            false,
+                            qp,
+                        ));
+                    }
                 }
             } else if !seen_capture && started.elapsed() >= FIRST_FRAME_DEADLINE {
                 // nothing has ever been captured: give the client a decodable picture so its
@@ -2510,6 +2585,7 @@ fn run_encode_loop(l: EncodeLoop) {
                         &pb,
                         true,
                         false,
+                        0,
                     ));
                 }
             }
@@ -2589,6 +2665,7 @@ fn run_encode_loop(l: EncodeLoop) {
                         .as_ref()
                         .and_then(|e| new_qp_governor(e, &cfg, &telemetry))
                         .map(|g| g.carry(qp_gov.as_ref()));
+                    encoder_replaced(&mut base_qp, link.as_mut(), &telemetry);
                     guard_active = encoder
                         .as_ref()
                         .and_then(Encoder::rate_tier)
@@ -2609,8 +2686,10 @@ fn run_encode_loop(l: EncodeLoop) {
         if hold_enabled {
             if let (Some(enc), Some(frame)) = (encoder.as_mut(), last_frame.as_ref()) {
                 let now = crate::streamer::audio::host_now_ns();
+                // a push is bytes on the wire like any frame: it waits for the sender's backlog
+                let sender_busy = link.is_some() && telemetry.link.sender_busy();
                 match hold.due(now) {
-                    Due::Push if enc.frames_in_flight() < cap => {
+                    Due::Push if enc.frames_in_flight() < cap && !sender_busy => {
                         if hold.mode() == HoldMode::Probing && probing_push_logs < 3 {
                             probing_push_logs += 1;
                             if let Some((seq, at)) = hold.newest_real() {
@@ -2634,6 +2713,8 @@ fn run_encode_loop(l: EncodeLoop) {
                             }
                         }
                         if let Some(pixbuf) = frame.pixel_buffer() {
+                            // at the QP in force: a push is not a governed decision
+                            let qp = if link.is_some() { base_qp.applied } else { 0 };
                             // its own instant (RTP timestamp), never the real frame's: a frame
                             // and its push must not share one, and the push is not late
                             if submit_one(
@@ -2643,6 +2724,7 @@ fn run_encode_loop(l: EncodeLoop) {
                                 pixbuf,
                                 false,
                                 true,
+                                qp,
                             ) {
                                 telemetry.frames_submitted.fetch_add(1, Ordering::Relaxed);
                                 telemetry
@@ -2740,6 +2822,176 @@ fn new_qp_governor(
         QP_GOV_WINDOW_NS / 1_000_000
     );
     Some(QpGovernor::new(q, c, cfg.fps))
+}
+
+/// `BaseFrameQP` as the two governors want it: the higher of the ceiling's QP and the link's,
+/// never below the user's, and written to the session only when that changes. Either side
+/// letting go leaves the other's QP in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaseQp {
+    user: u8,
+    ceiling: u8,
+    link: u8,
+    /// What the session encodes at now.
+    applied: u8,
+}
+
+impl BaseQp {
+    /// A new session, which starts at the user's QP.
+    fn new(user: u8) -> Self {
+        BaseQp {
+            user,
+            ceiling: user,
+            link: user,
+            applied: user,
+        }
+    }
+
+    fn want(&self) -> u8 {
+        self.user.max(self.ceiling).max(self.link)
+    }
+
+    /// The QP to write, when it differs from the one in force.
+    fn change(&self) -> Option<u8> {
+        let q = self.want();
+        (q != self.applied).then_some(q)
+    }
+}
+
+/// Put [`BaseQp::want`] in force. On a refusal what was in force stays, and the error says why.
+fn apply_base_qp(enc: &mut Encoder, base: &mut BaseQp) -> Result<()> {
+    let Some(q) = base.change() else {
+        return Ok(());
+    };
+    let r = enc.set_frame_opt("BaseFrameQP", Some(super::vt_recipe::Val::Int(q as i64)));
+    if r.as_ref().map(|r| r.outcome) != Some(super::vt_recipe::Outcome::Included) {
+        anyhow::bail!("BaseFrameQP {q} not applied: {r:?}");
+    }
+    base.applied = q;
+    Ok(())
+}
+
+/// The link governor's view of a VideoToolbox session: per-frame QP on the `BaseFrameQp` tier,
+/// none on the others (there only the pacing and the frame rate answer).
+struct VtQp<'a> {
+    enc: &'a mut Encoder,
+    base: &'a mut BaseQp,
+}
+
+impl crate::streamer::link::governor::QpEncoder for VtQp<'_> {
+    fn set_qp(&mut self, qp: u8) -> Result<bool> {
+        if self.enc.rate_tier() != Some(super::encoder::RateTier::BaseFrameQp) {
+            return Ok(false);
+        }
+        let was = self.base.link;
+        self.base.link = qp;
+        // a refused write is retried on the next frame; only a tier without per-frame QP gives up
+        apply_base_qp(self.enc, self.base)
+            .inspect_err(|_| self.base.link = was)
+            .map(|()| true)
+    }
+}
+
+/// The link governor on this encode path (`link_governor`): the shared QP and keyframe control,
+/// fed from the drain thread's record of what left, and the gate in front of the encoder.
+struct LinkPath {
+    qp: crate::streamer::link::governor::QpControl,
+    /// The newest slot of the drain thread's ring already read.
+    seen_seq: u64,
+    /// The source's superseded count when a frame started waiting at the sender.
+    waiting_from: Option<u64>,
+    /// When the newest captured frame went in, for the frame-rate divisor.
+    last_real: Option<Instant>,
+}
+
+/// Arm the link governor for a session at a constant QP. `None` with the switch off, or for a
+/// session at a bitrate.
+fn new_link_path(cfg: &EncoderConfig, telemetry: &SharedTelemetry) -> Option<LinkPath> {
+    use crate::streamer::link::{governor, tune};
+    governor::arm_with(telemetry, cfg.qp, cfg.width, cfg.height, cfg.fps);
+    // the capture keeps the newest frame until the loop takes it, so a frame held back here is
+    // delivered later, never lost
+    governor::set_frame_hold(telemetry, true, true);
+    let qp = governor::QpControl::build(telemetry, tune::on("link_governor"), false, false)?
+        .with_link_pace(tune::on("link_pace"))
+        .trusting_qp();
+    Some(LinkPath {
+        qp,
+        seen_seq: telemetry.frame_size_seq.load(Ordering::Relaxed),
+        waiting_from: None,
+        last_real: None,
+    })
+}
+
+/// A new encoder session: it starts at the user's QP, and whatever the old one could not do, the
+/// new one is asked again.
+fn encoder_replaced(base: &mut BaseQp, link: Option<&mut LinkPath>, telemetry: &SessionTelemetry) {
+    *base = BaseQp::new(base.user);
+    telemetry
+        .qp_effective
+        .store(base.user as u64, Ordering::Relaxed);
+    if let Some(lp) = link {
+        lp.qp.encoder_replaced();
+        lp.qp.set_external_qp(base.user);
+    }
+}
+
+impl LinkPath {
+    /// Hand the governor every access unit the drain thread recorded since the last look.
+    fn feed(&mut self, telemetry: &SessionTelemetry, q_user: u8) {
+        let seq = telemetry.frame_size_seq.load(Ordering::Acquire);
+        if seq == self.seen_seq {
+            return;
+        }
+        // 15 back at most: slot seq + 1 is the one the drain thread writes next
+        for k in (seq.saturating_sub(14).max(self.seen_seq + 1))..=seq {
+            let slot = (k % 16) as usize;
+            let v = telemetry.frame_sizes[slot].load(Ordering::Relaxed);
+            let at = telemetry.frame_emit_ns[slot].load(Ordering::Relaxed);
+            let m = telemetry.frame_qp_key[slot].load(Ordering::Relaxed);
+            let q = match (m & 0xFF) as u8 {
+                0 => q_user,
+                q => q,
+            };
+            self.qp
+                .emitted_elsewhere(at, v >> 1, v & 1 == 1, (m >> 8) & 1 == 1, q);
+        }
+        self.seen_seq = seq;
+    }
+
+    /// Whether a captured frame waits this time round, and the skips to count: frames the
+    /// capture replaced while one waited at the sender.
+    fn gate(&mut self, now: Instant, gate: LinkGate, superseded: u64) -> (bool, u64) {
+        if gate.busy {
+            self.waiting_from.get_or_insert(superseded);
+            return (true, 0);
+        }
+        let skips = self
+            .waiting_from
+            .take()
+            .map_or(0, |from| superseded.saturating_sub(from));
+        let early = gate.divisor > 1
+            && self
+                .last_real
+                .is_some_and(|t| now.saturating_duration_since(t) < gate.period * gate.divisor);
+        (early, skips)
+    }
+
+    /// Before every submit: the keyframe decision is the caller's, the QP is put in force here.
+    fn before_submit(&mut self, enc: &mut Encoder, base: &mut BaseQp, keyframe: bool) {
+        self.qp.keyframe_next(keyframe);
+        self.qp.before_submit(&mut VtQp { enc, base });
+    }
+}
+
+/// What the link governor asks of the next captured frame.
+#[derive(Debug, Clone, Copy)]
+struct LinkGate {
+    /// The sender holds more than it can send in two frame periods: the frame waits.
+    busy: bool,
+    /// Frames go in at most every `divisor` periods.
+    divisor: u32,
+    period: Duration,
 }
 
 /// The encoder was replaced: the hold-push state starts again in probing mode, keyed by the new
@@ -2897,6 +3149,7 @@ fn submit_one(
     pixbuf: &objc2_core_video::CVImageBuffer,
     force_idr: bool,
     hold_push: bool,
+    qp: u8,
 ) -> bool {
     timing.mark_encode_submit();
     // bench-only diagnostic: a shipped build has no raw frame recorder
@@ -2909,6 +3162,7 @@ fn submit_one(
             capture: captured_at,
             timing,
             hold_push,
+            qp,
         },
     ) {
         Ok(()) => true,
@@ -3140,6 +3394,7 @@ fn probe_tag() -> FrameTag {
     FrameTag {
         capture: Instant::now(),
         hold_push: false,
+        qp: 0,
         timing: FrameTiming::entering_capture(),
     }
 }
@@ -3485,6 +3740,7 @@ mod tests {
                             FrameTag {
                                 capture: frame.captured_at,
                                 hold_push: false,
+                                qp: 0,
                                 timing,
                             },
                         )
@@ -3504,6 +3760,7 @@ mod tests {
                                 FrameTag {
                                     capture: lf.captured_at,
                                     hold_push: false,
+                                    qp: 0,
                                     timing: FrameTiming::repeating(),
                                 },
                             )
@@ -5123,5 +5380,126 @@ mod tests {
         assert!(g.frame(t(68), 850_000).is_none());
         assert!(g.frame(t(69), 850_000).is_none());
         assert!(g.frame(t(70), 850_000).is_none());
+    }
+
+    /// What a session encodes at as each side moves, writes counted, as `apply_base_qp` does it
+    /// with an encoder that takes every change.
+    fn put(base: &mut BaseQp, writes: &mut u32) -> u8 {
+        if let Some(q) = base.change() {
+            base.applied = q;
+            *writes += 1;
+        }
+        base.applied
+    }
+
+    #[test]
+    fn the_higher_governor_wins_and_letting_go_leaves_the_other_in_force() {
+        let mut b = BaseQp::new(25);
+        let mut writes = 0;
+        assert_eq!(put(&mut b, &mut writes), 25);
+        assert_eq!(writes, 0, "a new session is already at the user's QP");
+        b.link = 34;
+        assert_eq!(put(&mut b, &mut writes), 34);
+        b.ceiling = 30;
+        assert_eq!(put(&mut b, &mut writes), 34, "the link wants more");
+        assert_eq!(
+            writes, 1,
+            "nothing written for a change that changes nothing"
+        );
+        b.ceiling = 38;
+        assert_eq!(put(&mut b, &mut writes), 38);
+        b.ceiling = 25;
+        assert_eq!(
+            put(&mut b, &mut writes),
+            34,
+            "the ceiling let go: the link's QP stays"
+        );
+        b.link = 25;
+        assert_eq!(put(&mut b, &mut writes), 25);
+        b.ceiling = 31;
+        b.link = 29;
+        assert_eq!(put(&mut b, &mut writes), 31);
+        b.ceiling = 25;
+        assert_eq!(
+            put(&mut b, &mut writes),
+            29,
+            "the link's QP stays when the ceiling goes"
+        );
+        b.link = 20;
+        assert_eq!(put(&mut b, &mut writes), 25, "never below the user's");
+        assert_eq!(writes, 6);
+    }
+
+    fn link_path() -> LinkPath {
+        let t = SessionTelemetry::new_shared();
+        crate::streamer::link::governor::arm_with(&t, Some(25), 1920, 1080, 60);
+        LinkPath {
+            qp: crate::streamer::link::governor::QpControl::build(&t, true, false, false)
+                .expect("a governor at a constant QP")
+                .trusting_qp(),
+            seen_seq: 0,
+            waiting_from: None,
+            last_real: None,
+        }
+    }
+
+    #[test]
+    fn a_frame_waits_while_the_sender_is_busy_and_the_ones_it_replaced_are_skips() {
+        let mut lp = link_path();
+        let period = Duration::from_micros(16_667);
+        let gate = |busy: bool| LinkGate {
+            busy,
+            divisor: 1,
+            period,
+        };
+        let t0 = Instant::now();
+        assert_eq!(lp.gate(t0, gate(false), 7), (false, 0));
+        // busy from here: the source replaced four frames meanwhile
+        assert_eq!(lp.gate(t0, gate(true), 7), (true, 0));
+        assert_eq!(lp.gate(t0, gate(true), 9), (true, 0));
+        assert_eq!(lp.gate(t0, gate(true), 11), (true, 0));
+        // the newest goes once the backlog has left, the four it replaced counted once
+        assert_eq!(lp.gate(t0, gate(false), 11), (false, 4));
+        assert_eq!(lp.gate(t0, gate(false), 12), (false, 0));
+    }
+
+    #[test]
+    fn the_divisor_spaces_captured_frames_and_lets_the_newest_through_later() {
+        let mut lp = link_path();
+        let period = Duration::from_micros(16_667);
+        let gate = LinkGate {
+            busy: false,
+            divisor: 3,
+            period,
+        };
+        let t0 = Instant::now();
+        assert_eq!(lp.gate(t0, gate, 0), (false, 0), "nothing went in yet");
+        lp.last_real = Some(t0);
+        assert_eq!(lp.gate(t0 + period, gate, 0), (true, 0));
+        assert_eq!(lp.gate(t0 + period * 2, gate, 0), (true, 0));
+        assert_eq!(lp.gate(t0 + period * 3, gate, 0), (false, 0));
+        let one = LinkGate { divisor: 1, ..gate };
+        assert_eq!(lp.gate(t0, one, 0), (false, 0), "no divisor, no wait");
+    }
+
+    #[test]
+    fn what_the_drain_recorded_reaches_the_governor_once() {
+        let t = SessionTelemetry::new_shared();
+        let mut lp = link_path();
+        for (n, (len, key)) in [(90_000u64, true), (4_000, false), (5_000, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = n as u64 + 1;
+            let slot = (n % 16) as usize;
+            t.frame_sizes[slot].store(len << 1, Ordering::Relaxed);
+            t.frame_emit_ns[slot].store(n * 16_000_000, Ordering::Relaxed);
+            t.frame_qp_key[slot].store(25 | u64::from(key) << 8, Ordering::Relaxed);
+            t.frame_size_seq.store(n, Ordering::Release);
+        }
+        lp.feed(&t, 25);
+        assert_eq!(lp.seen_seq, 3);
+        lp.feed(&t, 25);
+        assert_eq!(lp.seen_seq, 3, "nothing new, nothing read");
     }
 }

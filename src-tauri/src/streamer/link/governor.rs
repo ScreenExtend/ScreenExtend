@@ -24,10 +24,11 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 
-use super::nvidia::encoder::EncoderConfig;
 use crate::streamer::congestion::PathSample;
 use crate::streamer::lock::LockExt;
 use crate::streamer::telemetry::{SessionTelemetry, Slot};
+#[cfg(windows)]
+use crate::windows_utils::streamer::nvidia::encoder::EncoderConfig;
 
 const MS: u64 = 1_000_000;
 
@@ -2096,6 +2097,12 @@ pub(crate) struct Governors {
     pub unconfirmed: u64,
     pub confirmed: u64,
     pub costly: u64,
+    /// The encoder reports whether a QP change was taken, so a move is never checked against
+    /// the stream (VideoToolbox's `BaseFrameQP`).
+    pub trust_qp: bool,
+    /// A QP another governor outside this one holds in force (the macOS ceiling governor's):
+    /// the link side sizes its moves from the higher of the two.
+    pub external_q: u8,
 }
 
 impl Governors {
@@ -2114,6 +2121,8 @@ impl Governors {
             unconfirmed: 0,
             confirmed: 0,
             costly: 0,
+            trust_qp: false,
+            external_q: 0,
         }
     }
 
@@ -2306,7 +2315,7 @@ impl Governors {
                 why = Some(w);
             }
         }
-        let q_eff = self.q();
+        let q_eff = self.q().max(self.external_q);
         if let Some(g) = self.link.as_mut() {
             if let Some(m) = g.tick(now_ns, q_eff) {
                 why = Some(m.why);
@@ -2318,7 +2327,7 @@ impl Governors {
             return None;
         }
         self.shown_pace = pacing;
-        if now.0 != self.shown.0 && !self.qp_dead {
+        if now.0 != self.shown.0 && !self.qp_dead && !self.trust_qp {
             self.check.raised(self.shown.0, now.0, false);
         }
         self.shown = now;
@@ -3409,15 +3418,32 @@ impl LinkShared {
 
 /// Record the session's encoder settings where the encode thread will find them. Called where
 /// a capture is opened, before its encode path is built.
+#[cfg(windows)]
 pub(crate) fn arm(telemetry: &SessionTelemetry, config: &EncoderConfig) {
-    let l = &telemetry.link;
-    l.user_qp.store(
-        config.qp.map_or(0, |q| q.clamp(1, 51) as u32),
-        Ordering::Relaxed,
+    arm_with(
+        telemetry,
+        config.qp,
+        config.width,
+        config.height,
+        config.fps,
     );
-    l.width.store(config.width, Ordering::Relaxed);
-    l.height.store(config.height, Ordering::Relaxed);
-    l.fps.store(config.fps, Ordering::Relaxed);
+}
+
+/// [`arm`] from the settings themselves: `qp` is `None` for a session that is not at a constant
+/// QP, and then no governor is built.
+pub(crate) fn arm_with(
+    telemetry: &SessionTelemetry,
+    qp: Option<u8>,
+    width: u32,
+    height: u32,
+    fps: u32,
+) {
+    let l = &telemetry.link;
+    l.user_qp
+        .store(qp.map_or(0, |q| q.clamp(1, 51) as u32), Ordering::Relaxed);
+    l.width.store(width, Ordering::Relaxed);
+    l.height.store(height, Ordering::Relaxed);
+    l.fps.store(fps, Ordering::Relaxed);
     l.frame_hold.store(false, Ordering::Relaxed);
     l.trailing_edge.store(false, Ordering::Relaxed);
 }
@@ -3518,9 +3544,11 @@ pub(crate) struct QpControl {
     walk: u8,
     /// The highest QP the encoder reaches; 0 until it has been asked.
     top: u8,
+    trust_qp: bool,
 }
 
 impl QpControl {
+    #[cfg(windows)]
     pub(crate) fn from_telemetry(telemetry: &std::sync::Arc<SessionTelemetry>) -> Option<Self> {
         Self::build(
             telemetry,
@@ -3535,6 +3563,22 @@ impl QpControl {
     pub(crate) fn with_link_pace(mut self, yes: bool) -> Self {
         self.link_pace = yes;
         self.gov.set_pacing(yes);
+        self
+    }
+
+    /// For an encoder that says whether it took a QP change: moves are not read back from the
+    /// stream, and only an encoder that refuses one (`set_qp` answering `Ok(false)`) loses QP
+    /// control.
+    /// The QP a governor outside this one holds in force, 0 for none.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn set_external_qp(&mut self, q: u8) {
+        self.gov.external_q = q;
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn trusting_qp(mut self) -> Self {
+        self.trust_qp = true;
+        self.gov.trust_qp = true;
         self
     }
 
@@ -3621,6 +3665,7 @@ impl QpControl {
             paint_polled_ns: 0,
             walk: 0,
             top: 0,
+            trust_qp: false,
         })
     }
 
@@ -3629,8 +3674,11 @@ impl QpControl {
     pub(crate) fn encoder_replaced(&mut self) {
         if self.qp_unsupported {
             self.qp_unsupported = false;
+            let external = self.gov.external_q;
             self.gov = Governors::new(self.q_user, self.ceiling_bps, self.fps, self.link);
             self.gov.set_pacing(self.link_pace);
+            self.gov.trust_qp = self.trust_qp;
+            self.gov.external_q = external;
             self.shared
                 .link
                 .qp_unsupported
@@ -4018,6 +4066,43 @@ impl QpControl {
             keyframe: key,
             q: self.applied,
             prefix,
+        });
+    }
+
+    /// An access unit that left on another thread, as that thread recorded it: when it left,
+    /// its size, whether it was a keyframe and the QP it was submitted at. Nothing is read back.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn emitted_elsewhere(
+        &mut self,
+        at_ns: u64,
+        len: u64,
+        repeat: bool,
+        keyframe: bool,
+        q: u8,
+    ) {
+        if self.off || len == 0 {
+            return;
+        }
+        let pace = self.gov.pace_bps();
+        if pace > 0.0 {
+            let l = &self.shared.link;
+            // by the time this is read the writer has usually taken the access unit already and
+            // counted it into its own backlog: chained after that, it would drain twice
+            let writer = l.writer_until_ns.load(Ordering::Relaxed);
+            self.gate.sent(at_ns, len, pace, 0, keyframe);
+            l.send_until_ns
+                .store(self.gate.until(writer), Ordering::Relaxed);
+        }
+        if self.pending.len() >= PENDING_KEEP {
+            self.pending.remove(0);
+        }
+        self.pending.push(Emitted {
+            at_ns,
+            len,
+            repeat,
+            keyframe,
+            q,
+            prefix: None,
         });
     }
 
@@ -5236,9 +5321,10 @@ mod tests {
         assert_eq!(pace.divisor(), MAX_DIVISOR);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_divisor_never_gates_a_frame_the_path_cannot_hold() {
-        use super::super::pipeline::{Admit, FrameGate};
+        use crate::windows_utils::streamer::pipeline::{Admit, FrameGate};
         use std::time::{Duration, Instant};
         let t = SessionTelemetry::default();
         let period = Duration::from_micros(16_667);
@@ -5741,7 +5827,7 @@ mod tests {
 
     fn armed(qp: u8) -> std::sync::Arc<SessionTelemetry> {
         let t = SessionTelemetry::new_shared();
-        arm(&t, &cfg(qp));
+        arm_with(&t, Some(qp), 640, 360, 60);
         set_frame_hold(&t, true, true);
         t
     }
@@ -5940,9 +6026,10 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn x264_keyframes_are_not_counted_as_read_back_mismatches() {
-        struct X<'a>(&'a mut super::super::x264::encoder::X264Encoder);
+        struct X<'a>(&'a mut crate::windows_utils::streamer::x264::encoder::X264Encoder);
         impl QpEncoder for X<'_> {
             fn set_qp(&mut self, qp: u8) -> Result<bool> {
                 self.0.set_qp(qp)
@@ -5969,12 +6056,13 @@ mod tests {
         assert!(l.verified.load(Ordering::Relaxed) >= 2);
     }
 
+    #[cfg(windows)]
     /// x264 widened under a governor, at a user QP of 5 and of 18: idle, a keyframe keeps
     /// libx264's own I-frame offset and every picture the user's QP; engaged, the keyframe carries
     /// the QP the governor chose and the frames after it walk back to the governed QP.
     #[test]
     fn x264_under_a_governor_codes_keyframes_as_asked_idle_and_engaged() {
-        use super::super::x264::encoder::X264Encoder;
+        use crate::windows_utils::streamer::x264::encoder::X264Encoder;
         struct X<'a>(&'a mut X264Encoder);
         impl QpEncoder for X<'_> {
             fn set_qp(&mut self, qp: u8) -> Result<bool> {
@@ -6028,11 +6116,12 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn x264_open(
         config: EncoderConfig,
         wide: bool,
-    ) -> Result<super::super::x264::encoder::X264Encoder> {
-        use super::super::x264::encoder::{X264Encoder, X264Options};
+    ) -> Result<crate::windows_utils::streamer::x264::encoder::X264Encoder> {
+        use crate::windows_utils::streamer::x264::encoder::{X264Encoder, X264Options};
         X264Encoder::with_options(
             config,
             X264Options {
@@ -6042,9 +6131,10 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
     #[test]
     fn x264_without_a_switch_has_default_cqp_parameters_and_is_deterministic() {
-        use super::super::x264::encoder::X264Options;
+        use crate::windows_utils::streamer::x264::encoder::X264Options;
         // the link governor ships on, so a session opens x264 widened; without it CQP is left alone
         assert!(X264Options::from_switches().wide_qp_clamp);
         let run = |wide: bool| x264_open(cfg(18), wide).map(|e| e.effective_params());
@@ -6072,6 +6162,7 @@ mod tests {
         assert_ne!(wide.rc.i_qp_constant, 18, "widened");
     }
 
+    #[cfg(windows)]
     /// Widened for a governor, every user setting from 1 to 51 still codes its keyframes and its
     /// pictures at the QPs libx264 gives it unwidened, and the governor's range is reachable.
     #[test]
@@ -6119,6 +6210,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_repeat_at_the_users_qp_refines_a_coarse_still_picture() {
         let mut buf = vec![0u8; 640 * 360 * 4];
@@ -6140,7 +6232,7 @@ mod tests {
         let refined = e.encode_repeat(false).unwrap().len();
         tprintln!("x264 still picture: repeat at QP 40 {same} B, at QP 15 {refined} B");
         assert!(refined > 4 * same, "{refined} vs {same}");
-        match super::super::nvidia::encoder::Encoder::new(cfg(15)) {
+        match crate::windows_utils::streamer::nvidia::encoder::Encoder::new(cfg(15)) {
             Ok(mut n) => {
                 n.encode_bgra(&buf, true).unwrap();
                 n.set_qp(40).unwrap();
@@ -6155,10 +6247,11 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     /// Two pictures in flight on the async ring when the QP changes: they keep the QP they were
     /// submitted with, the next one carries the new one, and nothing becomes a keyframe.
     fn nvenc_set_qp_in_flight(ltr: bool) {
-        use super::super::nvidia::encoder::{
+        use crate::windows_utils::streamer::nvidia::encoder::{
             fill_synthetic_bgra, Encoder, KEY_ENCODER, KEY_WRITER,
         };
         use windows::core::Interface as _;
@@ -6250,11 +6343,13 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn nvenc_set_qp_with_pictures_in_flight() {
         nvenc_set_qp_in_flight(false);
     }
 
+    #[cfg(windows)]
     /// Run with `SE_NVENC_LTR=1` (it is read when the encoder opens); otherwise it says so.
     #[test]
     fn nvenc_set_qp_with_pictures_in_flight_and_long_term_references() {
@@ -6269,6 +6364,7 @@ mod tests {
 
     // each encoder: set_qp reaches the bitstream from the next frame, with no keyframe
 
+    #[cfg(windows)]
     /// Static text-like rows with a band of fresh noise that moves every frame, so a P frame
     /// carries real residual and its size follows the QP.
     fn fill(buf: &mut [u8], w: u32, h: u32, f: u32) {
@@ -6291,8 +6387,10 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     type EncodeFn<'a> = dyn FnMut(&[u8], Option<u8>) -> Result<Vec<u8>> + 'a;
 
+    #[cfg(windows)]
     /// Encodes 40 frames, moving the QP at 10, 20 and 30, and checks every frame after the first
     /// against what was set before it. Prints bytes per QP so the six-steps-halve model can be
     /// read against this encoder.
@@ -6343,6 +6441,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     fn cfg(qp: u8) -> EncoderConfig {
         EncoderConfig {
             width: 640,
@@ -6357,6 +6456,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn x264_set_qp_reaches_the_next_frame_without_a_keyframe() {
         let mut e = match x264_open(cfg(15), true) {
@@ -6371,9 +6471,10 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
     #[test]
     fn nvenc_set_qp_reaches_the_next_frame_without_a_keyframe() {
-        let mut e = match super::super::nvidia::encoder::Encoder::new(cfg(15)) {
+        let mut e = match crate::windows_utils::streamer::nvidia::encoder::Encoder::new(cfg(15)) {
             Ok(e) => e,
             Err(e) => return crate::test_support::skip("NVENC set_qp read-back", e),
         };
@@ -6385,9 +6486,10 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
     #[test]
     fn quick_sync_set_qp_reaches_the_next_frame_without_a_keyframe() {
-        let mut e = match super::super::intel::encoder::Encoder::new(cfg(15)) {
+        let mut e = match crate::windows_utils::streamer::intel::encoder::Encoder::new(cfg(15)) {
             Ok(e) => e,
             Err(e) => return crate::test_support::skip("Quick Sync set_qp read-back", e),
         };
@@ -6399,13 +6501,14 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
     #[test]
     fn set_qp_is_refused_outside_constant_qp() {
         let config = EncoderConfig {
             qp: None,
             ..cfg(18)
         };
-        match super::super::x264::encoder::X264Encoder::new(config) {
+        match crate::windows_utils::streamer::x264::encoder::X264Encoder::new(config) {
             Ok(mut e) => assert!(!e.set_qp(30).unwrap()),
             Err(e) => crate::test_support::skip("x264 set_qp refusal", e),
         }
@@ -6437,6 +6540,129 @@ mod tests {
     }
 
     // pacing to the link
+
+    /// A ceiling raise on content whose frames do not shrink: read from sizes alone it did not
+    /// land, unless the encoder is trusted to say whether it took the QP.
+    fn raise_on_frames_that_do_not_shrink(trust: bool) -> (Governors, Option<(u8, u8)>) {
+        let mut g = Governors::new(15, Some(30_000_000), 60, false);
+        g.trust_qp = trust;
+        let mut costly = None;
+        for i in 0..180u64 {
+            let t = i * PERIOD_NS;
+            let q = g.q();
+            if let Some(c) = g.emitted(t, 100_000, false, false, None, q) {
+                costly.get_or_insert(c);
+            }
+            g.tick(t);
+        }
+        (g, costly)
+    }
+
+    #[test]
+    fn a_trusted_encoder_never_loses_qp_control_to_a_size_check() {
+        let (g, costly) = raise_on_frames_that_do_not_shrink(false);
+        assert!(
+            costly.is_some() || g.unconfirmed > 0,
+            "the size check judged the raise"
+        );
+        let (g, costly) = raise_on_frames_that_do_not_shrink(true);
+        assert!(g.q() > 15, "the ceiling raised the QP");
+        assert_eq!((costly, g.unconfirmed, g.qp_dead), (None, 0, false));
+        assert!(!g.checking());
+    }
+
+    #[test]
+    fn an_access_unit_recorded_elsewhere_paces_the_sender_like_one_sent_here() {
+        let t = armed(25);
+        let mut c = QpControl::build(&t, true, false, false)
+            .expect("armed")
+            .with_link_pace(true)
+            .trusting_qp();
+        assert!(c.gov.trust_qp);
+        c.emitted_elsewhere(1_000, 0, false, false, 25);
+        assert!(c.pending.is_empty(), "an empty access unit is not recorded");
+        for i in 0..(PENDING_KEEP as u64 + 4) {
+            c.emitted_elsewhere(1_000 + i, 5_000, false, i == 0, 25);
+        }
+        assert_eq!(
+            c.pending.len(),
+            PENDING_KEEP,
+            "the oldest records make room"
+        );
+        assert!(c.pending.iter().all(|e| e.prefix.is_none()));
+        c.encoder_replaced();
+        assert!(c.gov.trust_qp, "a rebuild keeps the encoder trusted");
+    }
+
+    #[test]
+    fn an_access_unit_the_writer_already_holds_is_not_drained_twice() {
+        let t = armed(25);
+        let mut c = QpControl::build(&t, true, false, false)
+            .expect("armed")
+            .with_link_pace(true)
+            .trusting_qp();
+        let pace = 2e6;
+        c.gov.link.as_mut().expect("link side").pace_bps = pace;
+        assert_eq!(c.gov.pace_bps(), pace);
+        let at = 1_000_000_000u64;
+        // a 60 KB keyframe is 240 ms at 2 Mbps, and the writer has already queued it
+        let drain = (60_000.0 * 8e9 / pace) as u64;
+        t.link.set_writer_until(at + drain);
+        c.emitted_elsewhere(at, 60_000, false, true, 25);
+        let until = t.link.busy_until_ns();
+        assert_eq!(until, at + drain, "{} ms ahead", (until - at) / MS);
+        // the next one chains after it, once
+        c.emitted_elsewhere(at + 16 * MS, 5_000, false, false, 25);
+        let next = (5_000.0 * 8e9 / pace) as u64;
+        assert_eq!(t.link.busy_until_ns(), at + drain + next);
+    }
+
+    #[test]
+    fn a_link_raise_starts_from_a_qp_another_governor_holds() {
+        let first_raise = |external: u8| {
+            let mut g = Governors::new(15, None, 60, true);
+            g.external_q = external;
+            let mut sim = Sim::new(capped(|t| if t < 5_000 * MS { 1e9 } else { 5e6 }), 21);
+            sim.run(&mut g, 12, &steady(12.0));
+            sim.trace
+                .first()
+                .map(|t| t.1)
+                .expect("the link side raised")
+        };
+        let alone = first_raise(0);
+        let above = first_raise(30);
+        assert!(above > 30, "raised to {above} from under a QP of 30");
+        assert!(alone < above, "{alone} vs {above}");
+    }
+
+    #[test]
+    fn an_encoder_without_per_frame_qp_says_so_once_and_never_reads_released() {
+        let t = armed(25);
+        let mut c = QpControl::build(&t, true, false, false)
+            .expect("armed")
+            .with_link_pace(true)
+            .trusting_qp();
+        let mut no = Fake {
+            set: Vec::new(),
+            ok: false,
+        };
+        for _ in 0..30 {
+            c.before_submit(&mut no);
+        }
+        assert_eq!(
+            t.link.state.get(),
+            "this encoder cannot change its QP per frame"
+        );
+        c.encoder_replaced();
+        for _ in 0..30 {
+            c.before_submit(&mut no);
+        }
+        assert_eq!(
+            t.link.state.get(),
+            "this encoder cannot change its QP per frame"
+        );
+        assert_eq!(no.set, vec![25, 25], "asked once per encoder");
+    }
 
     #[test]
     fn the_link_pacer_holds_its_rate_and_says_how_far_behind_it_is() {

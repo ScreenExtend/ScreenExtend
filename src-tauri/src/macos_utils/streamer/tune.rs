@@ -42,6 +42,13 @@ pub const EXISTING: &[&str] = &[
     // perf_hold.rs: the performance hold's default policy (linger variant with >= 2 perf
     // levels, AC power, Low Power Mode off). SE_PERF_HOLD still wins over this
     "perf_hold",
+    // streamer/link: the QP and frame-rate governor for a link too slow for the stream (the
+    // desktop setting that turns it off still wins)
+    "link_governor",
+    // streamer/link: once engaged, pace everything sent to what the link delivers
+    "link_pace",
+    // streamer/link/rtx.rs: the writer answers video NACKs under a byte budget
+    "rtx_budget",
 ];
 
 /// Candidates, off unless named in `SE_TUNE_ON`.
