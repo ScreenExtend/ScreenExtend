@@ -11,6 +11,7 @@
 //   node scripts/test-client-watchdog.mjs [path/to/static]
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { withI18n } from './client-i18n.mjs';
 
 const STATIC = process.argv.slice(2).filter((a) => a.charAt(0) !== '-')[0] || 'src-tauri/src/streamer/static';
 const page = fs.readFileSync(STATIC + '/index.html', 'utf8');
@@ -71,7 +72,7 @@ function harness(withPending) {
     },
     pending() { return timers.filter((t) => t.live).length; },
   };
-  vm.createContext(ctx);
+  vm.createContext(withI18n(ctx));
   const prelude = `
     let watchdog = null;
     let statsPoll = null;

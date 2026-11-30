@@ -10,6 +10,7 @@
 //   node scripts/test-client-reconfig.mjs [path/to/static]
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { withI18n } from './client-i18n.mjs';
 
 const STATIC = process.argv[2] || 'src-tauri/src/streamer/static';
 const page = fs.readFileSync(STATIC + '/index.html', 'utf8');
@@ -151,7 +152,7 @@ function makePoller() {
   ctx.self = ctx;
   ctx.clock = 0;
   Object.defineProperty(ctx, 'clock', { get: () => clock });
-  vm.createContext(ctx);
+  vm.createContext(withI18n(ctx));
   vm.runInContext(source, ctx, { filename: 'index.html:reconfig' });
   ctx.api.calls = calls;
   ctx.api.timers = localTimers;
@@ -411,7 +412,7 @@ sinkResult = true;
 //     and every window back on the primary monitor. The disconnect grace exists for this.
 {
   const calls = [];
-  const ctx = vm.createContext({ calls, console });
+  const ctx = vm.createContext(withI18n({ calls, console }));
   vm.runInContext(
     [
       'let kicked = false; let usingFallback = true; let picturePending = false;',
@@ -509,7 +510,7 @@ sinkResult = true;
   const run = (env) => {
     const sent = [];
     const ctx = Object.assign({ noteSuppressed() { sent.push('suppressed'); }, Date: { now: () => 7 } }, env(sent));
-    vm.createContext(ctx);
+    vm.createContext(withI18n(ctx));
     vm.runInContext(src + '\nthis.f = sendGoodbye;', ctx);
     return { path: ctx.f('/leave?join=ab'), sent };
   };
