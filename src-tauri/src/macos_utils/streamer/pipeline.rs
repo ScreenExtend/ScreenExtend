@@ -5427,7 +5427,8 @@ mod tests {
         );
         b.link = 20;
         assert_eq!(put(&mut b, &mut writes), 25, "never below the user's");
-        assert_eq!(writes, 6);
+        // 34, 38, 34, 25, 31, 29, 25: every change of the QP in force, and nothing else
+        assert_eq!(writes, 7);
     }
 
     fn link_path() -> LinkPath {
