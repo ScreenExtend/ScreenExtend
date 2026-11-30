@@ -2061,7 +2061,9 @@ mod tests {
         let (tx, join) = recording_injector(std::time::Duration::ZERO);
         let p = protocol::btn::PRIMARY;
         tx.route(mouse_at(Phase::Down, 0.5, p), false, 200, None);
-        thread::sleep(std::time::Duration::from_millis(20));
+        // the injector must have taken the press before the stale move arrives; a busy test run
+        // can hold its thread off for longer than a frame
+        thread::sleep(std::time::Duration::from_millis(150));
         tx.route(mouse_at(Phase::Move, 0.4, 0), true, 100, None);
         tx.route(delta(3, 0), false, 150, None);
         drop(tx);
