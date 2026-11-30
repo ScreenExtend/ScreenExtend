@@ -8,6 +8,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useZoom } from "@/components/global-provider";
 import { HIGHLIGHT_PROXY_ID, WALKTHROUGH_TOUR } from "@/components/walkthrough-context";
+import { useTranslation } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 // This module pulls in `nextstepjs` (and `motion`), so keep it off the eager import graph:
@@ -18,7 +19,8 @@ export type SidePadding = { top?: number; right?: number; bottom?: number; left?
 
 interface WalkStep {
   title: string;
-  content: string;
+  // an en.json key, resolved when the card renders
+  contentKey: string;
   target: string;
   padding?: SidePadding;
   side?: Step["side"];
@@ -30,38 +32,38 @@ const DEFAULT_PADDING: Required<SidePadding> = { top: 10, right: 10, bottom: 10,
 const rawSteps: WalkStep[] = [
   {
     title: "Welcome to ScreenExtend",
-    content: "ScreenExtend turns any phone, tablet, or laptop into a wireless second monitor for this PC. This covers the basics of the user interface.",
+    contentKey: "walkthrough.steps.welcome",
     target: "#tour-brand",
     padding: { top: -5, right: 15, bottom: -5, left: 15 },
     side: "bottom-left",
   },
   {
     title: "Connect a device",
-    content: "On the device you want to use as a screen, scan one of these QR codes or open the link. Pick the network the device is on: local Wi-Fi for speed, or \"Anywhere (Internet)\" to join from another network.",
+    contentKey: "walkthrough.steps.connect",
     target: "#tour-connect",
     padding: { top: 10, right: 0, bottom: 10, left: 0 },
   },
   {
     title: "Navigation bar",
-    content: "Add Device has these join codes, Edit Device allows adjustments of connected screens' scale, orientation and refresh rate, and Settings has networks, security and more.",
+    contentKey: "walkthrough.steps.navigation",
     target: "#tour-nav",
     side: "right",
   },
   {
     title: "Session ID & one-time code",
-    content: "Joining devices enter this Session ID and OTP to pair securely. You can refresh the OTP any time from the Settings page.",
+    contentKey: "walkthrough.steps.session",
     target: "#tour-session",
     side: "top-left",
   },
   {
     title: "Light or dark",
-    content: "Switch between light, dark, or matching your system theme here.",
+    contentKey: "walkthrough.steps.theme",
     target: "#tour-theme",
     side: "top-right",
   },
   {
     title: "Your account",
-    content: "Update your name and photo, reset preferences, or exit the app from the profile menu. That's it for the tour; enjoy your extra screen!",
+    contentKey: "walkthrough.steps.account",
     target: "#tour-profile",
     side: "bottom-right",
   },
@@ -77,7 +79,7 @@ export const walkthroughSteps: Tour[] = [
     tour: WALKTHROUGH_TOUR,
     steps: rawSteps.map((s) => ({
       title: s.title,
-      content: s.content,
+      content: s.contentKey,
       selector: `#${HIGHLIGHT_PROXY_ID}`,
       side: s.side,
       pointerPadding: 0,
@@ -280,6 +282,7 @@ export function WalkthroughCard({
 }: CardComponentProps) {
   const isFirst = currentStep === 0;
   const isLast = currentStep === totalSteps - 1;
+  const { t } = useTranslation();
 
   return (
     <Card className="w-[340px] max-w-[90vw] p-5 shadow-xl">
@@ -296,7 +299,7 @@ export function WalkthroughCard({
           </button>
         )}
       </div>
-      <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{step.content}</p>
+      <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{typeof step.content === "string" ? t(step.content) : step.content}</p>
       <div className="mt-4 flex items-center justify-between">
         <div className="flex items-center space-x-1.5">
           {Array.from({ length: totalSteps }).map((_, i) => (

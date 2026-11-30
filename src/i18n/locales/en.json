@@ -338,7 +338,40 @@
       "label": "Restrict Cursor to This Display",
       "help": "Keep the cursor on this device's screen. Off lets it cross onto your other monitors."
     },
-    "setAutomatically": "Set automatically"
+    "setAutomatically": "Set automatically",
+    "name": {
+      "tip": "The name for this device in ScreenExtend."
+    },
+    "orientation": {
+      "tip": "Rotates the extended display for this device."
+    },
+    "ip": {
+      "tip": "The device's network address (read-only)."
+    },
+    "os": {
+      "tip": "The operating system of this device (read-only)."
+    },
+    "screenSize": {
+      "tip": "The device's screen resolution in pixels (read-only)."
+    },
+    "remoteControl": {
+      "tip": "Let this device control your PC with touch and keyboard. Turn off to keep the display view-only."
+    },
+    "scale": {
+      "tip": "Zooms the extended desktop's content up or down."
+    },
+    "pixelRatio": {
+      "tip": "Renders this display at the device's pixel density for sharper text and UI. Defaults to the screen's native ratio; raise it past that for extra sharpness, or lower it toward 1x to save bandwidth and encoding load."
+    },
+    "refreshRate": {
+      "tip": "How many frames per second the display targets (Hz)."
+    },
+    "videoScale": {
+      "tip": "Resolution of the streamed video. Lower uses less bandwidth."
+    },
+    "videoQuality": {
+      "tip": "Higher encodes faster but looks worse. Pick the highest value that still looks good."
+    }
   },
   "network": {
     "state": {
@@ -625,5 +658,24 @@
     "internetConnecting": "connecting to session.screenextend.app",
     "internetUnavailable": "unavailable: {detail}",
     "internetOff": "Turn on Public Internet Sessions to add an internet link through session.screenextend.app."
+  },
+  "dashboard": {
+    "title": "What network is your device connected to?",
+    "noNetworks": "Join or <create>Create</create> a Network (none were found)",
+    "displayInUse": {
+      "title": "Your display is in use",
+      "body": "This Mac creates its extended display over <b>AirPlay</b>; hence, while a device is connected, no other device can join. Disconnect it from <devices>Devices</devices> to free the display slot.",
+      "requirement": "<b>macOS 10.15 Catalina or later</b> is required for more than one display at a time."
+    }
+  },
+  "walkthrough": {
+    "steps": {
+      "welcome": "ScreenExtend turns any phone, tablet, or laptop into a wireless second monitor for this PC. This covers the basics of the user interface.",
+      "connect": "On the device you want to use as a screen, scan one of these QR codes or open the link. Pick the network the device is on: local Wi-Fi for speed, or \"Anywhere (Internet)\" to join from another network.",
+      "navigation": "Add Device has these join codes, Edit Device allows adjustments of connected screens' scale, orientation and refresh rate, and Settings has networks, security and more.",
+      "session": "Joining devices enter this Session ID and OTP to pair securely. You can refresh the OTP any time from the Settings page.",
+      "theme": "Switch between light, dark, or matching your system theme here.",
+      "account": "Update your name and photo, reset preferences, or exit the app from the profile menu. That's it for the tour; enjoy your extra screen!"
+    }
   }
 }

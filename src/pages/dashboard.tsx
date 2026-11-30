@@ -20,6 +20,7 @@ import { getConfig } from "@/components/config-provider";
 import { WALKTHROUGH_TOUR, useWalkthrough } from "@/components/walkthrough-context";
 import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
+import { rich } from "@/i18n/rich";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { commands, events, type DisplayCapacity } from "@/lib/bindings";
 import { buildCloudQrValue } from "@/lib/utils";
@@ -141,16 +142,19 @@ export default function Dashboard() {
       <Layout>
         <div className="p-8">
           <h2 className="flex justify-center text-center text-4xl font-semibold">
-            Your display is in use
+            {t("dashboard.displayInUse.title")}
           </h2>
         </div>
         <div id="tour-connect" className="w-full overflow-hidden box-border mb-10">
           <div className="px-8 mx-auto max-w-xl text-center text-slate-700 dark:text-slate-300">
             <p className="text-lg">
-              This Mac creates its extended display over <b>AirPlay</b>; hence, while a device is connected, no other device can join. Disconnect it from <b><Link to="/devices" className="underline">Devices</Link></b> to free the display slot.
+              {rich(t("dashboard.displayInUse.body"), {
+                b: (text) => <b>{text}</b>,
+                devices: (text) => <b><Link to="/devices" className="underline">{text}</Link></b>,
+              })}
             </p>
             <p className="mt-6 text-sm text-slate-500 dark:text-slate-400">
-              <b>macOS 10.15 Catalina or later</b> is required for more than one display at a time.
+              {rich(t("dashboard.displayInUse.requirement"), { b: (text) => <b>{text}</b> })}
             </p>
           </div>
         </div>
@@ -161,7 +165,7 @@ export default function Dashboard() {
   return (
     <Layout>
       <div className="p-8">
-        <h2 className="flex justify-center text-4xl font-semibold">What network is your device connected to?</h2>
+        <h2 className="flex justify-center text-4xl font-semibold">{t("dashboard.title")}</h2>
       </div>
       <div id="tour-connect" className="w-full overflow-hidden box-border mb-10">
         <div className="px-8 overflow-auto max-w-full mx-auto box-content hidden lg:flex items-center justify-evenly">
@@ -178,7 +182,7 @@ export default function Dashboard() {
             ))
           ) : !cloudUrl ? (
             <div className="h-[120%] lg:block text-slate-700 dark:text-slate-300 text-lg">
-              Join or <b><Link to="/settings" className="underline">Create</Link></b> a Network (none were found)
+              {rich(t("dashboard.noNetworks"), { create: (text) => <b><Link to="/settings" className="underline">{text}</Link></b> })}
             </div>
           ) : null}
         </div>
@@ -206,7 +210,7 @@ export default function Dashboard() {
           </Carousel>
         ) : (
           <div className="text-slate-400 lg:hidden">
-            Join or <b><Link to="/settings" className="underline">Create</Link></b> a Network (none were found)
+            {rich(t("dashboard.noNetworks"), { create: (text) => <b><Link to="/settings" className="underline">{text}</Link></b> })}
           </div>
         )}
       </div>
