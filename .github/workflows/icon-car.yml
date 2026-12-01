@@ -1,8 +1,8 @@
 name: macOS app icon (Assets.car)
 
-# Run by hand from the Actions tab. Compiles the macOS 26 icon catalog on both macOS runner
-# images, checks that macOS 10.15-15 keep the transparent icon, and uploads the result. A passing
-# Assets.car can be committed as src-tauri/icons/AppIcon.car, which the release build then uses.
+# Run by hand from the Actions tab. Compiles the macOS 26 icon catalog, checks that macOS 10.15-15
+# keep the transparent icon, and uploads the result. A passing Assets.car can be committed as
+# src-tauri/icons/AppIcon.car, which the release build then uses.
 on:
   workflow_dispatch:
 
@@ -29,4 +29,68 @@ jobs:
         with:
           name: assets-car-${{ matrix.os }}
           path: ${{ runner.temp }}/car/
+          if-no-files-found: warn
+
+  # What each macOS version actually draws: an app with the catalog against the same app with
+  # icon.icns alone. Before macOS 26 the two must be pixel-identical (the transparent icon), so a
+  # catalog that would put the squircle on older Macs fails here. On 26 the renders are uploaded
+  # to look at.
+  verify:
+    name: what macOS ${{ matrix.os }} shows
+    needs: assets-car
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets-car-macos-26
+          path: ${{ runner.temp }}/car
+
+      - name: render both apps and compare
+        run: |
+          set -euo pipefail
+          sw_vers
+          out="$RUNNER_TEMP/render"; mkdir -p "$out"
+          clang -fobjc-arc -framework AppKit scripts/render-app-icon.m -o "$out/render"
+          stamp="${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+          make_app() {
+            local name="$1" with_car="$2" app="$out/$1.app"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/x"; chmod +x "$app/Contents/MacOS/x"
+            cp src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+            /usr/libexec/PlistBuddy \
+              -c "Add :CFBundleIdentifier string local.icontest.$name.$stamp" \
+              -c "Add :CFBundleExecutable string x" -c "Add :CFBundlePackageType string APPL" \
+              -c "Add :CFBundleIconFile string icon" "$app/Contents/Info.plist" >/dev/null
+            if [ "$with_car" = 1 ]; then
+              cp "$RUNNER_TEMP/car/Assets.car" "$app/Contents/Resources/Assets.car"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleIconName string AppIcon" "$app/Contents/Info.plist"
+            fi
+            codesign -f -s - "$app"
+          }
+          make_app WithCatalog 1
+          make_app IcnsOnly 0
+          sleep 3
+          major="$(sw_vers -productVersion | cut -d. -f1)"
+          if "$out/render" "$out/WithCatalog.app" "$out/with-catalog.png" \
+                           "$out/IcnsOnly.app" "$out/icns-only.png"; then
+            echo "macOS $major: the catalog leaves the icon exactly as icon.icns draws it"
+          elif [ "$major" -ge 26 ]; then
+            echo "macOS $major: the catalog's own icon replaces the plated icon.icns (expected)"
+          else
+            echo "::error::macOS $major draws a different icon with the catalog: it would replace the transparent icon"
+            exit 1
+          fi
+
+      - name: upload renders
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renders-${{ matrix.os }}
+          path: ${{ runner.temp }}/render/*.png
           if-no-files-found: warn
