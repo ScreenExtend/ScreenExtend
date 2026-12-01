@@ -554,6 +554,8 @@ async fn dispatch(
         .unwrap_or_default()
         .to_string();
 
+    // a refused join's code and Retry-After, which the relay passes on to the page
+    let mut refusal: Vec<(&'static str, String)> = Vec::new();
     let (status, content_type, out_body, device_token, join_id): (
         u16,
         &'static str,
@@ -578,6 +580,7 @@ async fn dispatch(
                 ice,
             )
             .await;
+            refusal = r.error_headers();
             (r.status, r.content_type, r.body, r.device_token, r.resource)
         }
         ("GET", "/reconfig") => (
@@ -620,6 +623,9 @@ async fn dispatch(
     // its join id
     if let Some(join) = join_id {
         headers.insert("x-join-id".to_string(), join);
+    }
+    for (name, value) in refusal {
+        headers.insert(name.to_string(), value);
     }
     HostToRelay::SignalResponse {
         request_id,

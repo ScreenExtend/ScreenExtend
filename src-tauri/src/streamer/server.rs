@@ -435,7 +435,16 @@ pub struct ProcessedResponse {
     pub resource: Option<String>,
     /// When the answer existed, so the handler can say how long it took to hand it back.
     pub ready_at: Option<std::time::Instant>,
+    /// What went wrong, as a stable name: sent as [`ERROR_CODE_HEADER`] beside the body, which
+    /// stays the readable English an older page shows. A current page shows its own translated
+    /// sentence for the code, and never the body.
+    pub error_code: Option<&'static str>,
+    /// Seconds until a refused join may try again, sent as `Retry-After`.
+    pub retry_after_secs: Option<u64>,
 }
+
+/// The header that names a refusal for the client page (see [`ProcessedResponse::error_code`]).
+pub const ERROR_CODE_HEADER: &str = "x-se-error";
 
 impl ProcessedResponse {
     fn err(status: StatusCode, body: impl Into<String>) -> Self {
@@ -446,7 +455,32 @@ impl ProcessedResponse {
             device_token: None,
             resource: None,
             ready_at: None,
+            error_code: None,
+            retry_after_secs: None,
         }
+    }
+
+    fn code(mut self, code: &'static str) -> Self {
+        self.error_code = Some(code);
+        self
+    }
+
+    fn retry_after(mut self, secs: u64) -> Self {
+        self.retry_after_secs = Some(secs);
+        self
+    }
+
+    /// The headers that describe a refusal: [`ERROR_CODE_HEADER`] and `Retry-After`. The cloud
+    /// tunnel forwards the same pairs.
+    pub fn error_headers(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        if let Some(code) = self.error_code {
+            out.push((ERROR_CODE_HEADER, code.to_string()));
+        }
+        if let Some(secs) = self.retry_after_secs {
+            out.push(("retry-after", secs.to_string()));
+        }
+        out
     }
 }
 
@@ -1066,7 +1100,13 @@ async fn whep(
     if state.display_slot_unavailable(Some(presented.as_str())) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "text/plain")],
+            [
+                (header::CONTENT_TYPE, "text/plain"),
+                (
+                    header::HeaderName::from_static(ERROR_CODE_HEADER),
+                    "display_busy",
+                ),
+            ],
             "This Mac creates its extended display over AirPlay and can only drive one at a time. The device already connected keeps it: disconnect that device to free the slot, or use macOS 10.15 or later, where every device gets its own display.",
         )
             .into_response();
@@ -1079,6 +1119,11 @@ async fn whep(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static(out.content_type),
     );
+    for (name, value) in out.error_headers() {
+        if let Ok(value) = header::HeaderValue::from_str(&value) {
+            headers.insert(header::HeaderName::from_static(name), value);
+        }
+    }
     if let Some(token) = out.device_token.as_deref() {
         if let Ok(value) = header::HeaderValue::from_str(token) {
             headers.insert("x-device-token", value);
@@ -1272,6 +1317,7 @@ where
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("join task failed: {e}"),
             )
+            .code("join_failed")
         }
     }
 }
@@ -1297,10 +1343,13 @@ async fn attempt_wait_refusal(
     if await_attempt_display(s, attempt, presented_token, ATTEMPT_DISPLAY_WAIT).await {
         return None;
     }
-    Some(ProcessedResponse::err(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "this page's first offer is still setting up its display",
-    ))
+    Some(
+        ProcessedResponse::err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this page's first offer is still setting up its display",
+        )
+        .code("display_pending"),
+    )
 }
 
 /// Wait for the display of this page load's first attempt, so a retry continues the attempt in
@@ -1349,7 +1398,8 @@ pub async fn process_whep(
             return ProcessedResponse::err(
                 StatusCode::BAD_REQUEST,
                 format!("invalid join request: {e}"),
-            );
+            )
+            .code("bad_request");
         }
     };
 
@@ -1358,7 +1408,8 @@ pub async fn process_whep(
         || req.os.len() > MAX_OS_LEN
         || req.sdp.len() > MAX_SDP_LEN
     {
-        return ProcessedResponse::err(StatusCode::BAD_REQUEST, "join request field too large");
+        return ProcessedResponse::err(StatusCode::BAD_REQUEST, "join request field too large")
+            .code("bad_request");
     }
 
     tprintln!(
@@ -1382,7 +1433,8 @@ pub async fn process_whep(
         return ProcessedResponse::err(
             StatusCode::FORBIDDEN,
             "this device has been banned by the host",
-        );
+        )
+        .code("banned");
     }
 
     let pre_approved = state
@@ -1405,7 +1457,9 @@ pub async fn process_whep(
             return ProcessedResponse::err(
                 StatusCode::TOO_MANY_REQUESTS,
                 format!("join attempts temporarily paused; try again in {secs}s"),
-            );
+            )
+            .code("joins_paused")
+            .retry_after(secs);
         }
 
         if let Some(retry_after) = state.otp_limiter.locked_for(device_key) {
@@ -1414,7 +1468,9 @@ pub async fn process_whep(
             return ProcessedResponse::err(
                 StatusCode::TOO_MANY_REQUESTS,
                 format!("too many invalid OTP attempts; try again in {secs}s"),
-            );
+            )
+            .code("otp_locked")
+            .retry_after(secs);
         }
 
         match state.config.session_auth.as_ref() {
@@ -1437,7 +1493,9 @@ pub async fn process_whep(
                     return ProcessedResponse::err(
                         StatusCode::TOO_MANY_REQUESTS,
                         format!("join attempts temporarily paused; try again in {secs}s"),
-                    );
+                    )
+                    .code("joins_paused")
+                    .retry_after(secs);
                 }
                 match state.otp_limiter.record_failure(device_key) {
                     OtpOutcome::LockedOut { retry_after } => {
@@ -1449,7 +1507,9 @@ pub async fn process_whep(
                         return ProcessedResponse::err(
                             StatusCode::TOO_MANY_REQUESTS,
                             format!("too many invalid OTP attempts; try again in {secs}s"),
-                        );
+                        )
+                        .code("otp_locked")
+                        .retry_after(secs);
                     }
                     OtpOutcome::Rejected { remaining } => {
                         tprintln!(
@@ -1459,7 +1519,8 @@ pub async fn process_whep(
                         return ProcessedResponse::err(
                             StatusCode::UNAUTHORIZED,
                             format!("invalid session id or OTP ({remaining} attempt(s) left)"),
-                        );
+                        )
+                        .code("invalid_credentials");
                     }
                 }
             }
@@ -1518,6 +1579,8 @@ pub async fn process_whep(
                 device_token: Some(device_token),
                 resource: Some(resource),
                 ready_at: Some(std::time::Instant::now()),
+                error_code: None,
+                retry_after_secs: None,
             }
         }
         Err(e) => {
@@ -1526,6 +1589,7 @@ pub async fn process_whep(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("join failed: {e}"),
             )
+            .code("join_failed")
         }
     }
 }
@@ -4047,6 +4111,28 @@ fn apply_join_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_names_itself_beside_its_readable_body() {
+        // the body stays the English an older page shows; a current page reads the code
+        let r = ProcessedResponse::err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many invalid OTP attempts",
+        )
+        .code("otp_locked")
+        .retry_after(31);
+        assert_eq!(r.body, "too many invalid OTP attempts");
+        assert_eq!(
+            r.error_headers(),
+            vec![
+                (ERROR_CODE_HEADER, "otp_locked".to_string()),
+                ("retry-after", "31".to_string())
+            ]
+        );
+        assert!(ProcessedResponse::err(StatusCode::BAD_REQUEST, "x")
+            .error_headers()
+            .is_empty());
+    }
 
     #[test]
     fn a_first_join_runs_what_the_row_it_seeds_says() {

@@ -93,7 +93,7 @@ check(seT('join.footer') === 'For persistent errors, please {link} with your dev
   'seT without vars leaves the placeholder');
 check(seT('join.footer', { other: 1 }) === 'For persistent errors, please {link} with your device information.',
   'an unknown placeholder is kept, not blanked');
-check(seT('error.whepPostFailed', { status: 503, body: '' }) === 'WHEP POST failed: 503 ', 'numbers interpolate as strings');
+check(seT('error.whepPostFailed', { status: 503 }) === 'The host could not start this session (error 503).', 'numbers interpolate as strings');
 check(seT('constructor') === 'constructor' && seT('__proto__') === '__proto__', 'prototype names are not keys');
 
 // --- applyI18n ----------------------------------------------------------------------------
@@ -148,6 +148,8 @@ for (const f of files) {
     for (const pair of m[1].split(';')) keys.push(pair.slice(pair.indexOf(':') + 1).trim());
   }
   for (const m of text.matchAll(/\bse(?:T|Fill)\(\s*(?:[\w.]+\s*,\s*)?'([^']+)'/g)) keys.push(m[1]);
+  // keys picked at run time (a ternary, a lookup table) are still quoted in full somewhere
+  for (const m of text.matchAll(/'((?:common|atCapacity|join|status|error|https|compat|sameDevice|mic)\.[\w.]+)'/g)) keys.push(m[1]);
   const missing = keys.filter((k) => !has(k));
   if (keys.length) check(!missing.length, f + ': all ' + keys.length + ' i18n keys exist' + (missing.length ? ' (missing: ' + missing.join(', ') + ')' : ''));
   if (/data-i18n="/.test(text)) {
