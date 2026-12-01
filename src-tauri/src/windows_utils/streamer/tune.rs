@@ -56,10 +56,10 @@ fn record(name: &'static str, default_on: bool, value: bool) -> bool {
     value
 }
 
-/// Behaviour that ships on. False only when `SE_TUNE_OFF` names it.
+/// Behaviour that ships on. False only when `SE_TUNE_OFF` names it. The "highest quality"
+/// switch is not one of these: a running governor follows it live (`QpControl`).
 pub fn on(name: &'static str) -> bool {
-    let value = !switches().off.iter().any(|n| n == name)
-        && !(name == "link_governor" && crate::streamer::config::link_governor_disabled());
+    let value = !switches().off.iter().any(|n| n == name);
     record(name, true, value)
 }
 

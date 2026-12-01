@@ -4,7 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::{
-    host_now_ns, AudioCapture, AudioDiagnostics, AudioFormat, AudioPacket, AudioSink,
+    host_now_ns, AudioCapture, AudioDiagnostics, AudioFormat, AudioHub, AudioPacket, AudioSink,
     BROADCAST_CAPACITY, FLAG_DISCONTINUITY,
 };
 
@@ -184,4 +184,65 @@ fn the_capture_tier_is_reported_without_changing_the_summary_line() {
     d.set_tier(&"process-loopback");
     assert_eq!(d.tier(), "process-loopback");
     assert_eq!(d.summary(), before);
+}
+
+/// The last session that wanted audio was stopped from the system's controls: the backend is
+/// stopped before `stop_now` returns, not when the dying sessions' forwarders get round to
+/// unsubscribing, and their late unsubscribes neither stop it twice nor underflow the count.
+#[test]
+fn a_user_stop_of_the_last_audio_session_stops_the_backend_at_once() {
+    use std::sync::atomic::AtomicU32;
+    let hub = AudioHub::new();
+    let stops = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&stops);
+    hub.install_for_test(
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+        2,
+    );
+    assert!(hub.is_running());
+
+    assert!(hub.stop_now());
+    assert_eq!(stops.load(Ordering::SeqCst), 1, "stopped synchronously");
+    assert!(!hub.is_running());
+
+    // the removed sessions' forwarders, arriving late, hold the old generation
+    hub.unsubscribe(0);
+    hub.unsubscribe(0);
+    assert_eq!(stops.load(Ordering::SeqCst), 1, "never stopped twice");
+    assert!(!hub.stop_now(), "nothing left to stop");
+}
+
+/// A subscription `stop_now` forgot cannot release one taken after it: a newer session's capture
+/// survives the removed device's late unsubscribe.
+#[test]
+fn a_stale_unsubscribe_never_releases_a_newer_subscriber() {
+    use std::sync::atomic::AtomicU32;
+    let hub = AudioHub::new();
+    hub.install_for_test(Box::new(|| {}), 1);
+    assert!(hub.stop_now());
+
+    // a new session starts the capture again: one subscriber, of the new generation
+    let stops = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&stops);
+    hub.install_for_test(
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+        1,
+    );
+    let current = hub.generation_for_test();
+    assert_ne!(current, 0);
+
+    hub.unsubscribe(0); // the removed device's forwarder, late
+    assert!(
+        hub.is_running(),
+        "the newer subscriber still has its capture"
+    );
+    assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+    hub.unsubscribe(current);
+    assert!(!hub.is_running(), "its own unsubscribe still releases it");
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
 }

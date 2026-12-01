@@ -274,6 +274,17 @@ export const setKnownDeviceBanned = async (token: string, ip: string, banned: bo
   await flushConfig();
 };
 
+/**
+ * Drops a removed device's trust row, so the next start does not approve it for auto-join
+ * again. A banned row stays: removing a device does not unban it.
+ */
+export const forgetKnownDevice = async (token: string, ip: string) => {
+  const existing = await getKnownDevices();
+  const knownDevices = existing.filter(d => d.banned || !sameDevice(d, token, ip));
+  if (knownDevices.length === existing.length) return;
+  await updateConfig({ knownDevices });
+};
+
 export const removeKnownDevice = async (token: string, ip: string) => {
   const existing = await getKnownDevices();
   await updateConfig({ knownDevices: existing.filter(d => !sameDevice(d, token, ip)) });

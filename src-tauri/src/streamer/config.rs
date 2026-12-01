@@ -596,27 +596,64 @@ mod gpu_toggle_tests {
 
 /// The "highest quality, no matter what" switch (`disableLinkGovernor`): with it on, nothing lowers
 /// a stream's quality or frame rate for the link or the bitrate: the link governor and everything
-/// it gates (paced resends, and on Windows the slow-link notice), and on macOS the QP ceiling
-/// governor too. Read when a session starts, so it applies from the next join on.
+/// it gates (paced resends, and on Windows the slow-link notice), the macOS QP ceiling, the
+/// writer's pacing from the bitrate estimate and its lag cut, and adaptive-quality CBR (run at
+/// constant QP while it is on). Live: every encode loop and writer reads it per frame, and
+/// [`link_governor_generation`] tells a running governor that it moved.
 static LINK_GOVERNOR_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Bumped on every change of the switch, so an encode loop notices one at its next submit.
+static LINK_GOVERNOR_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+type ToggleHook = Box<dyn Fn(bool) + Send + Sync>;
+
+/// What has to happen outside the encode loops when the switch moves (adaptive-quality sessions
+/// renegotiate in place). Installed once, by whoever owns the session map.
+static TOGGLE_HOOK: std::sync::OnceLock<ToggleHook> = std::sync::OnceLock::new();
 
 pub fn link_governor_disabled() -> bool {
     LINK_GOVERNOR_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub fn link_governor_generation() -> u64 {
+    LINK_GOVERNOR_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The switch and its generation, read together by an encode loop. The generation is read first
+/// and the setter moves it after the switch: a reader racing a change either sees the new
+/// generation with the new switch, or the old generation, and then the next read catches up.
+pub fn highest_quality_state() -> (bool, u64) {
+    let generation = link_governor_generation();
+    (link_governor_disabled(), generation)
+}
+
+/// Run `hook` whenever the switch changes. The first caller wins; the session map is host-wide.
+pub fn on_link_governor_toggle(hook: impl Fn(bool) + Send + Sync + 'static) {
+    let _ = TOGGLE_HOOK.set(Box::new(hook));
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn set_disable_link_governor(disabled: bool) {
-    LINK_GOVERNOR_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering;
+    let was = LINK_GOVERNOR_DISABLED.swap(disabled, Ordering::Relaxed);
+    if was == disabled {
+        return;
+    }
+    LINK_GOVERNOR_GENERATION.fetch_add(1, Ordering::Relaxed);
     tprintln!(
-        "[stream] link/bitrate governor {} (applies from the next join)",
+        "[stream] link/bitrate governor {} (applies to running streams now)",
         if disabled {
             "disabled: highest quality and frame rate"
         } else {
             "enabled"
         }
     );
+    if let Some(hook) = TOGGLE_HOOK.get() {
+        hook(disabled);
+    }
 }
 
 #[tauri::command]

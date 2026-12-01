@@ -262,13 +262,11 @@ impl SckAudioCapture {
         }
 
         // startCapture bridged async --> sync
-        let (tx, rx) = mpsc::channel::<Option<String>>();
+        let (tx, rx) = mpsc::channel::<Option<(Option<String>, i64, String)>>();
         let handler = RcBlock::new(move |error: *mut AnyObject| {
-            let _ = tx.send(if error.is_null() {
-                None
-            } else {
-                Some(nserror_description(error))
-            });
+            let _ = tx.send(
+                (!error.is_null()).then(|| crate::macos_utils::streamer::sck::nserror_parts(error)),
+            );
         });
         unsafe {
             let _: () =
@@ -278,11 +276,15 @@ impl SckAudioCapture {
         // drain the queue before the ctx is freed
         match rx.recv_timeout(SCK_CALL_TIMEOUT) {
             Ok(None) => {}
-            Ok(Some(detail)) => {
+            Ok(Some((domain, code, detail))) => {
                 self.teardown();
-                return Err(AudioCaptureError::Setup(format!(
-                    "SCK startCapture failed: {detail}"
-                )));
+                return Err(AudioCaptureError::StartRefused(
+                    crate::streamer::capture_stop::StopSignal::start_refused(
+                        domain.as_deref(),
+                        code,
+                    ),
+                    format!("SCK startCapture failed: {detail}"),
+                ));
             }
             Err(_) => {
                 self.teardown();
@@ -397,7 +399,9 @@ impl SckAudioCapture {
             unsafe { set_ctx_ivar(delegate, ptr::null_mut()) };
         }
 
-        if let Some(stream) = &self.stream {
+        let already_stopped = self.delegate.as_deref().is_some_and(stream_already_stopped);
+        // a stream SCK already ended may never answer a stop
+        if let Some(stream) = self.stream.as_ref().filter(|_| !already_stopped) {
             let (tx, rx) = mpsc::channel::<()>();
             let handler = RcBlock::new(move |_error: *mut AnyObject| {
                 let _ = tx.send(());
@@ -482,6 +486,10 @@ fn delegate_class() -> &'static AnyClass {
                 did_stop
                     as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
             );
+            builder.add_method(
+                sel!(userDidStopStream:),
+                user_did_stop as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
         }
         for name in [c"SCStreamOutput", c"SCStreamDelegate"] {
             if let Some(proto) = objc2::runtime::AnyProtocol::get(name) {
@@ -494,13 +502,36 @@ fn delegate_class() -> &'static AnyClass {
     unsafe { &*(ptr as *const AnyClass) }
 }
 
-/// SCK ended the stream on its own. Asks the capture thread for a rebuild, once per stream.
+/// SCK ended the stream on its own, for whatever reason (on 26.7.1 the menu-bar Stop on the
+/// audio entry gives -3817). The capture thread rebuilds it, since audio belongs to no device.
 /// Reads only the delegate's own `StopState`: SCK calls this off the sample-handler queue.
 extern "C-unwind" fn did_stop(
     this: *mut AnyObject,
     _cmd: Sel,
     _stream: *mut AnyObject,
     error: *mut AnyObject,
+) {
+    let (domain, code, detail) = crate::macos_utils::streamer::sck::nserror_parts(error);
+    note_stop(
+        this,
+        crate::streamer::capture_stop::StopSignal::sck(domain.as_deref(), code),
+        &detail,
+    );
+}
+
+/// The system sharing UI's stop (see the video delegate's `user_did_stop`).
+extern "C-unwind" fn user_did_stop(this: *mut AnyObject, _cmd: Sel, _stream: *mut AnyObject) {
+    note_stop(
+        this,
+        crate::streamer::capture_stop::StopSignal::SckUserDidStop,
+        "userDidStopStream",
+    );
+}
+
+fn note_stop(
+    this: *mut AnyObject,
+    signal: crate::streamer::capture_stop::StopSignal,
+    detail: &str,
 ) {
     let Some(this) = NonNull::new(this) else {
         return;
@@ -513,16 +544,25 @@ extern "C-unwind" fn did_stop(
     }
     // SAFETY: set from `Arc::into_raw` at creation, released only in `dealloc`
     let stop = unsafe { &*(stop as *const StopState) };
-    if stop.stopped.swap(true, Ordering::Relaxed) {
+    if stop.stopped.swap(true, Ordering::AcqRel) {
         return;
     }
-    crate::teprintln!(
-        "audio: ScreenCaptureKit stopped the audio stream ({}); rebuilding it",
-        nserror_description(error)
-    );
+    crate::tprintln!("audio: ScreenCaptureKit stopped the audio stream unasked ({detail})");
     if let Some(tx) = &stop.control_tx {
-        let _ = tx.try_send(ControlMsg::Reacquire);
+        let _ = tx.try_send(ControlMsg::Stopped(signal));
     }
+}
+
+/// Whether SCK has already ended this delegate's stream, so there is nothing left to stop.
+fn stream_already_stopped(delegate: &AnyObject) -> bool {
+    // SAFETY: the caller passes our delegate
+    let p = unsafe { ivar_slot(delegate, STOP_IVAR_NAME) }.load(Ordering::Acquire);
+    // SAFETY: set from `Arc::into_raw`, released only in `dealloc`, and the caller holds the
+    // delegate
+    !p.is_null()
+        && unsafe { &*(p as *const StopState) }
+            .stopped
+            .load(Ordering::Acquire)
 }
 
 /// Releases the delegate's `StopState`, then lets NSObject finish.

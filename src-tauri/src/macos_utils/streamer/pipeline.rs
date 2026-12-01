@@ -29,7 +29,11 @@ pub struct EncodedFrame {
     pub timing: FrameTiming,
 }
 
-const BROADCAST_CAPACITY: usize = 4;
+/// Frames a viewer may fall behind before the broadcast drops some on it (and the picture waits
+/// for a keyframe). 4 was a single keyframe plus the frames behind it; 8 is 133 ms at 60 fps of
+/// headroom, which costs nothing while the writer keeps up (it reads each frame as it lands) and
+/// is only ever spent by a writer that is already late.
+const BROADCAST_CAPACITY: usize = 8;
 
 /// How long a session may run with no captured frame before the client is handed a placeholder:
 /// a fresh virtual display has no dirty region, so nothing is delivered and the keepalive has
@@ -1334,9 +1338,10 @@ const MAX_IDR_REARMS: u32 = 3;
 const QP_GOV_WINDOW_NS: u64 = 500_000_000;
 const QP_GOV_SNAP_NS: u64 = 25_000_000;
 /// The per-frame fast path: this many consecutive frames each over `QP_GOV_FAST_K` times the
-/// per-frame budget (`C / fps`) step at once, not after the first full window (~31 MB of noise
-/// goes out by then). A lone keyframe never meets it (1.58 MB against 4 x 104 KB at 1080p60).
-const QP_GOV_FAST_FRAMES: u32 = 3;
+/// per-frame budget (`C / fps`) step at once, not after two full windows. Twelve (~200 ms at 60
+/// fps), not three: a window drag or a page scroll is a run of a few heavy frames, and stepping on
+/// it was the blocky second after every big change. A lone keyframe never meets it.
+const QP_GOV_FAST_FRAMES: u32 = 12;
 const QP_GOV_FAST_K: u64 = 4;
 /// After a fast step, long enough for the few frames already in flight at the old QP to come out
 /// (at most three); noise does not shrink by the six-steps-an-octave rule (QP 38 still 347 Mbps at
@@ -1368,11 +1373,12 @@ fn qp_ceiling_from(v: Option<&str>) -> Option<Option<u64>> {
     Some((mbps > 0.0).then_some((mbps * 1e6) as u64))
 }
 
-/// Raises the per-frame QP while the encoded rate over [`QP_GOV_WINDOW_NS`] is above the ceiling,
-/// in one move sized to the overshoot (`ceil(6*log2(rate/C))`: six QP steps halve the bits), and
-/// steps back down by one per full second under `0.6 * C`, never below the user's `q` or above
-/// 51. After a raise it waits one window, so it judges the new rate. A keyframe counts through
-/// the windowed rate, not its own size. Pure.
+/// Raises the per-frame QP while the encoded rate over [`QP_GOV_WINDOW_NS`] is above the ceiling
+/// for two windows in a row (one alone is a burst), in one move sized to the overshoot of the
+/// window's rate (`ceil(6*log2(rate/C))`: six QP steps halve the bits), and steps back down by one
+/// per full second under `0.6 * C`, never below the user's `q` or above 51. After a raise it waits
+/// one window, so it judges the new rate. A keyframe counts through the windowed rate, not its
+/// own size. Pure.
 pub(crate) struct QpGovernor {
     q_user: u8,
     q: u8,
@@ -1381,9 +1387,11 @@ pub(crate) struct QpGovernor {
     cooldown_until_ns: u64,
     /// The part of the cooldown the fast path obeys: one it set itself.
     fast_until_ns: u64,
-    /// The newest real frames' sizes.
-    newest: [u64; 5],
-    newest_n: usize,
+    /// Whole windows in a row over the ceiling.
+    over_windows: u32,
+    /// After a first window over, the rest of what may be one burst is not judged until here: the
+    /// second window starts after it.
+    burst_until_ns: u64,
     big_start_ns: u64,
     below_since_ns: Option<u64>,
     last_ns: Option<u64>,
@@ -1407,8 +1415,8 @@ impl QpGovernor {
             snaps: std::collections::VecDeque::with_capacity(32),
             cooldown_until_ns: 0,
             fast_until_ns: 0,
-            newest: [0; 5],
-            newest_n: 0,
+            over_windows: 0,
+            burst_until_ns: 0,
             big_start_ns: 0,
             below_since_ns: None,
             last_ns: None,
@@ -1439,8 +1447,6 @@ impl QpGovernor {
     /// cooldown is its own: the windowed path's +1 must not delay the step that matters.
     /// `Some((new q, why))` on a step.
     pub(crate) fn frame(&mut self, now_ns: u64, bytes: u64) -> Option<(u8, String)> {
-        self.newest[self.newest_n % 5] = bytes;
-        self.newest_n += 1;
         let budget = self.ceiling_bps / 8 / self.fps as u64;
         if bytes > QP_GOV_FAST_K * budget {
             if self.big_run == 0 {
@@ -1499,6 +1505,10 @@ impl QpGovernor {
                 self.above_ns += now_ns.saturating_sub(last);
             }
         }
+        if now_ns < self.burst_until_ns {
+            // the second window must not see the first one's burst
+            self.snaps.clear();
+        }
         if self
             .snaps
             .back()
@@ -1522,17 +1532,16 @@ impl QpGovernor {
             if now_ns < self.cooldown_until_ns || self.q >= 51 {
                 return None;
             }
-            // sized from the newest frames when they are bigger than the window's average (the
-            // window is still mostly the content before the change); a median, so one keyframe
-            // does not size it
-            let mut newest = self.newest;
-            newest.sort_unstable();
-            let now_rate = if self.newest_n >= 5 {
-                newest[2] as f64 * 8.0 * self.fps as f64
-            } else {
-                0.0
-            };
-            let delta = (6.0 * (rate.max(now_rate) / c).log2()).ceil().max(1.0) as u8;
+            // one window over is a burst (a drag, a scroll) until the next is over too
+            self.over_windows += 1;
+            if self.over_windows < 2 {
+                self.snaps.clear();
+                self.burst_until_ns = now_ns + QP_GOV_WINDOW_NS;
+                return None;
+            }
+            self.over_windows = 0;
+            // sized from what the window carried: the newest frames of a burst overstate it
+            let delta = (6.0 * (rate / c).log2()).ceil().max(1.0) as u8;
             let from = self.q;
             self.q = self.q.saturating_add(delta).min(51);
             self.cooldown_until_ns = now_ns + QP_GOV_WINDOW_NS;
@@ -1549,6 +1558,7 @@ impl QpGovernor {
                 ),
             ));
         }
+        self.over_windows = 0;
         if rate < QP_GOV_DOWN_RATIO * c && self.q > self.q_user {
             let since = *self.below_since_ns.get_or_insert(now_ns);
             if now_ns.saturating_sub(since) >= QP_GOV_DOWN_HOLD_NS {
@@ -1685,6 +1695,9 @@ pub(crate) fn spawn_pipeline(
     // host clock against wall time, for a harness checking the client's clock offset
     let (host_now_ns, unix_ns) = crate::streamer::telemetry::clock_pair();
     tprintln!("[clock] host_now_ns={host_now_ns} unix_ns={unix_ns}");
+    // "highest quality" as of before the encoder reads it: a change while it is built shows up as
+    // a new generation in the loop, which then applies whatever the switch says by then
+    let highest_seen = crate::streamer::config::link_governor_generation();
     let mut encoder = Encoder::new(enc.clone()).context("creating VideoToolbox encoder")?;
     // an encoder, tier and size the drop guard already moved off in this process starts on the
     // fallback. Release the low-latency session before asking for the standard one: the hardware
@@ -1724,6 +1737,7 @@ pub(crate) fn spawn_pipeline(
                 frame_duration,
                 telemetry,
                 standard_only,
+                highest_seen,
             })
         })
         .context("spawn encode thread")?;
@@ -1743,6 +1757,8 @@ struct EncodeLoop {
     telemetry: SharedTelemetry,
     /// The session starts on the drop guard's standard-encoder fallback (remembered).
     standard_only: bool,
+    /// The "highest quality" generation read before the encoder was built.
+    highest_seen: u64,
 }
 
 /// Turn compressed samples into broadcast frames. Its own thread because `to_annexb` walks the
@@ -2048,6 +2064,7 @@ fn run_encode_loop(l: EncodeLoop) {
         frame_duration,
         telemetry,
         standard_only,
+        mut highest_seen,
     } = l;
 
     // a deadline thread, deliberately with no QoS class: with both set the last writer wins
@@ -2317,6 +2334,32 @@ fn run_encode_loop(l: EncodeLoop) {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
+        // "highest quality" moved: the ceiling goes (or comes back) now, not on the next join; the
+        // link side follows on its own at the next submit
+        let highest_gen = crate::streamer::config::link_governor_generation();
+        if highest_gen != highest_seen {
+            highest_seen = highest_gen;
+            let on = crate::streamer::config::link_governor_disabled();
+            enc.set_highest_quality(on);
+            if on {
+                if qp_gov.take().is_some() {
+                    tprintln!("[vt] QP governor released: \"highest quality\" turned on");
+                }
+                base_qp.ceiling = base_qp.user;
+                telemetry.qp_ceiling_bps.store(0, Ordering::Relaxed);
+            } else {
+                qp_gov = new_qp_governor(enc, &cfg, &telemetry).map(|g| g.carry(qp_gov.as_ref()));
+            }
+            if let Err(e) = apply_base_qp(enc, &mut base_qp) {
+                teprintln!("[vt] QP governor: {e:#}");
+            }
+            if let Some(lp) = link.as_mut() {
+                lp.qp.set_external_qp(base_qp.ceiling);
+            }
+            telemetry
+                .qp_effective
+                .store(base_qp.applied as u64, Ordering::Relaxed);
+        }
         if let Some(g) = qp_gov.as_mut() {
             let now = crate::streamer::audio::host_now_ns();
             // the per-frame fast path first, over every frame emitted since the last look
@@ -2372,8 +2415,11 @@ fn run_encode_loop(l: EncodeLoop) {
         let pending = target_bitrate.swap(0, Ordering::Relaxed);
         if pending != 0 {
             match enc.set_bitrate(pending) {
-                Ok(BitrateApplied::Applied) => {}
+                Ok(BitrateApplied::Applied) => {
+                    telemetry.bitrate_inert.store(false, Ordering::Relaxed);
+                }
                 Ok(BitrateApplied::IgnoredConstantQp) => {
+                    telemetry.bitrate_inert.store(true, Ordering::Relaxed);
                     if !bitrate_warned {
                         bitrate_warned = true;
                         teprintln!(
@@ -5019,12 +5065,45 @@ mod tests {
                     }
                 }
             }
+            // twelve frames, not three: a burst shorter than ~200 ms is let through
             assert!(
-                real_step.is_some_and(|k| k <= 5),
+                real_step.is_some_and(|k| k <= QP_GOV_FAST_FRAMES as u64),
                 "{w}x{h} {base_mbps}: {real_step:?}"
             );
-            assert!(sent < 15_000_000, "{w}x{h}: {sent}");
+            assert!(sent < 45_000_000, "{w}x{h}: {sent}");
         }
+    }
+
+    #[test]
+    fn a_short_burst_of_heavy_frames_does_not_step() {
+        // a window drag at 1080p60: 150 ms of 600 KB frames (288 Mbps, over 4x the 104 KB
+        // budget each) between ordinary frames. Three in a row stepped the old fast path, and
+        // one window over stepped the windowed one; neither may now
+        let c = qp_ceiling_bps(1920, 1080, 60);
+        let mut g = QpGovernor::new(25, c, 60);
+        let mut total = 0u64;
+        for k in 0..600u64 {
+            let t = k * 16_666_667;
+            let heavy = (120..129).contains(&k) || (300..309).contains(&k);
+            let b = if heavy { 600_000 } else { 60_000 };
+            total += b;
+            let ch = g.frame(t, b).or_else(|| g.observe(t, total));
+            assert!(ch.is_none(), "frame {k}: {ch:?}");
+        }
+        assert_eq!(g.q(), 25);
+        // a burst that lasts (a second of it) is still answered
+        for k in 600..660u64 {
+            let t = k * 16_666_667;
+            total += 600_000;
+            if g.frame(t, 600_000)
+                .or_else(|| g.observe(t, total))
+                .is_some()
+            {
+                assert!(k - 600 < QP_GOV_FAST_FRAMES as u64 + 1, "stepped late: {k}");
+                return;
+            }
+        }
+        panic!("a second of 288 Mbps never stepped");
     }
 
     #[test]
@@ -5205,14 +5284,16 @@ mod tests {
         let mut g = QpGovernor::new(15, c, 60);
         let mut total = 0;
         let trace = drive_governor(&mut g, &mut total, 0, 30, 60, &noise);
+        // the windowed path alone (the fast one is not fed here): two windows, the second after
+        // the first one's burst could have passed
         let settled = trace.first().expect("engaged").0;
-        assert!(settled <= 1_000, "first move at {settled} ms");
+        assert!(settled <= 1_500, "first move at {settled} ms");
         // settled under the ceiling within a second, with no oscillation afterwards
         let final_q = g.q();
         let rate_at = |q: u8| 371e6 * 2f64.powf(-(q as f64 - 15.0) / 6.0);
         assert!(rate_at(final_q) <= c as f64, "q {final_q}");
         assert!(
-            trace.iter().all(|(t, _)| *t <= 1_500),
+            trace.iter().all(|(t, _)| *t <= 2_000),
             "kept moving: {trace:?}"
         );
         assert!(trace.len() <= 2, "{trace:?}");

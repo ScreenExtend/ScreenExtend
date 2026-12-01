@@ -488,6 +488,14 @@ pub async fn run(config: Config, handle: Option<axum_server::Handle>) -> Result<
     let handle = handle.unwrap_or_default();
 
     let state = AppState::new(config.clone());
+    if let (Some(sessions), Some(overrides)) =
+        (config.sessions.clone(), config.device_overrides.clone())
+    {
+        // one session map per host, so the first server to start installs it for all
+        super::config::on_link_governor_toggle(move |_| {
+            renegotiate_adaptive_quality(&sessions, &overrides)
+        });
+    }
 
     let app = router(state);
 
@@ -536,6 +544,31 @@ pub async fn run(config: Config, handle: Option<axum_server::Handle>) -> Result<
         },
     )?;
     Ok(())
+}
+
+/// "Highest quality" moved: a device on adaptive quality runs CBR without it and constant QP with
+/// it, and an encoder's rate-control mode is chosen when it is built, so its sessions renegotiate
+/// in place (the same epoch a settings edit moves).
+fn renegotiate_adaptive_quality(
+    sessions: &session::SharedSessions,
+    overrides: &session::SharedDeviceOverrides,
+) {
+    let tokens: Vec<String> = overrides
+        .lock_recover()
+        .iter()
+        .filter(|(_, o)| o.adaptive_quality)
+        .map(|(t, _)| t.clone())
+        .collect();
+    let moved: usize = tokens
+        .iter()
+        .map(|t| session::bump_reconfig_epoch_for_device(sessions, t))
+        .sum();
+    if moved > 0 {
+        tprintln!(
+            "[stream] {moved} adaptive-quality session(s) renegotiate in place for the \
+             \"highest quality\" switch"
+        );
+    }
 }
 
 fn router(state: AppState) -> Router {
@@ -1437,6 +1470,20 @@ pub async fn process_whep(
         .code("banned");
     }
 
+    // A page that missed its removal goes on offering on the join it holds, with the code it
+    // joined with still in hand. Any offer on that join is refused as removed, whatever code it
+    // carries, and the page shows that as final and drops the join; only a fresh join (no join
+    // id) with a valid code brings the device back, as a new device: the OTP path below clears
+    // the mark, and with its settings gone the device is issued a new token.
+    if removed_join_refused(session::is_device_removed(&presented_token), &req.join_id) {
+        tprintln!(
+            "join refused: {device_key} offered again on a join the host ended when it removed \
+             the device; it has to join afresh with the code"
+        );
+        return ProcessedResponse::err(StatusCode::GONE, "this device was removed by the host")
+            .code("removed");
+    }
+
     let pre_approved = state
         .config
         .approved_devices
@@ -1476,6 +1523,7 @@ pub async fn process_whep(
         match state.config.session_auth.as_ref() {
             Some(auth) if auth.validate(&req.session_id, &req.otp) => {
                 state.otp_limiter.record_success(device_key);
+                session::clear_device_removed(&presented_token);
             }
             _ => {
                 if let Some(pause) = state.otp_limiter.note_global_failure() {
@@ -1592,6 +1640,13 @@ pub async fn process_whep(
             .code("join_failed")
         }
     }
+}
+
+/// Whether an offer from a removed device is refused outright: always when it names a join (an
+/// automatic re-offer of the join the removal ended), never when it is a fresh join, which goes
+/// on to the code check like any other.
+fn removed_join_refused(token_removed: bool, join_id: &str) -> bool {
+    token_removed && !join_id.trim().is_empty()
 }
 
 /// Whether this offer continues a session that is already open, or starts a new one.
@@ -2691,11 +2746,24 @@ async fn start_session(
                 .unwrap_or(session::DEFAULT_DISCONNECT_GRACE_SECS),
         );
         let label = format!("display id={display_id} ({device_name})");
+        // the watch marks a join connected only every 100 ms, so this attempt's own transport
+        // counts too: a client that came and went inside one tick was still there
+        let ever_connected = sessions.as_ref().is_none_or(|s| {
+            session::session_ever_connected(s, &report_join)
+                || own_telemetry
+                    .transport_connected
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                || own_telemetry
+                    .bytes_sent
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0
+        });
         let left = match end_of_attempt(
             sessions.as_ref(),
             &report_join,
             session_seq,
             end,
+            ever_connected,
             grace,
             &label,
         )
@@ -2706,7 +2774,9 @@ async fn start_session(
         };
         tprintln!(
             "session for display id={display_id} ({device_name}) ended ({}); removing display",
-            if left {
+            if !ever_connected {
+                "never connected, so no grace"
+            } else if left {
                 "page closed"
             } else {
                 "disconnected, no rejoin"
@@ -2745,16 +2815,22 @@ enum Disposal {
 
 /// The end of an attempt whose connection is gone: wait the disconnect grace unless `end` says
 /// nobody is coming back, then keep the display when a newer attempt owns the join, or remove it.
+///
+/// The grace is for a client that had a picture and lost its link. A join whose connection never
+/// came up (a network that lets the offer through and not the media) has nothing to come back to,
+/// so it waits none, whatever ended it: the display goes at once and the row goes as an ended
+/// session, the device's settings and approval untouched.
 async fn end_of_attempt(
     sessions: Option<&session::SharedSessions>,
     join: &str,
     seq: u64,
     end: SessionEnd,
+    ever_connected: bool,
     grace: std::time::Duration,
     label: &str,
 ) -> Disposal {
     // a display no client ever saw has nobody to wait a grace for
-    let left = end.skips_grace();
+    let left = end.skips_grace() || !ever_connected;
     // Already taken over (a renegotiation in place replaced this transport): the display is the
     // newer attempt's, and there is no rejoin to wait for.
     if sessions.is_some_and(|s| !session::is_current_session(s, join, seq)) {
@@ -3038,14 +3114,18 @@ async fn watch_capture(
     }
 }
 
-/// How long a join may go without delivering a byte to its client before it is closed.
+/// How long a join may go without its connection coming up before it is closed, its display
+/// removed with no grace.
 ///
-/// Twice webrtc-rs's own ICE failure window (5 s disconnected plus 25 s failed), so it never
-/// races a connection ICE could still complete, and six times the page's 10 s wait for an
-/// answer, so a page still retrying has long since taken the join over when it fires. A join
-/// whose offer carried no candidates and whose page went away never reaches ICE failure at
-/// all; this is what closes it.
-const FIRST_BYTE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// 20 s: twice the page's 10 s wait for an answer, so a page still retrying a lost answer has
+/// taken the join over (same `attemptId`) well before it fires, and several times what a working
+/// path needs to nominate a pair (host and server-reflexive pairs in well under a second, a TURN
+/// allocation plus checks in a few). It was 60 s, twice webrtc-rs's own failure timer (5 s
+/// disconnected plus 25 s failed), and on a network that passes the offer but not the media a
+/// display that never showed anything sat on the host for a minute. A join that does fail ICE
+/// earlier is closed then, also without a grace. The page holds the same deadline
+/// (`CONNECT_DEADLINE_MS`) and says the connection failed.
+const FIRST_BYTE_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
 const FIRST_BYTE_TICK: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4060,7 +4140,9 @@ fn apply_override_quality(cfg: &mut Config, o: &session::DeviceOverride, max_fps
     // The slider is constant QP unless adaptive quality is on: as a QP floor under CBR (~12 Mbps
     // at 1080p60) text goes soft, with a chroma fringe on white glyphs. Constant QP has no bitrate
     // to adapt: `set_bitrate` reports `IgnoredConstantQp` once and the loss controller stands down.
-    if o.adaptive_quality {
+    // "Highest quality" overrides adaptive quality: nothing lowers the stream for the link, and
+    // CBR is a rate the link sets.
+    if o.adaptive_quality && !super::config::link_governor_disabled() {
         cfg.qp = None;
         cfg.quality_qp = Some(o.video_quality);
     } else {
@@ -4498,6 +4580,39 @@ mod tests {
     }
 
     #[test]
+    fn a_public_peer_7_ms_away_on_a_direct_pair_is_not_full_paced() {
+        // campus Wi-Fi hands out public addresses: classified cross-network before the
+        // handshake, it is re-classified by the nominated pair and its round trip
+        use crate::streamer::pacer::PacingMode;
+        let s = state_with_local_ips(&["192.168.1.10"]);
+        let pre = s.locality_for("203.0.113.9");
+        let cross = SessionLocality::CrossNetwork;
+        assert_eq!(
+            webrtc_session::transport_for_path(pre, cross, false, Some(7.0)),
+            Some((PacingMode::Off, 0)),
+            "no pacing and no 200 ms playout delay for a 7 ms direct path"
+        );
+        // relayed, or far away, it keeps what it was given
+        assert_eq!(
+            webrtc_session::transport_for_path(pre, cross, true, Some(7.0)),
+            None
+        );
+        assert_eq!(
+            webrtc_session::transport_for_path(pre, cross, false, Some(60.0)),
+            None
+        );
+        assert_eq!(
+            webrtc_session::transport_for_path(pre, cross, false, None),
+            None
+        );
+        // a host/host pair is a local hop whatever the address said
+        assert_eq!(
+            webrtc_session::transport_for_path(pre, SessionLocality::SameNetwork, false, None),
+            Some((PacingMode::Off, 0))
+        );
+    }
+
+    #[test]
     fn a_relayed_join_is_cross_network_however_its_client_id_is_spelled() {
         // The relay forwards an opaque client id, never an address, and classifying a join by
         // parsing it would put a cross-network client on the same-subnet transport constants.
@@ -4931,7 +5046,7 @@ mod tests {
         assert_eq!(end, SessionEnd::Abandoned(FirstByte::Superseded));
         // what the teardown then does with it, under a grace far longer than the test
         let grace = std::time::Duration::from_secs(600);
-        let disposal = end_of_attempt(Some(&sessions), &join, seq, end, grace, "test").await;
+        let disposal = end_of_attempt(Some(&sessions), &join, seq, end, false, grace, "test").await;
         assert_eq!(disposal, Disposal::Keep, "the display goes with the join");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
@@ -4944,20 +5059,73 @@ mod tests {
         assert_eq!(end, SessionEnd::Abandoned(FirstByte::NeverConnected));
         let started = std::time::Instant::now();
         let grace = std::time::Duration::from_secs(600);
-        let disposal = end_of_attempt(Some(&sessions), &join, seq, end, grace, "test").await;
+        let disposal = end_of_attempt(Some(&sessions), &join, seq, end, false, grace, "test").await;
         assert_eq!(disposal, Disposal::Remove { left: true });
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "no grace"
         );
 
-        // a connection that closed waits the grace first
+        // a connection that had been up and closed waits the grace first
         let grace = std::time::Duration::from_millis(150);
         let closed = SessionEnd::Closed { left: false };
         let started = std::time::Instant::now();
-        let disposal = end_of_attempt(Some(&sessions), &join, seq, closed, grace, "test").await;
+        let disposal =
+            end_of_attempt(Some(&sessions), &join, seq, closed, true, grace, "test").await;
         assert_eq!(disposal, Disposal::Remove { left: false });
         assert!(started.elapsed() >= grace);
+    }
+
+    /// A network that passes the offer and not the media: ICE fails on a join that never had a
+    /// picture. No grace: the display comes down at once.
+    #[tokio::test]
+    async fn a_never_connected_join_whose_ice_failed_is_removed_at_once() {
+        let (sessions, join, seq) = first_byte_fixture();
+        assert!(!session::session_ever_connected(&sessions, &join));
+        let grace = std::time::Duration::from_secs(600);
+        let started = std::time::Instant::now();
+        let closed = SessionEnd::Closed { left: false };
+        let disposal =
+            end_of_attempt(Some(&sessions), &join, seq, closed, false, grace, "test").await;
+        assert_eq!(disposal, Disposal::Remove { left: true });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "no grace"
+        );
+    }
+
+    /// A join that was connected keeps its grace through a drop, and so does a renegotiation of
+    /// it: the connected mark is the join's, not the attempt's.
+    #[tokio::test]
+    async fn a_join_that_was_connected_keeps_its_grace_through_a_renegotiation() {
+        let (sessions, join, seq) = first_byte_fixture();
+        session::mark_session_connected(&sessions, &join);
+        let renegotiated = session::next_session_seq(&sessions, &join);
+        assert_ne!(renegotiated, seq);
+        assert!(session::session_ever_connected(&sessions, &join));
+        let grace = std::time::Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        let closed = SessionEnd::Closed { left: false };
+        let disposal = end_of_attempt(
+            Some(&sessions),
+            &join,
+            renegotiated,
+            closed,
+            session::session_ever_connected(&sessions, &join),
+            grace,
+            "test",
+        )
+        .await;
+        assert_eq!(disposal, Disposal::Remove { left: false });
+        assert!(started.elapsed() >= grace, "the grace was waited");
+    }
+
+    /// The silent case is bounded: a join that never connects is closed at the window, which
+    /// leaves a lost answer's retry (the page waits 10 s for an answer) room to take it over.
+    #[test]
+    fn the_never_connected_deadline_is_short_and_outlasts_the_answer_retry() {
+        assert_eq!(FIRST_BYTE_WINDOW, std::time::Duration::from_secs(20));
+        assert!(FIRST_BYTE_WINDOW > ATTEMPT_DISPLAY_WAIT * 2);
     }
 
     /// The transport a renegotiation in place replaced closes after the newer attempt owns the
@@ -4969,7 +5137,8 @@ mod tests {
         let started = std::time::Instant::now();
         let grace = std::time::Duration::from_secs(600);
         let closed = SessionEnd::Closed { left: false };
-        let disposal = end_of_attempt(Some(&sessions), &join, seq, closed, grace, "test").await;
+        let disposal =
+            end_of_attempt(Some(&sessions), &join, seq, closed, true, grace, "test").await;
         assert_eq!(disposal, Disposal::Keep);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -5518,6 +5687,111 @@ mod tests {
             session::get_live_display(&sessions, &join).map(|d| d.display_id),
             Some(3)
         );
+    }
+
+    /// A removed device's page offering again on its old join is refused with 410 even with the
+    /// right code in hand; nothing of the join path runs.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_removed_device_on_its_old_join_is_refused_whatever_code_it_carries() {
+        let (state, displays, _) = slow_join_state();
+        let token = removed_token(&state);
+        let body = serde_json::json!({
+            "sessionId": "test-session",
+            "otp": "123456",
+            "deviceToken": token,
+            "joinId": session::mint_join_id(),
+            "width": 1280,
+            "height": 720,
+            "sdp": "v=0\r\nnot an offer\r\n",
+        })
+        .to_string();
+        let out = process_whep(
+            &state,
+            JoinOrigin::direct("10.0.0.9"),
+            body.as_bytes(),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(out.status, StatusCode::GONE.as_u16());
+        assert!(session::is_device_removed(&token), "still removed");
+        assert!(displays.created.lock().unwrap().is_none(), "no display");
+    }
+
+    /// The same device's fresh join (no join id) with the code is let in, as a new device: the
+    /// removal mark is cleared and the old token is not handed back.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removed_device_joining_afresh_with_the_code_comes_back_as_a_new_device() {
+        let (state, _displays, _) = slow_join_state();
+        let token = removed_token(&state);
+        let body = serde_json::json!({
+            "sessionId": "test-session",
+            "otp": "123456",
+            "deviceToken": token,
+            "width": 1280,
+            "height": 720,
+            "sdp": "v=0\r\nnot an offer\r\n",
+        })
+        .to_string();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            process_whep(
+                &state,
+                JoinOrigin::direct("10.0.0.9"),
+                body.as_bytes(),
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("the join finished");
+        assert_ne!(
+            out.status,
+            StatusCode::GONE.as_u16(),
+            "not refused as removed"
+        );
+        assert_ne!(
+            out.status,
+            StatusCode::UNAUTHORIZED.as_u16(),
+            "the code was taken"
+        );
+        assert!(!session::is_device_removed(&token), "the mark is cleared");
+        // the join itself fails later (the test display cannot be claimed); whatever session it
+        // opened is under a new token, never the removed one
+        let sessions = state.config.sessions.clone().unwrap();
+        assert!(session::joins_for_token(&sessions, &token).is_empty());
+    }
+
+    #[test]
+    fn only_an_offer_on_a_join_is_refused_for_a_removed_device() {
+        assert!(removed_join_refused(
+            true,
+            "0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!removed_join_refused(true, ""));
+        assert!(!removed_join_refused(true, "  "));
+        assert!(!removed_join_refused(
+            false,
+            "0123456789abcdef0123456789abcdef"
+        ));
+    }
+
+    /// A device the host has just removed, the way the remove button leaves it.
+    #[cfg(windows)]
+    fn removed_token(state: &AppState) -> String {
+        let token = session::mint_device_token();
+        let overrides: session::SharedDeviceOverrides = Default::default();
+        let sinks: session::SharedAudioSinks = Default::default();
+        let approved = session::new_shared_approved_devices();
+        session::remove_device(
+            &overrides,
+            &sinks,
+            &approved,
+            state.config.sessions.as_ref().unwrap(),
+            &token,
+        );
+        assert!(session::is_device_removed(&token));
+        token
     }
 
     #[cfg(windows)]

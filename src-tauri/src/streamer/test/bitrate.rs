@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use crate::streamer::bitrate::{estimate_from_loss, BitrateController, RttCongestionMonitor};
+use crate::streamer::bitrate::{
+    after_lag, estimate_from_loss, recover_clean, BitrateController, RttCongestionMonitor,
+    DEFAULT_MIN_BITRATE_BPS,
+};
 
 const MIN: u32 = 1_000_000;
 const MAX: u32 = 40_000_000;
@@ -289,4 +292,88 @@ fn cuts_are_rate_limited() {
             .is_some(),
         "the cut lands once the interval has elapsed"
     );
+}
+
+/// The field log: a 20 Mbit/s constant-QP stream on strong Wi-Fi, the link delivering 13 Mbit/s
+/// and more, the send rate over each 120 ms poll app-limited at 0.45 Mbit/s, nothing lost, delay
+/// normal, and the writer lagging every few polls. The lag cut used to take 0.85 of the send rate
+/// and the probe was capped at 1.5x it, so the estimate sat at the 1 Mbit/s floor and paced the
+/// writer into the next lag.
+#[test]
+fn lag_events_on_an_app_limited_constant_qp_stream_never_cut_below_delivered() {
+    const MAX: u32 = 20_000_000;
+    let (send, delivered) = (450_000u32, 13_000_000u32);
+    for inert in [true, false] {
+        let mut est = MAX;
+        let mut lowest = MAX;
+        for poll in 0..200u32 {
+            est = estimate_from_loss(est, send.max(delivered), 0.0);
+            est = recover_clean(est, delivered, send, delivered, MAX);
+            if poll % 3 == 0 {
+                est = after_lag(est, send, delivered, DEFAULT_MIN_BITRATE_BPS, inert);
+            }
+            est = est.clamp(DEFAULT_MIN_BITRATE_BPS, MAX);
+            lowest = lowest.min(est);
+        }
+        eprintln!("inert={inert}: lowest {lowest}, last {est}");
+        if inert {
+            assert_eq!(
+                lowest, MAX,
+                "constant QP: a lag is the writer, not the link"
+            );
+        } else {
+            assert!(
+                lowest as f64 >= 0.85 * delivered as f64,
+                "never far under what the link delivers: {lowest}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_collapsed_estimate_recovers_on_a_clean_path_within_two_seconds() {
+    const MAX: u32 = 20_000_000;
+    // still screen now, nothing sent to speak of, but a scroll a few seconds ago showed the link
+    // carrying 15 Mbit/s
+    let mut est = DEFAULT_MIN_BITRATE_BPS;
+    let mut polls = 0;
+    while est < MAX {
+        est = estimate_from_loss(est, 300_000, 0.0);
+        est = recover_clean(est, 0, 300_000, 15_000_000, MAX);
+        polls += 1;
+        assert!(polls < 100, "stuck at {est}");
+    }
+    eprintln!(
+        "1 -> 20 Mbit/s app-limited in {polls} polls ({} ms)",
+        polls * 120
+    );
+    assert!(polls * 120 <= 2_000, "{polls} polls");
+    // with the link seen delivering 13 Mbit/s it is there at once
+    assert_eq!(
+        recover_clean(1_000_000, 13_000_000, 450_000, 13_000_000, MAX),
+        13_000_000
+    );
+}
+
+/// A 2 Mbit/s cellular link with a still screen: ~200 kbit/s sent and delivered, nothing lost,
+/// delay normal. Unbounded, the app-limited estimate reached 20 Mbit/s in about two seconds and
+/// the next scroll went out at ten times the link; it may now climb only to 1.5x the most the link
+/// was seen to carry.
+#[test]
+fn an_app_limited_estimate_on_a_slow_link_stays_near_what_it_carried() {
+    const MAX: u32 = 20_000_000;
+    let best = 2_000_000; // the scroll before, on this link
+    let mut est = 2_000_000;
+    for _ in 0..200 {
+        est = estimate_from_loss(est, 200_000, 0.0);
+        est = recover_clean(est, 200_000, 200_000, best, MAX);
+    }
+    eprintln!("cellular, still screen, 24 s: estimate {est}");
+    assert!(est <= 3_000_000, "{est}");
+    // with nothing delivered in the window at all, the old 1.5x of the send rate holds
+    let mut est = 1_000_000;
+    for _ in 0..200 {
+        est = recover_clean(est, 0, 200_000, 0, MAX);
+    }
+    assert_eq!(est, 1_000_000, "never grown past what was carried");
 }

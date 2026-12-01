@@ -42,6 +42,9 @@ pub enum CaptureError {
     PermissionDenied,
     #[error("ScreenCaptureKit failed ({sck}); CGDisplayStream fallback also failed: {cgds}")]
     FallbackFailed { sck: String, cgds: String },
+    /// `startCapture` answered with an error, kept raw for `capture_stop`'s policy.
+    #[error("capture start refused ({0:?})")]
+    StartRefused(crate::streamer::capture_stop::StopSignal),
 }
 
 pub trait CaptureBackend: Send {
@@ -208,12 +211,38 @@ pub fn start_capture(
     match start_cgds(display, gpu, sink, cfg, telemetry) {
         Ok(backend) => Ok(backend),
         Err(cgds_err) => match sck_err {
-            Some(sck_err) => Err(CaptureError::FallbackFailed {
-                sck: sck_err.to_string(),
-                cgds: cgds_err.to_string(),
-            }),
+            Some(sck_err) => {
+                // nothing would start: if ScreenCaptureKit said why, the stop policy hears it (a
+                // refusal for a user or permission reason, or right after its own restart).
+                // A refusal CGDisplayStream papered over is no refusal, so this is the only post
+                if let Some(stop) = ladder_refusal(display, &sck_err) {
+                    crate::streamer::capture_stop::post(stop);
+                }
+                Err(CaptureError::FallbackFailed {
+                    sck: sck_err.to_string(),
+                    cgds: cgds_err.to_string(),
+                })
+            }
             None => Err(cgds_err),
         },
+    }
+}
+
+/// What the stop policy hears when the whole capture ladder failed: ScreenCaptureKit's own
+/// answer, when it gave one. Called only once CGDisplayStream has failed too; an SCK refusal
+/// the fallback covered is never reported, or a transient one (replayd recovering) right after an
+/// automatic restart would end a session that was streaming fine.
+fn ladder_refusal(
+    display: DisplayId,
+    sck_err: &CaptureError,
+) -> Option<crate::streamer::capture_stop::CaptureStop> {
+    match sck_err {
+        CaptureError::StartRefused(signal) => Some(crate::streamer::capture_stop::CaptureStop {
+            source: crate::streamer::capture_stop::StopSource::Display(display),
+            signal: *signal,
+            backend: "ScreenCaptureKit",
+        }),
+        _ => None,
     }
 }
 
@@ -298,6 +327,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_refusal_with_a_reason_reaches_the_stop_policy() {
+        use crate::streamer::capture_stop::{StopSignal, StopSource, SC_STREAM_ERROR_DOMAIN};
+        let signal = StopSignal::start_refused(Some(SC_STREAM_ERROR_DOMAIN), -3802);
+        let stop = ladder_refusal(7, &CaptureError::StartRefused(signal)).expect("posted");
+        assert_eq!(stop.source, StopSource::Display(7));
+        assert_eq!(stop.signal, signal);
+        for other in [
+            CaptureError::StartFailed,
+            CaptureError::StreamCreateFailed,
+            CaptureError::ShareableContent,
+        ] {
+            assert!(ladder_refusal(7, &other).is_none(), "{other:?}");
+        }
+        // and `start_capture` asks only on the branch where CGDisplayStream failed as well
+        let src = include_str!("mod.rs");
+        let ask = src
+            .find("if let Some(stop) = ladder_refusal(")
+            .expect("asked");
+        let cgds_failed = src
+            .find("Err(cgds_err) => match sck_err")
+            .expect("fallback arm");
+        assert!(ask > cgds_failed, "posted before the fallback was tried");
     }
 
     #[test]

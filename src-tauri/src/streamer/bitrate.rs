@@ -181,11 +181,10 @@ const LOSS_SLOPE: f64 = (0.5 * LOSS_SEVERE) / (LOSS_SEVERE - LOSS_FLOOR);
 ///
 /// `current_target_bps` is the estimator's own running value, not the emitted target: a cut
 /// smaller than the controller's deadband must still compound across intervals.
-pub fn estimate_from_loss(
-    current_target_bps: u32,
-    measured_send_bps: u32,
-    fraction_lost: f64,
-) -> u32 {
+/// `carried_bps` is the most the path was just seen to carry: the higher of the send rate and the
+/// rate transport-wide feedback says arrived. The send rate alone is app-limited on a still screen
+/// and held a collapsed estimate at its floor while the link delivered 13-81 Mbps.
+pub fn estimate_from_loss(current_target_bps: u32, carried_bps: u32, fraction_lost: f64) -> u32 {
     let cur = current_target_bps as f64;
     let loss = fraction_lost.clamp(0.0, 1.0);
 
@@ -195,7 +194,63 @@ pub fn estimate_from_loss(
         (cur * (1.0 - LOSS_SLOPE * (loss - LOSS_FLOOR))).max(1.0) as u32
     } else {
         let probe = cur * 1.08;
-        let ceil = (measured_send_bps as f64) * 1.5;
+        let ceil = (carried_bps as f64) * 1.5;
         probe.min(ceil.max(cur)) as u32
+    }
+}
+
+/// The cut a lagging viewer makes. A broadcast lag is the host's own writer falling behind, so on
+/// a stream whose bitrate the encoder ignores (constant QP) it says nothing about the link and
+/// cuts nothing: the estimate there only paces the writer, and pacing it lower made the next lag.
+/// Otherwise it is based on the most the path is known to carry, never on an app-limited send
+/// rate alone, which fed itself down to the floor.
+pub fn after_lag(
+    estimate: u32,
+    measured_send_bps: u32,
+    delivered_bps: u32,
+    min_bps: u32,
+    inert: bool,
+) -> u32 {
+    if inert {
+        return estimate;
+    }
+    let base = measured_send_bps
+        .max(delivered_bps)
+        .max((estimate as f64 * 0.85) as u32);
+    estimate.min((base as f64 * 0.85) as u32).max(min_bps)
+}
+
+/// Growth per poll for an estimate the stream cannot fill (app-limited) on a clean path: 1 Mbps to
+/// 20 Mbps in ~14 polls (under 2 s at 120 ms), where the 8 % probe capped at 1.5x the send rate
+/// never got there at all.
+pub const APP_LIMITED_GAIN: f64 = 1.25;
+
+/// How far past the best rate the link was recently seen to deliver an app-limited estimate may
+/// grow: as far as the old probe went past the send rate, and no further. Unbounded, a still
+/// screen on a 2 Mbit/s cellular link walked the estimate to the maximum in two seconds and the
+/// next scroll went out at ten times the link.
+pub const APP_LIMITED_HEADROOM: f64 = 1.5;
+
+/// The estimate on a clean path (loss under [`LOSS_FLOOR`], delay `Normal`): never under what the
+/// link was just seen to deliver, and an estimate the stream does not fill walks back up at
+/// [`APP_LIMITED_GAIN`] a poll, but only to [`APP_LIMITED_HEADROOM`] times the most the link has
+/// been seen to carry lately (`best_delivered_bps`, the caller's window).
+pub fn recover_clean(
+    estimate: u32,
+    delivered_bps: u32,
+    measured_send_bps: u32,
+    best_delivered_bps: u32,
+    max_bps: u32,
+) -> u32 {
+    let lifted = estimate.max(delivered_bps.min(max_bps));
+    let carried = measured_send_bps.max(delivered_bps);
+    if (carried as f64) < 0.5 * lifted as f64 {
+        let seen = best_delivered_bps.max(carried) as f64;
+        let ceiling = (APP_LIMITED_HEADROOM * seen).min(max_bps as f64);
+        (lifted as f64 * APP_LIMITED_GAIN)
+            .min(ceiling)
+            .max(lifted as f64) as u32
+    } else {
+        lifted
     }
 }

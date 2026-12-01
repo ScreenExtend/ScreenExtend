@@ -970,10 +970,12 @@ fn an_engine_that_cannot_change_its_bitrate_is_not_asked_again() {
     };
     let target = AtomicU32::new(3_000_000);
     let (mut current, mut warned) = (8_000_000, false);
-    apply_pending_bitrate_atomic(&mut fake, &target, &mut current, &mut warned);
+    let inert = std::sync::atomic::AtomicBool::new(false);
+    apply_pending_bitrate_atomic(&mut fake, &target, &mut current, &mut warned, &inert);
     assert_eq!(target.load(Ordering::Relaxed), 0, "not parked for a retry");
     assert_eq!(current, 3_000_000);
     assert!(warned, "said once that adaptation is inert");
+    assert!(inert.load(Ordering::Relaxed), "and the writer is told so");
 }
 
 #[test]
@@ -986,10 +988,12 @@ fn a_bitrate_held_to_the_encoders_limit_is_not_retried() {
     };
     let target = AtomicU32::new(90_000_000);
     let (mut current, mut warned) = (40_000_000, false);
-    apply_pending_bitrate_atomic(&mut fake, &target, &mut current, &mut warned);
+    let inert = std::sync::atomic::AtomicBool::new(true);
+    apply_pending_bitrate_atomic(&mut fake, &target, &mut current, &mut warned, &inert);
     assert_eq!(target.load(Ordering::Relaxed), 0);
     assert_eq!(current, 90_000_000);
     assert!(!warned, "a clamp is not an inert encoder");
+    assert!(!inert.load(Ordering::Relaxed));
 }
 
 #[test]

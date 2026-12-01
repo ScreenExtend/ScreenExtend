@@ -37,7 +37,8 @@ const MS: u64 = 1_000_000;
 
 const QP_GOV_WINDOW_NS: u64 = 500 * MS;
 const QP_GOV_SNAP_NS: u64 = 25 * MS;
-const QP_GOV_FAST_FRAMES: u32 = 3;
+/// ~200 ms at 60 fps: a scroll or a window drag is a few heavy frames, not a pathology.
+const QP_GOV_FAST_FRAMES: u32 = 12;
 const QP_GOV_FAST_K: u64 = 4;
 const QP_GOV_FAST_COOLDOWN_NS: u64 = 100 * MS;
 const QP_GOV_DOWN_RATIO: f64 = 0.6;
@@ -60,10 +61,10 @@ fn qp_ceiling_from(v: Option<&str>) -> Option<Option<u64>> {
     Some((mbps > 0.0).then_some((mbps * 1e6) as u64))
 }
 
-/// Raises the QP while the encoded rate over a 500 ms window is above a fixed ceiling, in one
-/// move of `ceil(6 * log2(rate / C))`, and steps down one a second under `0.6 * C`. Three
-/// frames in a row over four per-frame budgets step at once. A line-for-line port of the macOS
-/// governor, where each constant was measured.
+/// Raises the QP while the encoded rate is above a fixed ceiling for two 500 ms windows in a row,
+/// in one move of `ceil(6 * log2(rate / C))` sized from the window's rate, and steps down one a
+/// second under `0.6 * C`. Twelve frames in a row over four per-frame budgets step at once. A
+/// line-for-line port of the macOS governor.
 pub(crate) struct CeilingGovernor {
     q_user: u8,
     q: u8,
@@ -71,8 +72,6 @@ pub(crate) struct CeilingGovernor {
     snaps: VecDeque<(u64, u64)>,
     cooldown_until_ns: u64,
     fast_until_ns: u64,
-    newest: [u64; 5],
-    newest_n: usize,
     big_start_ns: u64,
     below_since_ns: Option<u64>,
     last_ns: Option<u64>,
@@ -81,6 +80,11 @@ pub(crate) struct CeilingGovernor {
     fps: u32,
     big_run: u32,
     big_bytes: u64,
+    /// Whole windows in a row over the ceiling: one alone is a burst.
+    over_windows: u32,
+    /// After a first window over, the rest of what may be one burst is not judged until here: the
+    /// second window starts after it.
+    burst_until_ns: u64,
 }
 
 impl CeilingGovernor {
@@ -92,8 +96,6 @@ impl CeilingGovernor {
             snaps: VecDeque::with_capacity(32),
             cooldown_until_ns: 0,
             fast_until_ns: 0,
-            newest: [0; 5],
-            newest_n: 0,
             big_start_ns: 0,
             below_since_ns: None,
             last_ns: None,
@@ -102,6 +104,8 @@ impl CeilingGovernor {
             fps: fps.max(1),
             big_run: 0,
             big_bytes: 0,
+            over_windows: 0,
+            burst_until_ns: 0,
         }
     }
 
@@ -115,8 +119,6 @@ impl CeilingGovernor {
 
     /// One encoded real frame (repeats are not fed). `Some((q, why))` on a step.
     pub(crate) fn frame(&mut self, now_ns: u64, bytes: u64) -> Option<(u8, String)> {
-        self.newest[self.newest_n % 5] = bytes;
-        self.newest_n += 1;
         let budget = self.ceiling_bps / 8 / self.fps as u64;
         if bytes > QP_GOV_FAST_K * budget {
             if self.big_run == 0 {
@@ -173,6 +175,10 @@ impl CeilingGovernor {
                 self.above_ns += now_ns.saturating_sub(last);
             }
         }
+        if now_ns < self.burst_until_ns {
+            // the second window must not see the first one's burst
+            self.snaps.clear();
+        }
         if self
             .snaps
             .back()
@@ -195,14 +201,16 @@ impl CeilingGovernor {
             if now_ns < self.cooldown_until_ns || self.q >= 51 {
                 return None;
             }
-            let mut newest = self.newest;
-            newest.sort_unstable();
-            let now_rate = if self.newest_n >= 5 {
-                newest[2] as f64 * 8.0 * self.fps as f64
-            } else {
-                0.0
-            };
-            let delta = (6.0 * (rate.max(now_rate) / c).log2()).ceil().max(1.0) as u8;
+            // a window over is a burst until the next one is over too
+            self.over_windows += 1;
+            if self.over_windows < 2 {
+                self.snaps.clear();
+                self.burst_until_ns = now_ns + QP_GOV_WINDOW_NS;
+                return None;
+            }
+            self.over_windows = 0;
+            // sized from what the window carried: the newest frames of a burst overstate it
+            let delta = (6.0 * (rate / c).log2()).ceil().max(1.0) as u8;
             let from = self.q;
             self.q = self.q.saturating_add(delta).min(51);
             self.cooldown_until_ns = now_ns + QP_GOV_WINDOW_NS;
@@ -219,6 +227,7 @@ impl CeilingGovernor {
                 ),
             ));
         }
+        self.over_windows = 0;
         if rate < QP_GOV_DOWN_RATIO * c && self.q > self.q_user {
             let since = *self.below_since_ns.get_or_insert(now_ns);
             if now_ns.saturating_sub(since) >= QP_GOV_DOWN_HOLD_NS {
@@ -449,6 +458,13 @@ const KEY_SETTLE_NS: u64 = 1_500 * MS;
 /// resends and the stream share the link and feedback shows only the stream, so a single window
 /// reads as little as half of what the link carries.
 const LINK_EST_NS: u64 = 1_000 * MS;
+/// The pace never goes under this share of the best the link delivered over the last
+/// `LINK_FLOOR_NS`: one bad second does not undo what the link has just shown it carries.
+const LINK_FLOOR_NS: u64 = 10_000 * MS;
+/// Engaging needs the stream to want what the link did not carry: the encoder's own rate over the
+/// last half second at least this share of the delivered rate. A burst already sent and queued is
+/// not demand.
+const ENGAGE_DEMAND: f64 = 0.85;
 /// Link-limited readings kept: four seconds of reports, enough to reach back to a cap's onset
 /// from the moment the engagement evidence is complete.
 const LINK_HIST_KEEP: usize = 80;
@@ -1030,7 +1046,9 @@ impl LinkGovernor {
         }
         // a queue, not loss alone: a window across the moment a cap arrives loses packets and
         // carries ones that arrived at the old rate
-        if self.pacing && a.queue_us >= QUEUE_LOW_US {
+        // and only one the link limited: one the pace or the encoder limited reads the sender back
+        if self.pacing && a.queue_us >= QUEUE_LOW_US && a.delivered_bps < PACE_CARRIED * a.sent_bps
+        {
             if self.link_hist.len() >= LINK_HIST_KEEP {
                 self.link_hist.pop_front();
             }
@@ -1148,14 +1166,18 @@ impl LinkGovernor {
                     self.last_evidence_ns = now_ns;
                     self.clear_since_ns = None;
                     self.idle_since_ns = None;
-                    if self.pacing {
-                        self.pace_to(now_ns, &a);
-                    }
+                    // the encoder over what the link drains: only then does a pace buy anything
+                    let drain =
+                        (1.0 - a.queue_us as f64 / 1e6 / DRAIN_S).clamp(TARGET_MIN, TARGET_MAX);
+                    let over = self.enc_rate(now_ns) > a.delivered_bps * drain;
                     let m = if now_ns >= self.hold_until_ns {
                         self.raise(now_ns, q_eff, a)
                     } else {
                         None
                     };
+                    if self.pacing && (m.is_some() || over) {
+                        self.pace_to(now_ns, &a);
+                    }
                     // an engagement counts once something was cut: a pace set or a QP raised
                     if !was_engaged && self.engaged() {
                         self.engagements += 1;
@@ -1197,7 +1219,11 @@ impl LinkGovernor {
         let base = self.base_owd(now_ns);
         let mut it = self.samples.iter().rev().map(|(_, s)| s);
         let span = Self::window_over(&mut it, base, ENGAGE_SPAN_US);
-        let short = span.valid
+        // what the encoder asks for now, against what the link carried: a burst that went out and
+        // queued, with the stream since back under the link, is not the link being too slow
+        let demand = self.enc_recent(now_ns, ENC_WINDOW_NS);
+        let wanted = span.valid && demand > ENGAGE_DEMAND * span.delivered_bps;
+        let short = wanted
             && span.delivered_bps < ENGAGE_SHORTFALL * span.sent_bps
             && (span.queue_us >= QUEUE_HIGH_US
                 || span.sigma < ENGAGE_STRETCH
@@ -1212,7 +1238,10 @@ impl LinkGovernor {
         // a link just under the stream: no shortfall to speak of, but a queue under every packet
         // that has stood for seconds and did not come up as a step in the path's delay
         let newest = self.queue_hist.back().map_or(0, |(_, q, _)| *q);
-        if span.valid && span.queue_us >= QUEUE_HIGH_US && !self.route_step(newest) {
+        // and only while the stream still asks for about what arrived (not app-limited). Not also
+        // a shortfall: a stream 2 % over the link stands its queue with what is sent and what
+        // arrives equal once the buffer is full, and this path is the only one that finds it
+        if wanted && span.queue_us >= QUEUE_HIGH_US && !self.route_step(newest) {
             self.standing_since_ns.get_or_insert(now_ns);
         } else {
             self.standing_since_ns = None;
@@ -1297,18 +1326,28 @@ impl LinkGovernor {
             .map(|(_, d)| *d)
             .fold(a.delivered_bps, f64::max)
             .max(std::mem::take(&mut self.engage_link_bps));
+        // the best the link carried lately, from windows it limited
+        let floor_since = now_ns.saturating_sub(LINK_FLOOR_NS);
+        let best = self
+            .link_hist
+            .iter()
+            .filter(|(t, _)| *t >= floor_since)
+            .map(|(_, d)| *d)
+            .fold(0.0, f64::max);
         if link > 0.0 {
             if self.pace_bps == 0.0 {
                 self.paced_since_ns = now_ns;
                 self.q_changed_ns = now_ns;
             }
             let pace = (PACE_SHARE * link).max(PACE_MIN_BPS);
-            // the response to a link too slow for the pace only ever lowers it
-            self.pace_bps = if self.pace_bps > 0.0 {
+            // the response to a link too slow for the pace only ever lowers it, but never under
+            // what the link has shown it carries
+            let pace = if self.pace_bps > 0.0 {
                 self.pace_bps.min(pace)
             } else {
                 pace
             };
+            self.pace_bps = pace.max(PACE_SHARE * best);
         }
     }
 
@@ -3499,6 +3538,9 @@ struct Emitted {
     prefix: Option<Vec<u8>>,
 }
 
+/// What `status --json` says of a governor standing down for "highest quality".
+const RELEASED_STATE: &str = "released: highest quality and frame rate is on";
+
 /// The encode thread's part. Built once per encode path; `None` when the session is not at a
 /// constant QP or every switch is off, and then nothing on the path changes.
 pub(crate) struct QpControl {
@@ -3525,6 +3567,11 @@ pub(crate) struct QpControl {
     pace: Option<ClientPaceGovernor>,
     pace_polled_ns: u64,
     path_changes_seen: u64,
+    /// The "highest quality" switch: whether it is on, and its generation when last looked at.
+    /// While on, the governors are let go and the user's QP stays in force.
+    released: bool,
+    highest_seen: u64,
+    highest: fn() -> (bool, u64),
     /// The next submit is a keyframe; then, the last submit was.
     keyframe_next: bool,
     last_submit_key: bool,
@@ -3605,9 +3652,11 @@ impl QpControl {
         }
         .filter(|_| ceiling);
         let generation = l.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let (released, highest_seen) = crate::streamer::config::highest_quality_state();
+        let ceiling_live = ceiling_bps.filter(|_| !released);
         telemetry
             .qp_ceiling_bps
-            .store(ceiling_bps.unwrap_or(0), Ordering::Relaxed);
+            .store(ceiling_live.unwrap_or(0), Ordering::Relaxed);
         telemetry.qp_user.store(q as u64, Ordering::Relaxed);
         telemetry.qp_effective.store(q as u64, Ordering::Relaxed);
         l.link_on.store(link, Ordering::Relaxed);
@@ -3617,11 +3666,12 @@ impl QpControl {
         l.qp_link.store(q as u32, Ordering::Relaxed);
         l.qp_max.store(QP_LINK_MAX.max(q) as u32, Ordering::Relaxed);
         l.clear_link_state();
-        l.state.set("armed".into());
+        l.state
+            .set(if released { RELEASED_STATE } else { "armed" }.into());
         l.running.store(true, Ordering::Relaxed);
-        l.listening.store(link, Ordering::Relaxed);
+        l.listening.store(link && !released, Ordering::Relaxed);
         tprintln!(
-            "QP governor armed: QP {q}, link side {}, ceiling {}, client pace {}",
+            "QP governor armed: QP {q}, link side {}, ceiling {}, client pace {}{}",
             if link { "on" } else { "off" },
             ceiling_bps.map_or("off".to_string(), |c| format!(
                 "{:.1} Mbps over {} ms",
@@ -3629,11 +3679,20 @@ impl QpControl {
                 QP_GOV_WINDOW_NS / MS
             )),
             if pace { "on" } else { "off" },
+            if released {
+                "; standing down while \"highest quality\" is on"
+            } else {
+                ""
+            },
         );
         Some(QpControl {
             shared: std::sync::Arc::clone(telemetry),
             generation,
-            gov: Governors::new(q, ceiling_bps, fps, link),
+            gov: if released {
+                Governors::new(q, None, fps, false)
+            } else {
+                Governors::new(q, ceiling_bps, fps, link)
+            },
             q_user: q,
             applied: q,
             off: false,
@@ -3652,6 +3711,9 @@ impl QpControl {
             pace: pace.then(ClientPaceGovernor::default),
             pace_polled_ns: 0,
             path_changes_seen: l.path_changes.load(Ordering::Relaxed),
+            released,
+            highest_seen,
+            highest: crate::streamer::config::highest_quality_state,
             keyframe_next: false,
             last_submit_key: false,
             keys: KeyPolicy::default(),
@@ -3674,11 +3736,7 @@ impl QpControl {
     pub(crate) fn encoder_replaced(&mut self) {
         if self.qp_unsupported {
             self.qp_unsupported = false;
-            let external = self.gov.external_q;
-            self.gov = Governors::new(self.q_user, self.ceiling_bps, self.fps, self.link);
-            self.gov.set_pacing(self.link_pace);
-            self.gov.trust_qp = self.trust_qp;
-            self.gov.external_q = external;
+            self.rebuild_governors();
             self.shared
                 .link
                 .qp_unsupported
@@ -3688,11 +3746,81 @@ impl QpControl {
         self.top = 0;
     }
 
+    /// The governors this control runs: none while "highest quality" is on.
+    fn rebuild_governors(&mut self) {
+        let external = self.gov.external_q;
+        self.gov = if self.released {
+            Governors::new(self.q_user, None, self.fps, false)
+        } else {
+            Governors::new(self.q_user, self.ceiling_bps, self.fps, self.link)
+        };
+        self.gov.set_pacing(self.link_pace);
+        self.gov.trust_qp = self.trust_qp;
+        self.gov.external_q = external;
+    }
+
+    /// The "highest quality" switch moved: let everything go at once, or arm afresh.
+    fn follow_highest(&mut self) {
+        let (on, generation) = (self.highest)();
+        if generation == self.highest_seen {
+            return;
+        }
+        self.highest_seen = generation;
+        if on == self.released {
+            return;
+        }
+        self.released = on;
+        self.rebuild_governors();
+        self.walk = 0;
+        self.keys = KeyPolicy::default();
+        self.gate.reset();
+        self.key_origins = 0;
+        self.costly = None;
+        let l = &self.shared.link;
+        if l.generation.load(Ordering::Relaxed) == self.generation {
+            l.listening.store(self.link && !on, Ordering::Relaxed);
+            // nothing paced, nothing engaged, the full frame rate, no request pending
+            l.clear_link_state();
+            self.shared.qp_ceiling_bps.store(
+                if on { 0 } else { self.ceiling_bps.unwrap_or(0) },
+                Ordering::Relaxed,
+            );
+            l.ceiling_on
+                .store(!on && self.ceiling_bps.is_some(), Ordering::Relaxed);
+            l.qp_link.store(self.q_user as u32, Ordering::Relaxed);
+            l.state
+                .set(if on { RELEASED_STATE } else { "armed" }.into());
+        }
+        tprintln!(
+            "QP governor {}: \"highest quality\" turned {}",
+            if on { "released" } else { "re-armed" },
+            if on { "on" } else { "off" }
+        );
+    }
+
     /// Before every submit, frames and repeats alike: look at what left since the last one, take
     /// in the feedback that arrived, decide, and put the QP in force. `set_qp` with the QP
     /// already in force costs the encoder a compare.
     pub(crate) fn before_submit(&mut self, enc: &mut dyn QpEncoder) {
         if self.off {
+            return;
+        }
+        self.follow_highest();
+        if self.released {
+            // the user's QP and nothing else; the frames that left are not looked at
+            self.pending.clear();
+            if self.applied != self.q_user && !self.qp_unsupported {
+                if let Ok(true) = enc.set_qp(self.q_user) {
+                    self.applied = self.q_user;
+                    self.shared
+                        .qp_effective
+                        .store(self.q_user as u64, Ordering::Relaxed);
+                    self.shared
+                        .link
+                        .qp_effective
+                        .store(self.q_user as u32, Ordering::Relaxed);
+                }
+            }
             return;
         }
         self.take_pending();
@@ -3943,7 +4071,7 @@ impl QpControl {
     /// encoder's flag (see [`KeyPolicy`]). Called for every submit but a session's first. With
     /// the link side idle it answers `asked`.
     pub(crate) fn admit_keyframe(&mut self, asked: bool) -> bool {
-        if self.off {
+        if self.off || self.released {
             return asked;
         }
         let l = &self.shared.link;
@@ -4006,7 +4134,7 @@ impl QpControl {
 
     /// A held keyframe request may go now: an idle path should submit something to carry it.
     pub(crate) fn keyframe_due(&self) -> bool {
-        if self.off || !self.keys.held {
+        if self.off || self.released || !self.keys.held {
             return false;
         }
         let now = crate::streamer::audio::host_now_ns();
@@ -4022,7 +4150,7 @@ impl QpControl {
     /// first bytes are copied only when a read is due (a keyframe, a move being checked, a
     /// periodic check), and everything else waits for the next submit.
     pub(crate) fn emitted(&mut self, au: &[u8], repeat: bool) {
-        if self.off || au.is_empty() {
+        if self.off || self.released || au.is_empty() {
             return;
         }
         let pace = self.gov.pace_bps();
@@ -4080,7 +4208,7 @@ impl QpControl {
         keyframe: bool,
         q: u8,
     ) {
-        if self.off || len == 0 {
+        if self.off || self.released || len == 0 {
             return;
         }
         let pace = self.gov.pace_bps();
@@ -4254,11 +4382,12 @@ mod tests {
         let mut g = CeilingGovernor::new(15, c, 60);
         let mut total = 0;
         let trace = drive_ceiling(&mut g, &mut total, 0, 30, 60, &noise);
-        assert!(trace.first().expect("engaged").0 <= 1_000, "{trace:?}");
+        // the windowed path alone: two windows, the second after a burst could have passed
+        assert!(trace.first().expect("engaged").0 <= 1_500, "{trace:?}");
         let rate_at = |q: u8| 371e6 * 2f64.powf(-(q as f64 - 15.0) / 6.0);
         assert!(rate_at(g.q()) <= c as f64, "q {}", g.q());
         assert!(
-            trace.len() <= 2 && trace.iter().all(|(t, _)| *t <= 1_500),
+            trace.len() <= 2 && trace.iter().all(|(t, _)| *t <= 2_000),
             "{trace:?}"
         );
         let calm = |q: u8, _k: u64| -> u64 {
@@ -4270,20 +4399,40 @@ mod tests {
     }
 
     #[test]
-    fn the_ceiling_fast_path_steps_on_three_big_frames_but_not_on_a_keyframe() {
+    fn the_ceiling_fast_path_steps_on_twelve_big_frames_but_not_on_a_burst() {
         let mut g = CeilingGovernor::new(15, qp_ceiling_bps(1920, 1080, 60), 60);
         let t = |k: u64| k * 16_666_667;
         assert!(g.frame(t(0), 1_580_000).is_none());
         for k in 1..60 {
             assert!(g.frame(t(k), 20_000).is_none());
         }
-        assert!(g.frame(t(62), 800_000).is_none());
-        assert!(g.frame(t(63), 800_000).is_none());
-        assert!(g.frame(t(64), 20_000).is_none());
-        assert!(g.frame(t(65), 850_000).is_none());
-        assert!(g.frame(t(66), 850_000).is_none());
-        let (q, why) = g.frame(t(67), 850_000).expect("steps at the third frame");
+        // a drag: eleven heavy frames, then an ordinary one
+        for k in 60..71 {
+            assert!(g.frame(t(k), 800_000).is_none(), "frame {k}");
+        }
+        assert!(g.frame(t(71), 20_000).is_none());
+        for k in 72..83 {
+            assert!(g.frame(t(k), 850_000).is_none(), "frame {k}");
+        }
+        let (q, why) = g.frame(t(83), 850_000).expect("steps at the twelfth frame");
         assert!(q > 15 && why.contains("at once"), "{q} {why}");
+    }
+
+    #[test]
+    fn a_short_burst_does_not_move_the_ceiling() {
+        // 150 ms of 600 KB frames at 1080p60 twice, between ordinary frames: the windowed path
+        // sees one window over each time and lets it go
+        let mut g = CeilingGovernor::new(25, qp_ceiling_bps(1920, 1080, 60), 60);
+        let mut total = 0u64;
+        for k in 0..600u64 {
+            let t = k * 16_666_667;
+            let heavy = (120..129).contains(&k) || (300..309).contains(&k);
+            let b = if heavy { 600_000 } else { 60_000 };
+            total += b;
+            let ch = g.frame(t, b).or_else(|| g.observe(t, total));
+            assert!(ch.is_none(), "frame {k}: {ch:?}");
+        }
+        assert_eq!((g.q(), g.steps), (25, 0));
     }
 
     // the link, simulated. Content: `bytes(k)` at QP 15, scaled by 2^(-(q - 15) / 6) and by sqrt(d)
@@ -5842,6 +5991,114 @@ mod tests {
             self.set.push(qp);
             Ok(self.ok)
         }
+    }
+
+    #[test]
+    fn highest_quality_releases_a_running_governor_at_the_next_submit_and_rearms_it() {
+        // the switch as this test sees it: the process-wide one is left alone for the others
+        static ON: AtomicBool = AtomicBool::new(false);
+        static GEN: AtomicU64 = AtomicU64::new(0);
+        fn state() -> (bool, u64) {
+            (ON.load(Ordering::Relaxed), GEN.load(Ordering::Relaxed))
+        }
+        let flip = |on: bool| {
+            ON.store(on, Ordering::Relaxed);
+            GEN.fetch_add(1, Ordering::Relaxed);
+        };
+        let t = armed(18);
+        let mut c = QpControl::build(&t, true, true, false).unwrap();
+        c.highest = state;
+        let mut f = Fake {
+            set: Vec::new(),
+            ok: true,
+        };
+        // engaged on a slow link: QP 35, paced at 5 Mbit/s, and the ceiling up too
+        {
+            let l = c.gov.link.as_mut().unwrap();
+            l.q = 35;
+            l.pace_bps = 5e6;
+        }
+        c.gov.ceiling.as_mut().unwrap().q = 30;
+        c.before_submit(&mut f);
+        assert_eq!(f.set.last(), Some(&35));
+        assert!(t.link.engaged() && t.link.pace_bps() > 0);
+        assert!(t.link.listening.load(Ordering::Relaxed));
+
+        flip(true);
+        c.before_submit(&mut f);
+        assert_eq!(
+            f.set.last(),
+            Some(&18),
+            "the user's QP at the very next submit"
+        );
+        assert_eq!(t.link.pace_bps(), 0, "nothing paced");
+        assert!(!t.link.engaged());
+        assert_eq!(t.link.frame_divisor(), 1);
+        assert!(
+            !t.link.listening.load(Ordering::Relaxed),
+            "feedback no longer queued"
+        );
+        assert!(c.gov.link.is_none() && c.gov.ceiling.is_none());
+        assert_eq!(t.qp_ceiling_bps.load(Ordering::Relaxed), 0);
+        // keyframes go as asked, and nothing it sends is looked at
+        assert!(c.admit_keyframe(true));
+        c.emitted(&[0, 0, 0, 1, 0x41, 0x9a], false);
+        c.before_submit(&mut f);
+        assert_eq!(f.set.iter().filter(|&&q| q != 18).count(), 1, "{:?}", f.set);
+
+        flip(false);
+        c.before_submit(&mut f);
+        assert!(
+            c.gov.link.is_some() && c.gov.ceiling.is_some(),
+            "re-armed afresh"
+        );
+        assert_eq!(c.gov.q(), 18);
+        assert!(t.link.listening.load(Ordering::Relaxed));
+        assert!(t.qp_ceiling_bps.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_queue_the_stream_no_longer_feeds_does_not_engage() {
+        // a standing 60 ms queue and 40 % of the bytes lost for three seconds: what a burst that
+        // overflowed leaves behind. Engaging takes the stream still asking for more than arrived
+        let run = |enc_bps: f64| {
+            let mut l = LinkGovernor::new(15);
+            // paced as shipped (`link_pace`): a pace set is an engagement too
+            l.set_pacing(true);
+            for k in 0..80u64 {
+                let t = k * 50 * MS;
+                let us = (t / 1_000) as i64;
+                l.encoded(t, (enc_bps / 8.0 / 20.0) as u64, false);
+                let queue = if k < 10 { 0 } else { 60_000 };
+                let lost = if k < 10 { 0 } else { 40 };
+                let s = PathSample {
+                    reported: 100,
+                    known: 100,
+                    lost,
+                    sent_bytes: 125_000,
+                    first_send_us: us,
+                    last_send_us: us + 49_000,
+                    matched: 100 - lost,
+                    recv_bytes: 1_250 * (100 - lost) as u64,
+                    first_arrival_us: us + 2_000 + queue,
+                    last_arrival_us: us + 51_000 + queue,
+                    owd_min_us: 2_000 + queue,
+                    owd_last_us: 2_000 + queue,
+                };
+                l.feedback(t, &s);
+                l.tick(t, 15);
+            }
+            l.engagements
+        };
+        assert_eq!(
+            run(2e6),
+            0,
+            "a stream at 2 Mbit/s did not make a 12 Mbit/s queue"
+        );
+        assert!(
+            run(20e6) >= 1,
+            "a stream still at 20 Mbit/s into it does engage"
+        );
     }
 
     #[test]

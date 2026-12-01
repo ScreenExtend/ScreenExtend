@@ -8,6 +8,7 @@
 //   node scripts/test-client-join.mjs [path/to/static]
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { withI18n } from './client-i18n.mjs';
 
 const STATIC = process.argv[2] || 'src-tauri/src/streamer/static';
 const page = fs.readFileSync(STATIC + '/index.html', 'utf8');
@@ -35,7 +36,7 @@ function takeFunction(name) {
 }
 
 {
-  const ctx = vm.createContext({});
+  const ctx = vm.createContext(withI18n({}));
   vm.runInContext(takeConst('ANSWER_TIMEOUT_TEXT') + '\n' + takeFunction('setupFailureAction') + '\nthis.f = setupFailureAction; this.T = ANSWER_TIMEOUT_TEXT;', ctx);
   const f = ctx.f;
   const timeout = new Error(ctx.T);
@@ -73,9 +74,86 @@ function takeFunction(name) {
   else fail('the retry budget is not reset by an answer and by Connect');
 }
 
+// A removed device: the bye names it, and a page that missed the bye is told by the 410 its
+// next offer gets. Both end in removedByHost: the join, the attempt and the code are dropped for
+// good, and the kick that follows leaves no recovery path behind it.
+{
+  const ctx = vm.createContext(withI18n({}));
+  vm.runInContext(takeConst('BYE_HOST_EXIT') + '\n' + takeConst('BYE_REMOVED') + '\n' + takeConst('REMOVED_TEXT') + '\n' + takeFunction('byeMessage') + '\nthis.f = byeMessage; this.R = REMOVED_TEXT;', ctx);
+  eq('bye 0x01 (kicked)', ctx.f(0x01), 'You have been removed from this session.');
+  eq('bye 0x02 (host exit)', ctx.f(0x02), 'The host stopped sharing this screen.');
+  eq('bye 0x03 (removed)', ctx.f(0x03), ctx.R);
+  eq('an unknown bye code is still a kick', ctx.f(0x7f), 'You have been removed from this session.');
+  eq('a bye with no reason byte is a kick', ctx.f(0), 'You have been removed from this session.');
+
+  const startSrc = takeFunction('start');
+  const goneAt = startSrc.indexOf('resp.status === 410');
+  const refusedAt = startSrc.indexOf('if (!resp.ok) throw');
+  if (goneAt > 0 && goneAt < refusedAt && /resp\.status === 410\) \{ removedByHost\(\); return; \}/.test(startSrc)) ok('a 410 from POST /whep ends the page as removed, before the generic failure');
+  else fail('a 410 from POST /whep is not turned into the removed ending');
+  if (/if \(code === BYE_REMOVED\) removedByHost\(\);\s*else kickDevice\(byeMessage\(code\)\);/.test(page)) ok('SEHealth.bye: removed goes to removedByHost, the rest through byeMessage');
+  else fail('SEHealth.bye no longer routes the removed bye to removedByHost');
+
+  // the removed state itself: nothing of the old join survives, and the kick follows
+  const calls = [];
+  const inputs = [0, 1, 2].map(() => ({ value: '7', classList: { remove: () => calls.push('unfilled') } }));
+  const rctx = vm.createContext({
+    calls,
+    otpInputs: inputs,
+    joinData: { otp: '123456' },
+    attemptId: 'old-attempt',
+    REMOVED_TEXT: 'removed text',
+    setJoinId: (id) => calls.push('join=' + id),
+    mintAttemptId: () => 'new-attempt',
+    validate: () => calls.push('validate'),
+    kickDevice: (msg) => calls.push('kick:' + msg),
+    noteSuppressed: () => calls.push('suppressed'),
+  });
+  vm.runInContext(takeFunction('removedByHost') + '\nremovedByHost();', rctx);
+  eq('removed: the join id is dropped', calls[0], 'join=');
+  eq('removed: a new attempt id', rctx.attemptId, 'new-attempt');
+  eq('removed: the code it joined with is gone', rctx.joinData.otp, '');
+  eq('removed: the code boxes are empty', inputs.map((i) => i.value).join(''), '');
+  eq('removed: the kick comes last, with the removed message', calls[calls.length - 1], 'kick:removed text');
+  if (!calls.includes('suppressed')) ok('removed: nothing threw on the way');
+  else fail('removed: clearing the form threw');
+
+  // no automatic re-offer: every recovery path goes through start(), which a kicked page refuses
+  if (/^async function start\(preferWebCodecs, keepJoin\) \{\s*\/\/[^\n]*\n\s*if \(kicked\) return;/.test(startSrc)) ok('a kicked or removed page never offers again on its own');
+  else fail('start() does not refuse a kicked page');
+  const submit = page.slice(page.indexOf("addEventListener('submit'"));
+  if (/kicked = false;[\s\S]*beginStreaming\(\);/.test(submit)) ok('only Connect clears the kick before offering');
+  else fail('Connect does not clear the kick before offering');
+}
+
+// A join whose connection never comes up: the host closes it at FIRST_BYTE_WINDOW and takes its
+// display down with no grace, and nothing reaches the page, so the page holds the same deadline
+// and says the connection failed instead of spinning on "Connecting".
+{
+  // the host side is read from the tree; a static copy elsewhere is checked against the default
+  const serverPath = fs.existsSync(STATIC + '/../server.rs') ? STATIC + '/../server.rs' : 'src-tauri/src/streamer/server.rs';
+  const server = fs.readFileSync(serverPath, 'utf8');
+  const hostSecs = /const FIRST_BYTE_WINDOW: std::time::Duration = std::time::Duration::from_secs\((\d+)\);/.exec(server);
+  const pageMs = /const CONNECT_DEADLINE_MS = (\d+);/.exec(page);
+  if (hostSecs && pageMs && Number(hostSecs[1]) * 1000 === Number(pageMs[1])) ok('the page connect deadline matches the host FIRST_BYTE_WINDOW (' + pageMs[1] + ' ms)');
+  else fail('the page connect deadline and the host FIRST_BYTE_WINDOW disagree: ' + (pageMs && pageMs[1]) + ' ms vs ' + (hostSecs && hostSecs[1]) + ' s');
+
+  const startSrc = takeFunction('start');
+  const answerAt = startSrc.indexOf("await pc.setRemoteDescription({ type: 'answer'");
+  const armAt = startSrc.indexOf('connectDeadline = setTimeout(');
+  if (answerAt > 0 && armAt > answerAt) ok('the connect deadline is armed once the answer is applied');
+  else fail('the connect deadline is not armed after the answer');
+  if (/connectDeadline = setTimeout\(function \(\) \{\s*connectDeadline = 0;\s*if \(stale\(\) \|\| iceEverConnected\) return;\s*linkLost\(seT\('error\.connectionFailed'\)\);/.test(startSrc)) ok('it ends in the connection-failed message, keeping the join');
+  else fail('the connect deadline does not end in linkLost(connection failed)');
+  if (/iceEverConnected = true;\s*clearConnectDeadline\(\);/.test(startSrc)) ok('ICE coming up clears it');
+  else fail('ICE coming up does not clear the connect deadline');
+  if (/clearConnectDeadline\(\);/.test(takeFunction('teardownSession'))) ok('a teardown clears it');
+  else fail('teardownSession does not clear the connect deadline');
+}
+
 function runWarm(env) {
   const calls = [];
-  const ctx = vm.createContext({ calls, noteSuppressed: () => calls.push('suppressed'), navigator: env.navigator, RTCPeerConnection: env.RTCPeerConnection });
+  const ctx = vm.createContext(withI18n({ calls, noteSuppressed: () => calls.push('suppressed'), navigator: env.navigator, RTCPeerConnection: env.RTCPeerConnection }));
   vm.runInContext(takeFunction('warmJoinPath') + '\nwarmJoinPath();', ctx);
   return calls;
 }
@@ -310,6 +388,8 @@ function bootPage(o) {
         });
       }
       if (what === 500) return Promise.resolve(resp(500, 'join failed: virtual display 0 did not attach within timeout'));
+      if (what && what.reject) return Promise.reject(new TypeError(what.reject));
+      if (what && typeof what === 'object') return Promise.resolve(resp(what.status, what.body || '', what.headers));
       return Promise.resolve(resp(200, 'v=0\r\nanswer\r\n', { 'X-Join-Id': JOIN, 'X-Device-Token': 'tok' }));
     }
     return Promise.resolve(resp(404, ''));
@@ -379,7 +459,7 @@ function bootPage(o) {
   };
   ctx.window = ctx;
   ctx.self = ctx;
-  vm.createContext(ctx);
+  vm.createContext(withI18n(ctx));
   vm.runInContext(INPUT_JS, ctx, { filename: 'input.js' });
   vm.runInContext(SCRIPT, ctx, { filename: 'index.html' });
   const read = (expr) => vm.runInContext(expr, ctx);
@@ -488,7 +568,35 @@ async function assertRestored(p, what, errRe) {
   const posts = p.log.fetches.filter((f) => f.url === '/whep').length;
   eq('500 twice: exactly two offers (one same-tier retry, no <video> demotion)', posts, 2);
   eq('500: no /leave (the join is kept for a reconnect)', p.log.beacons.length, 0);
-  await assertRestored(p, '500 from /whep', /^WHEP POST failed: 500 join failed: virtual display 0 did not attach/);
+  // the host's own words ("join failed: virtual display ...") stay in the console
+  await assertRestored(p, '500 from /whep', /^The host could not start this session \(error 500\)\.$/);
+}
+
+// 1b. Every refusal the form shows is a sentence from the string table: by the code the host or
+// the relay names it with (X-SE-Error), else by the status, never the server's body.
+for (const [what, whep, want] of [
+  ['401 invalid_credentials', [{ status: 401, body: 'invalid session id or OTP (4 attempt(s) left)', headers: { 'X-SE-Error': 'invalid_credentials' } }],
+    /^Invalid session ID or OTP\.$/],
+  ['429 otp_locked, Retry-After 31', [{ status: 429, body: 'too many invalid OTP attempts; try again in 31s', headers: { 'X-SE-Error': 'otp_locked', 'Retry-After': '31' } }],
+    /^Too many incorrect codes from this device\. Try again in 31 seconds\.$/],
+  ['429 joins_paused with no Retry-After', [{ status: 429, body: 'join attempts temporarily paused', headers: { 'X-SE-Error': 'joins_paused' } }],
+    /^Too many attempts\. Wait a moment, then try again\.$/],
+  ['403 banned', [{ status: 403, body: 'this device has been banned by the host', headers: { 'X-SE-Error': 'banned' } }],
+    /^This device has been blocked by the host\.$/],
+  ['503 from a relay that sends no code ("host offline")', [{ status: 503, body: 'host offline' }],
+    /^The host is offline\. Make sure ScreenExtend is running on it, then try again\.$/],
+  ['503 display_busy', [{ status: 503, body: 'This Mac creates its extended display over AirPlay ...', headers: { 'X-SE-Error': 'display_busy' } }],
+    /^This Mac can only extend to one device at a time/],
+  ['the network refused the POST (the browser says "Failed to fetch")', [{ reject: 'Failed to fetch' }],
+    /^Could not reach the host\. Check this device's connection, then try again\.$/],
+  ['418 with an unknown code', [{ status: 418, body: 'teapot', headers: { 'X-SE-Error': 'something_new' } }],
+    /^The host could not start this session \(error 418\)\.$/],
+]) {
+  const p = bootPage({ whep });
+  await p.advance(10);
+  await p.connect();
+  await p.advance(100);
+  await assertRestored(p, what, want);
 }
 
 // 2. The 10 s answer deadline, and the retry's answer lost as well.
@@ -584,17 +692,18 @@ async function assertRestored(p, what, errRe) {
   await p.advance(3000);
   eq('renegotiation: the bump re-offered, and the refusal was retried once', p.log.fetches.filter((f) => f.url === '/whep').length, 3);
   eq('renegotiation: no /leave (the join is kept)', p.log.beacons.length, 0);
-  await assertRestored(p, 'failed renegotiation', /^WHEP POST failed: 500/);
+  await assertRestored(p, 'failed renegotiation', /^The host could not start this session \(error 500\)\.$/);
 }
 
 // attemptId: one per page load, on every offer
 {
-  const m = /var attemptId = (\(function \(\) \{[\s\S]*?\}\)\(\));/.exec(page);
+  const m = /var attemptId = mintAttemptId\(\);/.exec(page);
   if (!m) fail('attemptId not found');
   else {
-    const withCrypto = vm.runInContext(m[1], vm.createContext({ Uint8Array, Math, window: { crypto: { getRandomValues: (b) => { for (let i = 0; i < b.length; i++) b[i] = i * 17; return b; } } } }));
+    const mint = takeFunction('mintAttemptId') + '\nmintAttemptId();';
+    const withCrypto = vm.runInContext(mint, vm.createContext({ Uint8Array, Math, window: { crypto: { getRandomValues: (b) => { for (let i = 0; i < b.length; i++) b[i] = i * 17; return b; } } } }));
     eq('attemptId from crypto', withCrypto, '00112233445566778899aabbccddeeff');
-    const without = vm.runInContext(m[1], vm.createContext({ Uint8Array, Math, window: {} }));
+    const without = vm.runInContext(mint, vm.createContext({ Uint8Array, Math, window: {} }));
     if (/^[0-9a-f]{32}$/.test(without)) ok('attemptId without crypto is still 32 hex digits');
     else fail('attemptId without crypto = ' + without);
   }
@@ -607,7 +716,7 @@ async function assertRestored(p, what, errRe) {
 // always was; where only the native video player can go fullscreen (iPhone Safari) the same
 // checkbox becomes Force fullscreen, off by default; where neither exists nothing changes.
 {
-  const ctx = vm.createContext({});
+  const ctx = vm.createContext(withI18n({}));
   vm.runInContext(takeFunction('fullscreenOption') + '\nthis.f = fullscreenOption;', ctx);
   const fn = () => {};
   eq('Fullscreen API on the stage', ctx.f({ requestFullscreen: fn }, { webkitEnterFullscreen: fn }), 'api');
@@ -727,7 +836,9 @@ async function assertRestored(p, what, errRe) {
   const desk = bootPage({});
   await desk.advance(10);
   eq('desktop: no Home Screen hint and the option is shown', desc(desk) + ' ' + shown(desk), 'false false ');
-  if (/Force fullscreen[\s\S]{0,400}remote control \(touch and keyboard\) does not work/.test(page)) ok('force mode warns that remote control does not work');
+  // the sentence lives in the string table; the page names its key beside the label
+  const forceDesc = withI18n({}).seT('join.forceFullscreenDesc');
+  if (/Force fullscreen[\s\S]{0,400}'join\.forceFullscreenDesc'/.test(page) && /remote control \(touch and keyboard\) does not work/.test(forceDesc)) ok('force mode warns that remote control does not work');
   else fail('force mode warns that remote control does not work: warning text missing');
 }
 

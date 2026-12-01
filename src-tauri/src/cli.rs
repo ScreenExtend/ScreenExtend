@@ -1102,7 +1102,7 @@ The self-test prints its per-stage telemetry summary on exit; `--whep-selftest` 
         }
 
         let diagnostics = hub.diagnostics();
-        hub.unsubscribe();
+        hub.unsubscribe(sub.generation);
 
         let a = arrival.snapshot();
         let g = age.snapshot();
@@ -1335,6 +1335,8 @@ pub fn apply_session_credentials(
     Err("this build has no session state".to_string())
 }
 
+#[cfg(target_os = "macos")]
+pub use desktop::forget_saved_device;
 #[cfg(any(windows, target_os = "macos"))]
 pub use desktop::{
     apply_session_credentials, live_session_info, reload_config_into_state, route, saved_stun_urls,
@@ -2976,6 +2978,51 @@ mod desktop {
             }
         }
         rows
+    }
+
+    /// `devices[]` and `knownDevices[]` without this token, as the desktop UI's removal leaves
+    /// them. A banned row stays: removing a device is not unbanning it.
+    #[cfg(any(target_os = "macos", test))]
+    fn rows_without_device(
+        devices: Vec<Value>,
+        known: Vec<Value>,
+        token: &str,
+    ) -> (Vec<Value>, Vec<Value>) {
+        let is = |row: &Value| row.get("token").and_then(Value::as_str) == Some(token);
+        let banned = |row: &Value| row.get("banned").and_then(Value::as_bool) == Some(true);
+        (
+            devices.into_iter().filter(|d| !is(d)).collect(),
+            known.into_iter().filter(|k| !is(k) || banned(k)).collect(),
+        )
+    }
+
+    /// The headless half of removing a device (`serve` has no UI to drop its row): what the
+    /// desktop UI's remove does to `config.json`, so the next start neither replays its settings
+    /// nor re-approves it.
+    #[cfg(target_os = "macos")]
+    pub fn forget_saved_device(app: &tauri::AppHandle, token: &str) {
+        let store = match app.store(crate::data_dir::config_store()) {
+            Ok(store) => store,
+            Err(e) => {
+                teprintln!("[devices] cannot open the config store to forget {token}: {e}");
+                return;
+            }
+        };
+        let known = match get_nested(&store, "knownDevices") {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
+        let (devices, known) = rows_without_device(current_device_rows(&store), known, token);
+        store.set("devices", Value::Array(devices));
+        store.set("knownDevices", Value::Array(known));
+        let version = version_to_write(get_nested(&store, "configVersion").as_ref());
+        store.set("configVersion", Value::from(version));
+        match store.save() {
+            Ok(()) => tprintln!("[devices] {token} removed from config.json"),
+            Err(e) => {
+                teprintln!("[devices] could not save config.json after removing {token}: {e}")
+            }
+        }
     }
 
     /// `saved_device_rows` through `migrated_device_rows`, for a `devices` command.
@@ -5352,6 +5399,30 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn forgetting_a_device_drops_its_rows_and_keeps_a_ban() {
+            let devices = vec![
+                serde_json::json!({ "token": "a", "scale": 100 }),
+                serde_json::json!({ "token": "b", "scale": 150 }),
+                serde_json::json!({ "ip": "10.0.0.9" }),
+            ];
+            let known = vec![
+                serde_json::json!({ "token": "a", "banned": false }),
+                serde_json::json!({ "token": "b", "banned": false }),
+            ];
+            let (d, k) = rows_without_device(devices.clone(), known, "a");
+            assert_eq!(d, vec![devices[1].clone(), devices[2].clone()]);
+            assert_eq!(
+                k,
+                vec![serde_json::json!({ "token": "b", "banned": false })]
+            );
+
+            // removing is not unbanning: the row that holds the ban stays
+            let known = vec![serde_json::json!({ "token": "a", "banned": true })];
+            let (_, k) = rows_without_device(Vec::new(), known.clone(), "a");
+            assert_eq!(k, known);
+        }
 
         #[cfg(windows)]
         #[test]

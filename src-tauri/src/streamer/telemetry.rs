@@ -678,6 +678,9 @@ pub struct SessionTelemetry {
     pub qp_ceiling_bps: AtomicU64,
     pub qp_above_user_ms: AtomicU64,
     pub qp_ceiling_steps: AtomicU64,
+    /// The encoder ignores the bitrate target (constant QP, or a rate it cannot change live): the
+    /// estimate then reaches nothing but the writer's pacer, which must not pace from it.
+    pub bitrate_inert: std::sync::atomic::AtomicBool,
     /// Video frames whose RTP timestamp was not ahead of the previous one and was written one
     /// tick after it instead (the RTP writer keeps it strictly increasing). Absent while zero.
     pub rtp_ts_clamped: AtomicU64,

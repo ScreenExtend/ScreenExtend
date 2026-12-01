@@ -39,6 +39,8 @@
             #permSkip { background: #2a2f3a; color: #cdd3df; }
         </style>
         <script>window.__SAME_DEVICE__ = __SAME_DEVICE_FLAG__;</script>
+        <script>var SE_I18N = __SE_I18N__;</script>
+        <script src="/i18n.js"></script>
     </head>
     <body>
         <div id="join">
@@ -51,10 +53,10 @@
                 </div>
                 <div class="col">
                     <div class="card2">
-                        <div class="loading" id="loading"><div class="spin"></div><p>Connecting</p></div>
+                        <div class="loading" id="loading"><div class="spin"></div><p data-i18n="status.connecting"></p></div>
                         <div class="head">
                             <h2 class="title">Join a Session</h2>
-                            <p class="desc">Enter the OTP from the settings screen</p>
+                            <p class="desc" data-i18n="join.desc"></p>
                         </div>
                         <form id="joinForm" autocomplete="off" novalidate>
                             <div class="field">
@@ -80,16 +82,14 @@
                                 <input type="checkbox" id="fullscreenMode" checked />
                                 <span class="fs-toggle-text">
                                     <span class="fs-toggle-title">Fullscreen mode</span>
-                                    <span class="fs-toggle-desc">Locks this tab fullscreen for a true second screen. Turn it off to keep everything else working while you multitask.</span>
+                                    <span class="fs-toggle-desc" data-i18n="join.fullscreenDesc"></span>
                                 </span>
                             </label>
                             <button class="btn" id="connect" type="submit" disabled>Connect</button>
                         </form>
                         <div class="err" id="errorMessage" role="alert"></div>
                     </div>
-                    <div class="foot">
-                        For persistent errors, please <a href="mailto:support@screenextend.app">contact us</a> with your device information.
-                    </div>
+                    <div class="foot" data-i18n="join.footer"><a href="mailto:support@screenextend.app" data-i18n-slot="link" data-i18n="common.contactUs"></a></div>
                 </div>
             </div>
         </div>
@@ -98,14 +98,14 @@
             <canvas id="canvas"></canvas>
             <video id="video" autoplay playsinline muted tabindex="-1" disablepictureinpicture disableremoteplayback controlslist="nodownload noplaybackrate nofullscreen noremoteplayback"></video>
             <div id="linkStatus" role="status" aria-live="polite"><span class="spin"></span><span id="linkStatusText"></span></div>
-            <button id="unmute">Tap to start playback</button>
+            <button id="unmute" data-i18n="status.tapToPlay"></button>
             <input id="imeSink" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-hidden="true" style="position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0;" />
         </div>
 
         <div id="modal" role="dialog" aria-modal="true" style="z-index: 9999">
             <div class="card">
-                <h2>Switch to HTTPS: faster and more secure</h2>
-                <p>This page is on an insecure (HTTP) connection. Your browser only unlocks the low-latency video and audio paths on a secure one, so switching makes the screen faster as well as private. You will see a one-time warning about the self-signed certificate; that is expected. Choose Advanced (or More Info), then continue to the site.</p>
+                <h2 data-i18n="https.title"></h2>
+                <p data-i18n="https.body"></p>
                 <div class="row">
                     <button id="goHttps">Switch to HTTPS</button>
                     <button id="dismiss">Stay on HTTP</button>
@@ -115,13 +115,13 @@
 
         <div id="compatModal" role="dialog" aria-modal="true" style="z-index: 9998">
             <div class="card">
-                <h2 id="compatTitle">Limited Browser Support</h2>
+                <h2 id="compatTitle" data-i18n="compat.titleLimited"></h2>
                 <p id="compatIntro"></p>
                 <ul id="compatList"></ul>
                 <p id="compatOutro"></p>
                 <div class="check" id="compatCheckRow">
                     <input type="checkbox" id="compatDontShow" />
-                    <label for="compatDontShow">Don't show this message again</label>
+                    <label for="compatDontShow" data-i18n="compat.dontShowAgain"></label>
                 </div>
                 <div class="row" id="compatActions">
                     <button id="compatContinue" type="button">Continue</button>
@@ -131,8 +131,8 @@
 
         <div id="sameDeviceModal" role="dialog" aria-modal="true" style="z-index: 9997">
             <div class="card">
-                <h2>You're on the device being controlled</h2>
-                <p>This browser is running on the same computer ScreenExtend is extending. To use it as a second screen, open this page on an additional device, like a phone, tablet, or another laptop.</p>
+                <h2 data-i18n="sameDevice.title"></h2>
+                <p data-i18n="sameDevice.body"></p>
                 <div class="row">
                     <button id="sameDeviceDismiss" type="button">Continue anyway</button>
                 </div>
@@ -141,8 +141,8 @@
 
         <div id="permModal" role="dialog" aria-modal="true" style="z-index: 9996">
             <div class="card">
-                <h2>Allow microphone access</h2>
-                <p>To let the host choose where this device plays audio (a specific speaker, or the phone's earpiece), ScreenExtend needs brief microphone access to detect the available outputs. Your microphone is never recorded or streamed.</p>
+                <h2 data-i18n="mic.title"></h2>
+                <p data-i18n="mic.body"></p>
                 <div class="row">
                     <button id="permContinue" type="button">Continue</button>
                     <button id="permSkip" type="button">Not now</button>
@@ -150,6 +150,7 @@
             </div>
         </div>
 
+        <script>applyI18n(document);</script>
         <script src="/input.js"></script>
         <script src="/audio.js"></script>
         <!-- NoSleep.min.js v0.12.0 (Rich Tibbett, MIT) -->
@@ -268,8 +269,8 @@
             let hostStateSeen = false;
             let liveHoldTimer = null;
             const LIVE_HOLD_MS = 1500;
-            const PENDING_TEXT = 'Preparing the display\u2026';
-            const CONNECTING_TEXT = 'Connecting';
+            const PENDING_TEXT = seT('status.preparingDisplay');
+            const CONNECTING_TEXT = seT('status.connecting');
             function setLoadingText(text) {
                 try {
                     const p = loadingEl.querySelector('p');
@@ -293,7 +294,7 @@
                             if (!picturePending) return;
                             // the <video> path's evidence of a picture: a decoded frame
                             if (videoShowsFrames()) { setPicturePending(false); return; }
-                            linkLost("The host's screen did not become ready.");
+                            linkLost(seT('error.hostNotReady'));
                         }, PICTURE_PENDING_LIMIT_MS);
                     }
                     setLoadingText(PENDING_TEXT);
@@ -387,7 +388,7 @@
             // Per-page-load name for this tab's offers, sent with every `POST /whep`. A first join
             // whose answer is lost has no join id for its retry; by this id the host recognises the
             // retry as the attempt in flight instead of building a second session and display.
-            var attemptId = (function () {
+            function mintAttemptId() {
                 var b = new Uint8Array(16);
                 try { window.crypto.getRandomValues(b); } catch (_) {
                     for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
@@ -395,7 +396,8 @@
                 var hex = '';
                 for (var k = 0; k < 16; k++) hex += (b[k] < 16 ? '0' : '') + b[k].toString(16);
                 return hex;
-            })();
+            }
+            var attemptId = mintAttemptId();
 
             function setJoinId(id) {
                 currentJoinId = id || '';
@@ -477,6 +479,15 @@
             const REFUSED_STREAK = 3;
 
             const BYE_HOST_EXIT = 0x02;
+            const BYE_REMOVED = 0x03;
+            const REMOVED_TEXT = seT('error.removedByHost');
+
+            // any other code is a kick, so a host newer than this page still ends the session
+            function byeMessage(code) {
+                if (code === BYE_HOST_EXIT) return seT('error.hostStopped');
+                if (code === BYE_REMOVED) return REMOVED_TEXT;
+                return seT('error.removed');
+            }
 
             let lastAliveAt = 0;
             let degraded = false;
@@ -502,7 +513,7 @@
             function enterDegraded() {
                 if (!isLive || kicked || reconfiguring) return;
                 degraded = true;
-                showLinkStatus(navigator.onLine === false ? 'Offline, waiting for your network' : 'Reconnecting…');
+                showLinkStatus(seT(navigator.onLine === false ? 'status.offline' : 'status.reconnecting'));
             }
 
             function evaluateLink() {
@@ -512,9 +523,9 @@
                 if (navigator.onLine === false) return;
                 if (!degraded) return;
                 if (refusedStreak >= REFUSED_STREAK) {
-                    linkLost('The host is no longer reachable.');
+                    linkLost(seT('error.hostUnreachable'));
                 } else if (silent >= DROP_AFTER_MS) {
-                    linkLost('Disconnected, reconnect to continue.');
+                    linkLost(seT('error.disconnected'));
                 }
             }
 
@@ -534,9 +545,8 @@
             window.SEHealth = {
                 alive: markAlive,
                 bye(code) {
-                    kickDevice(code === BYE_HOST_EXIT
-                        ? 'The host stopped sharing this screen.'
-                        : 'You have been removed from this session.');
+                    if (code === BYE_REMOVED) removedByHost();
+                    else kickDevice(byeMessage(code));
                 },
             };
 
@@ -544,8 +554,8 @@
             // setRemoteDescription, some InvalidStateErrors), and '' to showError would leave the
             // spinner up over a disabled Connect button.
             function errorText(err) {
-                if (!err) return 'Connection failed.';
-                return (err.message && String(err.message)) || String(err) || 'Connection failed.';
+                if (!err) return seT('error.connectionFailed');
+                return (err.message && String(err.message)) || String(err) || seT('error.connectionFailed');
             }
             function showError(msg) {
                 errEl.textContent = msg || '';
@@ -784,7 +794,22 @@
             function kickDevice(msg) {
                 if (kicked) return;
                 kicked = true;
-                restorePreJoinPage(msg || 'You have been removed from this session.', false);
+                restorePreJoinPage(msg || seT('error.removed'), false);
+            }
+
+            // The host removed this device. Its join and this page load's attempt are gone for good
+            // and so is the code it joined with: the next offer is a fresh join with the code the
+            // person types, never an automatic one on the old join (the host answers that with 410
+            // whatever code it carries).
+            function removedByHost() {
+                setJoinId('');
+                attemptId = mintAttemptId();
+                if (joinData) joinData.otp = '';
+                try {
+                    otpInputs.forEach(function (input) { input.value = ''; input.classList.remove('filled'); });
+                    validate();
+                } catch (_) { noteSuppressed(); }
+                kickDevice(REMOVED_TEXT);
             }
 
             // While `reconfiguring` is set every recovery path returns early (the probe tick, the
@@ -801,7 +826,7 @@
                     reconfigWatchdog = null;
                     if (!reconfiguring) return;
                     reconfiguring = false;
-                    linkLost('Disconnected, reconnect to continue.');
+                    linkLost(seT('error.disconnected'));
                 }, RECONFIG_DEADLINE_MS);
             }
             function reconfigure() {
@@ -1769,6 +1794,7 @@
                 if (!keepJoin) releaseJoin();
                 releaseIceHold();
                 iceEverConnected = false;
+                clearConnectDeadline();
                 streamInputArmed = false;
                 // before the input teardown, whose host-state reset must find nothing to release
                 clearPicturePending();
@@ -2220,7 +2246,76 @@
             const TRANSFORM_START_TIMEOUT_MS = 2500;
             const FRAME_WATCHDOG_MS = 5000;
             const WHEP_TIMEOUT_MS = 10000;
-            const ANSWER_TIMEOUT_TEXT = 'The host did not answer in time.';
+            // The host closes a join whose connection never came up after 20 s (its
+            // FIRST_BYTE_WINDOW) and takes its display down, and nothing reaches the page to say
+            // so: ICE never formed. This is the page's half of the same deadline.
+            const CONNECT_DEADLINE_MS = 20000;
+            let connectDeadline = 0;
+            function clearConnectDeadline() {
+                if (connectDeadline) { clearTimeout(connectDeadline); connectDeadline = 0; }
+            }
+            const ANSWER_TIMEOUT_TEXT = seT('error.answerTimeout');
+            // A refused POST /whep. Its status and body go to the console only: the form shows a
+            // sentence from the string table for what happened (`joinErrorText`), and classifying
+            // it (`setupFailureAction`) reads the status, never the text.
+            function whepRefusal(resp, body) {
+                const e = new Error('WHEP POST failed: ' + resp.status + ' ' + body);
+                e.httpStatus = resp.status;
+                e.errorCode = '';
+                e.retryAfter = NaN;
+                try {
+                    e.errorCode = resp.headers.get('X-SE-Error') || '';
+                    e.retryAfter = parseInt(resp.headers.get('Retry-After'), 10);
+                } catch (_) { noteSuppressed(); }
+                return e;
+            }
+            // The refusal codes the host and the relay send in `X-SE-Error`, beside an English body
+            // that only an older page shows.
+            const REFUSAL_KEYS = {
+                invalid_credentials: 'error.invalidCredentials',
+                banned: 'error.banned',
+                removed: 'error.removedByHost',
+                joins_paused: 'error.joinsPaused',
+                otp_locked: 'error.otpLocked',
+                rate_limited: 'error.rateLimited',
+                display_busy: 'error.displayBusy',
+                display_pending: 'error.displayPending',
+                bad_request: 'error.badRequest',
+                join_failed: 'error.joinFailed',
+                host_offline: 'error.hostOffline',
+                host_gone: 'error.hostGone',
+                host_timeout: 'error.answerTimeout',
+            };
+            // A host or relay without codes still says enough by its status alone.
+            const REFUSAL_STATUS_KEYS = {
+                401: 'error.invalidCredentials',
+                403: 'error.banned',
+                410: 'error.removedByHost',
+                429: 'error.rateLimited',
+                502: 'error.hostGone',
+                503: 'error.hostOffline',
+                504: 'error.answerTimeout',
+            };
+            function refusalText(status, code, retryAfter) {
+                const has = Object.prototype.hasOwnProperty;
+                let key = code && has.call(REFUSAL_KEYS, code) ? REFUSAL_KEYS[code]
+                    : has.call(REFUSAL_STATUS_KEYS, status) ? REFUSAL_STATUS_KEYS[status]
+                    : 'error.whepPostFailed';
+                const seconds = retryAfter > 0 ? retryAfter : 0;
+                if ((key === 'error.joinsPaused' || key === 'error.otpLocked') && !seconds) key = 'error.rateLimited';
+                return seT(key, { status: status, seconds: seconds });
+            }
+            // What the join form says about a failed join: always a sentence from the string table.
+            // A server's body and the browser's own error text stay in the console.
+            function joinErrorText(err) {
+                if (!err) return seT('error.connectionFailed');
+                if (err.httpStatus) return refusalText(err.httpStatus, err.errorCode || '', err.retryAfter);
+                const msg = String(err.message || '');
+                if (msg === ANSWER_TIMEOUT_TEXT) return msg;
+                if (msg === seT('error.invalidCredentials')) return msg;
+                if (/Failed to fetch|NetworkError|network error|Load failed/i.test(msg)) return seT('error.network');
+                return seT('error.connectionFailed');
+            }
 
             // A host-side failure (no answer in time, a refused POST, a dropped connection) says
             // nothing about this browser's decoder: one retry on the same tier with the join id
@@ -2228,8 +2323,8 @@
             let answerRetried = false;
             function setupFailureAction(err, s) {
                 const msg = (err && err.message) || '';
-                if (/Invalid session ID or OTP/.test(msg)) return 'error';
-                const hostSide = msg === ANSWER_TIMEOUT_TEXT || /^WHEP POST failed: 5\d\d|Failed to fetch|NetworkError|network error/i.test(msg);
+                if ((err && err.httpStatus === 401) || msg === seT('error.invalidCredentials')) return 'error';
+                const hostSide = msg === ANSWER_TIMEOUT_TEXT || (err && err.httpStatus >= 500 && err.httpStatus <= 599) || /^WHEP POST failed: 5\d\d|Failed to fetch|NetworkError|network error/i.test(msg);
                 if (hostSide) return s.answerRetried ? 'error' : 'retry';
                 if (s.webcodecsTier) return 'video';
                 return 'error';
@@ -2238,6 +2333,8 @@
             // `keepJoin`: the same session offering again. `teardownSession` decides whether
             // `currentJoinId` survives, so the body always presents it (empty on a fresh join).
             async function start(preferWebCodecs, keepJoin) {
+                // a kicked or removed page offers again only from Connect, which clears `kicked`
+                if (kicked) return;
                 teardownSession(keepJoin);
                 attachVideo();
                 // after teardownSession, so this call owns the newest generation
@@ -2580,12 +2677,13 @@
                             // the hold protects nothing: the picture must not wait on the last
                             // PATCH being acknowledged
                             iceEverConnected = true;
+                            clearConnectDeadline();
                             iceSettled();
                             armTransformWatchdog();
                             // the <video> path has no WebCodecs frame to wait for, forced or not
                             if (!webcodecs) liveOnConnect();
                         } else if (s === 'failed') {
-                            linkLost('Connection failed.');
+                            linkLost(seT('error.connectionFailed'));
                         }
                     };
                     pc.onconnectionstatechange = () => {
@@ -2595,7 +2693,7 @@
                         if (reconfiguring) return;
                         if (s === 'connected') markAlive();
                         else if (s === 'disconnected') enterDegraded();
-                        else if (s === 'failed') linkLost('Disconnected, reconnect to continue.');
+                        else if (s === 'failed') linkLost(seT('error.disconnected'));
                     };
 
                     const offer = await pc.createOffer();
@@ -2673,8 +2771,11 @@
                         if (whepTimer) clearTimeout(whepTimer);
                     }
                     if (stale()) return;
-                    if (resp.status === 401) throw new Error('Invalid session ID or OTP.');
-                    if (!resp.ok) throw new Error('WHEP POST failed: ' + resp.status + ' ' + (await resp.text()));
+                    if (resp.status === 401) throw whepRefusal(resp, await resp.text());
+                    // the host removed this device while this page held a join: final, like a
+                    // kick, so no recovery path offers again on that join
+                    if (resp.status === 410) { removedByHost(); return; }
+                    if (!resp.ok) throw whepRefusal(resp, await resp.text());
                     // an answer arrived, so a later lost one gets its own retry
                     answerRetried = false;
                     // read before anything can return: the join was accepted, and a rejoin (the
@@ -2720,6 +2821,14 @@
                     if (stale()) return;
                     await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
                     if (stale()) return;
+                    // the join is kept: a host still holding a display for it (one that was
+                    // connected before, inside its grace) continues there on the next Connect
+                    clearConnectDeadline();
+                    connectDeadline = setTimeout(function () {
+                        connectDeadline = 0;
+                        if (stale() || iceEverConnected) return;
+                        linkLost(seT('error.connectionFailed'));
+                    }, CONNECT_DEADLINE_MS);
 
                     try {
                         if (window.SEAudio) {
@@ -2761,7 +2870,7 @@
                     } else {
                         // the join is kept: a reconnect presents it, and a host still holding a
                         // display for it continues there instead of building a second one
-                        restorePreJoinPage(errorText(err), true);
+                        restorePreJoinPage(joinErrorText(err), true);
                     }
                 }
             }
@@ -2845,8 +2954,7 @@
             if (fullscreenOptionKind === 'force') {
                 document.querySelector('#fullscreenMode + .fs-toggle-text .fs-toggle-title').textContent = 'Force fullscreen';
                 document.querySelector('#fullscreenMode + .fs-toggle-text .fs-toggle-desc').textContent =
-                    'Fills the screen through the system video player. Slower, and remote control (touch and keyboard) does not work in this mode.' +
-                    (iosHomeScreenCapable ? ' For a true full screen with remote control, add this page to the Home Screen.' : '');
+                    seT(iosHomeScreenCapable ? 'join.forceFullscreenDescHomeScreen' : 'join.forceFullscreenDesc');
                 fullscreenModeInput.checked = false;
             }
             if (fullscreenOptionHidden) document.getElementById('fsToggle').style.display = 'none';
@@ -3036,14 +3144,14 @@
                 if (typeof RTCPeerConnection === 'undefined' || typeof RTCPeerConnection.prototype.addTransceiver !== 'function') {
                     unsupported.push({
                         name: 'WebRTC (RTCPeerConnection)',
-                        description: 'Required to receive the live screen stream.',
+                        description: seT('compat.api.webrtc'),
                         severity: 'blocking',
                     });
                 }
                 if (typeof fetch !== 'function') {
                     unsupported.push({
                         name: 'Fetch API',
-                        description: 'Required to negotiate the connection and to pick up display changes made on the host.',
+                        description: seT('compat.api.fetch'),
                         severity: 'blocking',
                     });
                 }
@@ -3055,7 +3163,7 @@
                 if (!canWebCodecs) {
                     unsupported.push({
                         name: 'WebCodecs video',
-                        description: 'Enables the lowest-latency video path. Without it, playback uses a higher-latency compatibility mode and audio can no longer be lined up with the picture.',
+                        description: seT('compat.api.webcodecsVideo'),
                         severity: 'optional',
                         httpsFixable: httpsFixable,
                     });
@@ -3066,7 +3174,7 @@
                 if (!audioFast) {
                     unsupported.push({
                         name: 'WebCodecs audio and AudioWorklet',
-                        description: 'Enable the lowest-latency audio path. Without them the system audio the host sends still plays, but over a standard audio track the browser buffers on its own.',
+                        description: seT('compat.api.webcodecsAudio'),
                         severity: 'optional',
                         httpsFixable: httpsFixable,
                     });
@@ -3076,13 +3184,13 @@
                 if (!hasDataChannel) {
                     unsupported.push({
                         name: 'WebRTC data channels',
-                        description: 'Carry remote control. Without them this device is view-only, and keyboard, mouse and clipboard stay on the host.',
+                        description: seT('compat.api.dataChannels'),
                         severity: 'optional',
                     });
                 } else if (!window.PointerEvent) {
                     unsupported.push({
                         name: 'Pointer Events',
-                        description: 'Send your touches and mouse moves to the host. Without them the screen is view-only for touch; a physical keyboard and the clipboard still work.',
+                        description: seT('compat.api.pointerEvents'),
                         severity: 'optional',
                     });
                 }
@@ -3090,7 +3198,7 @@
                     stage.mozRequestFullScreen || stage.msRequestFullscreen)) {
                     unsupported.push({
                         name: 'Fullscreen API',
-                        description: 'Without it, fullscreen mode only fills the browser window, so the address bar and tabs stay on screen.',
+                        description: seT('compat.api.fullscreen'),
                         severity: 'optional',
                     });
                 }
@@ -3098,10 +3206,8 @@
             }
 
             function renderCompatModal(apis, blocking) {
-                document.getElementById('compatTitle').textContent = blocking ? 'Unsupported Browser' : 'Limited Browser Support';
-                document.getElementById('compatIntro').textContent = blocking
-                    ? 'This browser is missing features ScreenExtend needs to stream:'
-                    : 'This browser is missing some features. ScreenExtend can continue, but the following will be limited:';
+                document.getElementById('compatTitle').textContent = seT(blocking ? 'compat.titleUnsupported' : 'compat.titleLimited');
+                document.getElementById('compatIntro').textContent = seT(blocking ? 'compat.introUnsupported' : 'compat.introLimited');
 
                 const listEl = document.getElementById('compatList');
                 listEl.textContent = '';
@@ -3117,12 +3223,10 @@
                 const outroEl = document.getElementById('compatOutro');
                 outroEl.textContent = '';
                 if (blocking) {
-                    outroEl.appendChild(document.createTextNode('Please open this session in an up-to-date browser (recent Chrome, Edge, Safari, or Firefox), or '));
                     const contact = document.createElement('a');
                     contact.href = 'mailto:support@screenextend.app';
-                    contact.textContent = 'contact us';
-                    outroEl.appendChild(contact);
-                    outroEl.appendChild(document.createTextNode('.'));
+                    contact.textContent = seT('common.contactUs');
+                    seFill(outroEl, 'compat.outroUnsupported', { link: contact });
                 }
                 outroEl.style.display = blocking ? '' : 'none';
 

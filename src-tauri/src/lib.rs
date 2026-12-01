@@ -93,6 +93,19 @@ pub struct ScreenRecordingRevoked {
     pub sessions_ended: u32,
 }
 
+/// macOS: the person at the host stopped a device's screen capture from the system's own
+/// controls (the menu-bar screen-recording item). The host has already ended its sessions and
+/// dropped its settings and approval; the desktop UI answers by removing the device exactly as
+/// its remove button does. `serve` drops the saved row itself and never emits this.
+#[derive(Serialize, Deserialize, Debug, Clone, Type, Event)]
+pub struct DeviceStoppedFromSystem {
+    pub token: String,
+    /// The address the device was last seen at: a label, and the key of a pre-token row.
+    pub ip: String,
+    pub name: String,
+    pub sessions_ended: u32,
+}
+
 /// Everything the UI can say about the hosted network without opening the log terminal.
 ///
 /// `state` is the tri-state both platforms already collect and neither could report:
@@ -800,6 +813,13 @@ fn build_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<taur
         Some("About ScreenExtend"),
         Some(AboutMetadata {
             name: Some("ScreenExtend".into()),
+            // the transparent mark, not the bundle icon macOS 26 draws inside a grey squircle.
+            // Straight RGBA, generated with the other icons; no PNG decoder feature needed
+            icon: Some(tauri::image::Image::new(
+                include_bytes!("../icons/about-icon-256.rgba"),
+                256,
+                256,
+            )),
             ..Default::default()
         }),
     )?;
@@ -1189,6 +1209,7 @@ pub fn run() {
             NetworkChange,
             HostedNetworkNoPassword,
             ScreenRecordingRevoked,
+            DeviceStoppedFromSystem,
             CloudStatusChange,
             SessionIdChange,
             JoinAttemptsPaused,
@@ -1370,6 +1391,9 @@ pub fn run() {
                     logbus::attach(app.handle().clone());
                     // the desktop app; `serve` takes its own
                     system_awake::hold();
+                    // before the window exists, so the Dock swaps the plated bundle icon once
+                    #[cfg(target_os = "macos")]
+                    macos_utils::dock_icon::apply();
                     let window = tauri::WebviewWindowBuilder::new(
                         app,
                         "main".to_string(),

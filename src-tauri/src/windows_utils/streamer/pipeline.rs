@@ -56,7 +56,11 @@ const SP_WIDTH: u32 = 1280;
 const SP_HEIGHT: u32 = 720;
 const SP_FPS: u32 = 30;
 const SP_BITRATE_BPS: u32 = 6_000_000;
-pub(crate) const BROADCAST_CAPACITY: usize = 4;
+/// Frames a viewer may fall behind before the broadcast drops some on it (and the picture waits
+/// for a keyframe). 4 was a single keyframe plus the frames behind it; 8 is 133 ms at 60 fps of
+/// headroom, which costs nothing while the writer keeps up (it reads each frame as it lands) and
+/// is only ever spent by a writer that is already late.
+pub(crate) const BROADCAST_CAPACITY: usize = 8;
 
 #[derive(Clone)]
 pub struct Pipeline {
@@ -140,6 +144,7 @@ fn apply_pending_bitrate(
     current: &mut u32,
     warned: &mut bool,
     retry: &mut RetryBackoff,
+    inert: &AtomicBool,
 ) {
     // a refused reconfigure backs off (Quick Sync under its CBR fallback refuses a live `Reset`),
     // except for a deeper cut than the refused one: holding the old rate there builds queue delay
@@ -165,21 +170,25 @@ fn apply_pending_bitrate(
                 );
             }
             retry.succeeded();
+            inert.store(false, Ordering::Relaxed);
             tprintln!("adapting bitrate: {} -> {pending} bps", *current);
             *current = pending;
         }
         Ok(BitrateApplied::IgnoredConstantQp) => {
             retry.succeeded();
+            inert.store(true, Ordering::Relaxed);
             warn_constant_qp_once(warned);
             *current = pending;
         }
         Ok(BitrateApplied::Unsupported) => {
             retry.succeeded();
+            inert.store(true, Ordering::Relaxed);
             warn_bitrate_fixed_once(warned);
             *current = pending;
         }
         Ok(BitrateApplied::Clamped { applied_bps }) => {
             retry.succeeded();
+            inert.store(false, Ordering::Relaxed);
             tprintln!(
                 "adapting bitrate: {} -> {pending} bps, held to {applied_bps} bps by the encoder",
                 *current
@@ -3838,6 +3847,7 @@ impl EncodeCore {
             &mut self.current_bitrate,
             &mut self.bitrate_warned,
             &mut self.health.bitrate_retry,
+            &self.health.telemetry.bitrate_inert,
         );
         if let Some(g) = self.health.qp.as_mut() {
             g.before_submit(&mut self.backend);
@@ -5192,6 +5202,7 @@ impl<E: RingEngine> RingWorker<E> {
             &self.target_bitrate,
             &mut self.current_bitrate,
             &mut self.bitrate_warned,
+            &self.telemetry.bitrate_inert,
         );
     }
 
@@ -5642,6 +5653,7 @@ fn apply_pending_bitrate_atomic<E: RingEngine>(
     target_bitrate: &AtomicU32,
     current: &mut u32,
     warned: &mut bool,
+    inert: &AtomicBool,
 ) {
     let pending = target_bitrate.swap(0, Ordering::Relaxed);
     if pending == 0 || pending == *current {
@@ -5649,18 +5661,22 @@ fn apply_pending_bitrate_atomic<E: RingEngine>(
     }
     match encoder.set_bitrate(pending) {
         Ok(BitrateApplied::Applied) => {
+            inert.store(false, Ordering::Relaxed);
             tprintln!("adapting bitrate: {} -> {pending} bps", *current);
             *current = pending;
         }
         Ok(BitrateApplied::IgnoredConstantQp) => {
+            inert.store(true, Ordering::Relaxed);
             warn_constant_qp_once(warned);
             *current = pending;
         }
         Ok(BitrateApplied::Unsupported) => {
+            inert.store(true, Ordering::Relaxed);
             warn_bitrate_fixed_once(warned);
             *current = pending;
         }
         Ok(BitrateApplied::Clamped { applied_bps }) => {
+            inert.store(false, Ordering::Relaxed);
             tprintln!(
                 "adapting bitrate: {} -> {pending} bps, held to {applied_bps} bps by the encoder",
                 *current
@@ -7355,6 +7371,7 @@ fn synthetic_pattern_loop(
             &mut current_bitrate,
             &mut bitrate_warned,
             &mut bitrate_retry,
+            &telemetry.bitrate_inert,
         );
 
         let force_idr = frame_index == 0 || idr_request.swap(false, Ordering::Relaxed);

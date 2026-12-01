@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod bitrate;
+pub mod capture_stop;
 pub mod client_i18n;
 pub mod cloud;
 pub mod config;

@@ -197,9 +197,15 @@ struct HubInner {
     refcount: usize,
     /// Set while a thread is inside a device open or close with the mutex released.
     busy: bool,
+    /// Moved by [`AudioHub::stop_now`], which forgets every subscription at once: one taken
+    /// before it is stale, and its unsubscribe must not touch a count that newer ones own.
+    generation: u64,
 }
 
 pub struct AudioSubscription {
+    /// What [`AudioHub::unsubscribe`] is handed back, so a subscription forgotten by
+    /// [`AudioHub::stop_now`] cannot release a newer one.
+    pub generation: u64,
     pub rx: broadcast::Receiver<AudioPacket>,
     pub format: AudioFormat,
     pub diagnostics: Arc<AudioDiagnostics>,
@@ -292,6 +298,7 @@ impl AudioHub {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("audio capture is not running"))?;
         let sub = AudioSubscription {
+            generation: inner.generation,
             rx: running.tx.subscribe(),
             format: running.format,
             diagnostics: Arc::clone(&running.diagnostics),
@@ -302,8 +309,12 @@ impl AudioHub {
         Ok(sub)
     }
 
-    pub fn unsubscribe(&self) {
+    pub fn unsubscribe(&self, generation: u64) {
         let mut inner = self.lock_idle();
+        if generation != inner.generation {
+            // forgotten by `stop_now`: the count belongs to subscriptions taken since
+            return;
+        }
         if inner.refcount == 0 {
             return;
         }
@@ -328,6 +339,59 @@ impl AudioHub {
         self.idle.notify_all();
         drop(inner);
         crate::tprintln!("audio: capture stopped (last subscriber left)");
+    }
+
+    /// Stop the capture now, whoever is still subscribed, and forget them: the system's own
+    /// controls stopped the last session that wanted audio, and its forwarders unsubscribe only
+    /// once their teardown reaches them, by which time the menu-bar indicator would have stayed
+    /// up for nothing. Returns once the backend has stopped. The forgotten subscriptions belong
+    /// to an old generation, so their late unsubscribes are ignored and can never release a
+    /// subscriber that came after; the next subscriber starts afresh.
+    pub fn stop_now(&self) -> bool {
+        let mut inner = self.lock_idle();
+        let forgotten = std::mem::take(&mut inner.refcount);
+        inner.generation += 1;
+        let Some(mut running) = inner.running.take() else {
+            return false;
+        };
+        let Some(stop) = running.stop.take() else {
+            return false;
+        };
+        inner.busy = true;
+        drop(inner);
+        stop();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.busy = false;
+        self.idle.notify_all();
+        drop(inner);
+        crate::tprintln!(
+            "audio: capture stopped now: no session wants it any more ({forgotten} subscription(s) \
+             released)"
+        );
+        true
+    }
+
+    #[cfg(test)]
+    fn generation_for_test(&self) -> u64 {
+        self.lock_idle().generation
+    }
+
+    /// Install a running capture without opening a device, for tests of the hub's bookkeeping.
+    #[cfg(test)]
+    fn install_for_test(&self, stop: AudioStopFn, subscribers: usize) {
+        let (tx, _rx) = broadcast::channel::<AudioPacket>(BROADCAST_CAPACITY);
+        let mut inner = self.lock_idle();
+        inner.running = Some(Running {
+            tx,
+            stop: Some(stop),
+            format: AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            diagnostics: Arc::new(AudioDiagnostics::default()),
+            lookahead_samples: 0,
+        });
+        inner.refcount = subscribers;
     }
 
     pub fn is_running(&self) -> bool {

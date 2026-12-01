@@ -42,12 +42,13 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 
-import { updateConfig, getConfig, useConfig, saveDeviceSettings, removeSavedDevice, DEFAULT_ADAPTIVE_QUALITY, DEFAULT_AUTO_FRAME_RATE, DEFAULT_AUTO_ORIENTATION, DEFAULT_NATIVE_DPR, DEFAULT_POINTER_SCOPE, DEFAULT_SYSTEM_AUDIO, type Device, type ConnectedDevice } from "@/components/config-provider";
+import { updateConfig, getConfig, useConfig, saveDeviceSettings, DEFAULT_ADAPTIVE_QUALITY, DEFAULT_AUTO_FRAME_RATE, DEFAULT_AUTO_ORIENTATION, DEFAULT_NATIVE_DPR, DEFAULT_POINTER_SCOPE, DEFAULT_SYSTEM_AUDIO, type Device, type ConnectedDevice } from "@/components/config-provider";
 import { useAudioOutputs, useGlobalSetters } from "@/components/global-provider";
 import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
 import { commands, events } from "@/lib/bindings";
 import { cn } from "@/lib/utils";
+import { removeDevice } from "@/lib/remove-device";
 import { useFormik } from "formik";
 
 function formatDpr(dpr: number): string {
@@ -426,7 +427,7 @@ function DeviceDetailsBody({
         <div className="py-4">
           <div className="flex">
             <div className="flex-1">
-              <TipLabel text="The name for this device in ScreenExtend.">
+              <TipLabel text={t("device.name.tip")}>
                 <Label>Device Name</Label>
               </TipLabel>
               <Input
@@ -440,7 +441,7 @@ function DeviceDetailsBody({
               />
             </div>
             <div className="flex-1 ml-4">
-              <TipLabel text="Rotates the extended display for this device.">
+              <TipLabel text={t("device.orientation.tip")}>
                 <Label>Orientation</Label>
               </TipLabel>
               <Select
@@ -476,7 +477,7 @@ function DeviceDetailsBody({
             </div>
           </div>
           <div className="mt-4">
-            <TipLabel text="The device's network address (read-only).">
+            <TipLabel text={t("device.ip.tip")}>
               <Label>Device IP</Label>
             </TipLabel>
             <Input
@@ -490,7 +491,7 @@ function DeviceDetailsBody({
             />
           </div>
           <div className="mt-4">
-            <TipLabel text="The operating system of this device (read-only).">
+            <TipLabel text={t("device.os.tip")}>
               <Label>Device OS</Label>
             </TipLabel>
             <Input
@@ -504,7 +505,7 @@ function DeviceDetailsBody({
             />
           </div>
           <div className="mt-4">
-            <TipLabel text="The device's screen resolution in pixels (read-only).">
+            <TipLabel text={t("device.screenSize.tip")}>
               <Label>Screen Size</Label>
             </TipLabel>
             <Input
@@ -518,7 +519,7 @@ function DeviceDetailsBody({
             />
           </div>
           <div className="mt-4 flex items-center justify-between space-x-4 border-t pt-4">
-            <TipLabel text="Let this device control your PC with touch and keyboard. Turn off to keep the display view-only.">
+            <TipLabel text={t("device.remoteControl.tip")}>
               <Label>Remote Control</Label>
             </TipLabel>
             <Switch
@@ -690,7 +691,7 @@ function DeviceDetailsBody({
             </div>
           )}
           <div className="mt-4 border-t pt-4">
-            <TipLabel text="Zooms the extended desktop's content up or down." className="my-2">
+            <TipLabel text={t("device.scale.tip")} className="my-2">
               <Label>Scale - ({deviceDetails.values.scale}%)</Label>
             </TipLabel>
             <Slider
@@ -707,7 +708,7 @@ function DeviceDetailsBody({
           </div>
           <div className="mt-4">
             <TipLabel
-              text="Renders this display at the device's pixel density for sharper text and UI. Defaults to the screen's native ratio; raise it past that for extra sharpness, or lower it toward 1x to save bandwidth and encoding load."
+              text={t("device.pixelRatio.tip")}
               className="my-2"
             >
               <Label>Pixel Ratio - ({formatDpr(deviceDetails.values.dpr)}×)</Label>
@@ -776,7 +777,7 @@ function DeviceDetailsBody({
                 />
                 <span className="ml-1">Hz</span>
                 {/* @ts-expect-error no children for tooltip */}
-                <TipLabel text="How many frames per second the display targets (Hz)." innerClassName="ml-2" />
+                <TipLabel text={t("device.refreshRate.tip")} innerClassName="ml-2" />
               </div>
             </Label>
             <Slider
@@ -806,7 +807,7 @@ function DeviceDetailsBody({
             </div>
           </div>
           <div className="mt-4">
-            <TipLabel text="Resolution of the streamed video. Lower uses less bandwidth." className="my-2">
+            <TipLabel text={t("device.videoScale.tip")} className="my-2">
               <Label>Video Scale - ({deviceDetails.values.videoScale}%)</Label>
             </TipLabel>
             <Slider
@@ -857,7 +858,7 @@ function DeviceDetailsBody({
                 />
               </div>
               {/* @ts-expect-error no children for tooltip */}
-              <TipLabel text="Higher encodes faster but looks worse. Pick the highest value that still looks good." innerClassName="ml-2" />
+              <TipLabel text={t("device.videoQuality.tip")} innerClassName="ml-2" />
             </Label>
             <Slider
               value={[deviceDetails.values.videoQuality]}
@@ -974,17 +975,7 @@ export function RemoveDeviceButton({ device }: { device: ConnectedDevice }) {
   const remove = async () => {
     setBusy(true);
     try {
-      await commands.removeDeviceOverride(device.token);
-      await removeSavedDevice(device.token, device.ip);
-      await events.deviceRemove.emit({
-        ...device,
-        joinId: device.joinId,
-        pointerScope: device.pointerScope ?? DEFAULT_POINTER_SCOPE,
-        autoFrameRate: device.autoFrameRate ?? DEFAULT_AUTO_FRAME_RATE,
-        adaptiveQuality: device.adaptiveQuality ?? DEFAULT_ADAPTIVE_QUALITY,
-        nativeDpr: device.nativeDpr ?? DEFAULT_NATIVE_DPR,
-        autoOrientation: device.autoOrientation ?? DEFAULT_AUTO_ORIENTATION,
-      });
+      await removeDevice(device.token, device.ip, [device]);
       toast({
         title: t("toasts.device.removedTitle"),
         description: t("toasts.device.removedDescription"),

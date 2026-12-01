@@ -86,11 +86,46 @@ pub enum AudioCaptureError {
     Unsupported(String),
     #[error("audio capture setup failed: {0}")]
     Setup(String),
+    /// The capture API refused to start, with the reason it gave, for `capture_stop`'s policy.
+    #[error("audio capture refused to start: {1}")]
+    StartRefused(crate::streamer::capture_stop::StopSignal, String),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum ControlMsg {
     Reacquire,
+    /// The capture API stopped the stream unasked, with what it said. System audio belongs to
+    /// no device, so whatever the reason, the menu-bar Stop included, it is rebuilt at once:
+    /// the worker only runs while the hub has a subscriber, that is while some session wants
+    /// audio. The host is told, to say for how many or to release the hub when none does.
+    Stopped(crate::streamer::capture_stop::StopSignal),
+}
+
+/// A rebuild refused for want of Screen Recording: ask for it again the way the setup pass
+/// does. `prompt_gate` asks at most once without an explicit Retry, so this never puts a second
+/// alert over a live stream; it blocks while macOS shows the dialog, hence its own thread.
+fn ask_again_if_refused_for_permission(
+    signal: crate::streamer::capture_stop::StopSignal,
+    asked: &mut bool,
+) {
+    use crate::macos_utils::permissions;
+    use crate::streamer::capture_stop::{StopSignal, SC_STREAM_ERROR_USER_DECLINED};
+    let declined = matches!(
+        signal,
+        StopSignal::StartRefused { sck_domain: true, code } if code == SC_STREAM_ERROR_USER_DECLINED
+    );
+    if *asked || !(declined || permissions::screen_recording_live() == Some(false)) {
+        return;
+    }
+    *asked = true;
+    crate::teprintln!(
+        "audio: the rebuild was refused for want of Screen Recording; asking for it again"
+    );
+    let _ = std::thread::Builder::new()
+        .name("se-audio-permission".into())
+        .spawn(|| {
+            permissions::prompt_gate(permissions::KEY_SCREEN_RECORDING, false);
+        });
 }
 
 #[derive(Clone)]
@@ -440,6 +475,8 @@ fn worker(
     // start-then-stop loop backs off instead of spinning
     let mut reacquired_at: Option<Instant> = None;
     let mut tier_walks = 0u32;
+    // Screen Recording is asked for again at most once per capture run
+    let mut permission_asked = false;
 
     let mut frame = [0.0f32; FRAME_INTERLEAVED];
     let mut seq: u32 = 0;
@@ -453,7 +490,15 @@ fn worker(
     let mut resyncs: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        while let Ok(ControlMsg::Reacquire) = ctrl_rx.try_recv() {
+        while let Ok(msg) = ctrl_rx.try_recv() {
+            if let ControlMsg::Stopped(signal) = msg {
+                // rebuilt at once below like any other loss; the host logs for how many
+                crate::streamer::capture_stop::post(crate::streamer::capture_stop::CaptureStop {
+                    source: crate::streamer::capture_stop::StopSource::SharedAudio,
+                    signal,
+                    backend: "system audio",
+                });
+            }
             diagnostics.device_changes.fetch_add(1, Ordering::Relaxed);
             if backend.is_some() && retry_at.is_none() {
                 let now = Instant::now();
@@ -496,6 +541,9 @@ fn worker(
                 Some(b) => match b.reacquire() {
                     Ok(()) => reacquired_at = Some(now),
                     Err(e) => {
+                        if let AudioCaptureError::StartRefused(signal, _) = &e {
+                            ask_again_if_refused_for_permission(*signal, &mut permission_asked);
+                        }
                         reacquire_failures += 1;
                         match after_reacquire_failure(reacquire_failures) {
                             Recovery::Retry(delay) => {

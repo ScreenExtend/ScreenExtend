@@ -31,8 +31,8 @@ pub use webrtc::ice_transport::ice_server::RTCIceServer;
 
 use super::audio::{self, protocol, SharedAudioHub};
 use super::bitrate::{
-    estimate_from_loss, BitrateController, RttCongestionMonitor, DEFAULT_MIN_BITRATE_BPS,
-    RTT_DELAY_THRESHOLD_MS,
+    after_lag, estimate_from_loss, recover_clean, BitrateController, RttCongestionMonitor,
+    DEFAULT_MIN_BITRATE_BPS, LOSS_FLOOR, RTT_DELAY_THRESHOLD_MS,
 };
 use super::config::H264Profile;
 use super::congestion::{self, DelayBasedEstimate, NetworkState, SendHistory, SharedFeedback};
@@ -431,8 +431,12 @@ impl AudioParams {
     }
 
     /// A device with nothing saved gets the default, which is on: the dashboard row and the
-    /// saved config read the same `DEFAULT_AUDIO_ENABLED`.
+    /// saved config read the same `DEFAULT_AUDIO_ENABLED`. A removed device wants nothing: its
+    /// settings are gone, and its forwarders must not start the capture again on the way out.
     fn audio_enabled_now(&self) -> bool {
+        if session::is_device_removed(&self.device_token) {
+            return false;
+        }
         self.overrides
             .lock_recover()
             .get(&self.device_token)
@@ -710,7 +714,7 @@ async fn answer_nack(
 ) -> bool {
     use crate::streamer::link::rtx;
     let rtt = rtx::client_rtt(telemetry.client.get().as_ref(), audio::host_now_ns());
-    pacer.begin_frame();
+    pacer.begin_frame(Instant::now());
     let pace = telemetry.link.pace_bps();
     let engaged = telemetry.link.engaged();
     // paced to the link, resends share what the link delivers
@@ -960,7 +964,7 @@ pub enum SessionLocality {
 /// destination on an unconnected socket, and this is the first moment one exists.
 async fn detect_session_locality(
     pc: &webrtc::peer_connection::RTCPeerConnection,
-) -> (SessionLocality, Option<std::net::SocketAddr>) {
+) -> (SessionLocality, Option<std::net::SocketAddr>, bool) {
     use std::collections::HashMap;
 
     use webrtc::stats::StatsReportType;
@@ -988,7 +992,7 @@ async fn detect_session_locality(
     }
 
     let Some((lid, rid)) = nominated else {
-        return (SessionLocality::Unknown, None);
+        return (SessionLocality::Unknown, None, false);
     };
     let remote_addr = cand_addr.get(&rid).copied();
 
@@ -1035,14 +1039,133 @@ async fn detect_session_locality(
                  the host<->client pair take a direct Wi-Fi path and removes 10-40ms of latency."
             );
         }
-        (SessionLocality::CrossNetwork, remote_addr)
+        (SessionLocality::CrossNetwork, remote_addr, true)
     } else if lt.contains("host") && rt.contains("host") {
-        (SessionLocality::SameNetwork, remote_addr)
+        (SessionLocality::SameNetwork, remote_addr, false)
     } else if lt.is_empty() && rt.is_empty() {
-        (SessionLocality::Unknown, remote_addr)
+        (SessionLocality::Unknown, remote_addr, false)
     } else {
-        (SessionLocality::CrossNetwork, remote_addr)
+        (SessionLocality::CrossNetwork, remote_addr, false)
     }
+}
+
+/// Below this round trip a direct (unrelayed) pair is a local hop whatever its addresses say: a
+/// campus or a carrier hands out public addresses on one Wi-Fi.
+pub(crate) const LOCAL_RTT_MS: f64 = 20.0;
+
+/// How long the locality check waits for a round trip to be measured: receiver reports come
+/// about once a second.
+const PATH_RTT_POLLS: u32 = 8;
+const PATH_RTT_POLL: Duration = Duration::from_millis(500);
+
+/// `live_transport` before the nominated pair has said anything.
+const LIVE_TRANSPORT_AS_NEGOTIATED: u32 = u32::MAX;
+
+/// The pacing and playout-delay hint the measured path calls for, where it differs from the
+/// pre-classified locality's; `None` keeps those. A relayed pair keeps them always. A direct pair
+/// on the same subnet, or one under [`LOCAL_RTT_MS`], is a local hop: nothing is paced (a burst
+/// costs nothing there and spacing it only made the writer late) and the receiver is told to keep
+/// no de-jitter buffer.
+pub(crate) fn transport_for_path(
+    pre: SessionLocality,
+    observed: SessionLocality,
+    relayed: bool,
+    rtt_ms: Option<f64>,
+) -> Option<(PacingMode, u16)> {
+    // an unclassified pair (none nominated, no candidate types) is no evidence of a direct one
+    if relayed || observed == SessionLocality::Unknown || pre == SessionLocality::SameNetwork {
+        return None;
+    }
+    let local = observed == SessionLocality::SameNetwork
+        || rtt_ms.is_some_and(|r| r > 0.0 && r < LOCAL_RTT_MS);
+    local.then_some((PacingMode::Off, 0))
+}
+
+/// Measure the nominated pair's round trip and put the pacing and playout-delay hint it calls for
+/// in force, or the negotiated ones back. `ticket` is this classification's turn: one begun later
+/// (a newer pair) wins over one still waiting for its round trip.
+async fn apply_measured_path(
+    pc: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
+    pre: SessionLocality,
+    observed: SessionLocality,
+    relayed: bool,
+    live: &std::sync::atomic::AtomicU32,
+    turns: &std::sync::atomic::AtomicU64,
+    ticket: u64,
+) {
+    // the address says little (a campus hands out public ones): a direct pair a few ms away is a
+    // local hop and gets no pacing and no playout delay. The ICE agent reports no pair RTT, so
+    // wait for the first receiver report's
+    let mut rtt_ms = None;
+    if !relayed && observed == SessionLocality::CrossNetwork {
+        for _ in 0..PATH_RTT_POLLS {
+            // no strong handle across the sleep: the session may end meanwhile
+            let Some(strong) = pc.upgrade() else { return };
+            rtt_ms = remote_rtt_ms(&strong).await;
+            drop(strong);
+            if rtt_ms.is_some() || turns.load(Ordering::Relaxed) != ticket {
+                break;
+            }
+            tokio::time::sleep(PATH_RTT_POLL).await;
+        }
+    }
+    if turns.load(Ordering::Relaxed) != ticket {
+        return;
+    }
+    let next = match transport_for_path(pre, observed, relayed, rtt_ms) {
+        Some((mode, playout)) => {
+            tprintln!(
+                "session transport re-classified by the nominated pair (direct, rtt {}): \
+                 pacing={mode:?} playout_delay_max={}ms",
+                rtt_ms.map_or("unmeasured".to_string(), |r| format!("{r:.1} ms")),
+                playout as u32 * 10
+            );
+            encode_live_transport(mode, playout)
+        }
+        None => LIVE_TRANSPORT_AS_NEGOTIATED,
+    };
+    if live.swap(next, Ordering::Relaxed) != next && next == LIVE_TRANSPORT_AS_NEGOTIATED {
+        tprintln!(
+            "session transport back to the negotiated pacing and playout delay \
+             ({observed:?}, relayed={relayed})"
+        );
+    }
+}
+
+fn encode_live_transport(mode: PacingMode, playout: u16) -> u32 {
+    let m = match mode {
+        PacingMode::Off => 0,
+        PacingMode::Light => 1,
+        PacingMode::Full => 2,
+    };
+    m | (playout as u32) << 8
+}
+
+fn decode_live_transport(v: u32) -> Option<(PacingMode, u16)> {
+    if v == LIVE_TRANSPORT_AS_NEGOTIATED {
+        return None;
+    }
+    let mode = match v & 0xFF {
+        0 => PacingMode::Off,
+        1 => PacingMode::Light,
+        _ => PacingMode::Full,
+    };
+    Some((mode, (v >> 8) as u16))
+}
+
+/// The round trip the newest receiver report measured, in ms (webrtc-rs reports it in ms).
+async fn remote_rtt_ms(pc: &webrtc::peer_connection::RTCPeerConnection) -> Option<f64> {
+    use webrtc::stats::StatsReportType;
+    let report = pc.get_stats().await;
+    report
+        .reports
+        .values()
+        .filter_map(|s| match s {
+            StatsReportType::RemoteInboundRTP(r) => r.round_trip_time,
+            _ => None,
+        })
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .reduce(f64::max)
 }
 
 fn is_private_ip(ip: &str) -> bool {
@@ -1619,6 +1742,10 @@ pub(crate) async fn activate_session(
     // the pacer refills from the same target the encoder is given, so the two never disagree
     // about how much this session may send
     let pacing_target_bps = Arc::new(std::sync::atomic::AtomicU32::new(pipeline.max_bitrate_bps));
+    // the pacing and playout-delay hint the nominated pair called for, once it is known
+    let live_transport = Arc::new(std::sync::atomic::AtomicU32::new(
+        LIVE_TRANSPORT_AS_NEGOTIATED,
+    ));
 
     let InputParams {
         device: input_device,
@@ -2026,8 +2153,12 @@ pub(crate) async fn activate_session(
         let keyframes = keyframes.clone();
         let feedback = Arc::clone(&feedback);
         let pacing_target = Arc::clone(&pacing_target_bps);
+        let live_transport = Arc::clone(&live_transport);
         tokio::spawn(async move {
             let telemetry = Arc::clone(&pipeline.telemetry);
+            let negotiated = (pacing_mode, playout_delay_max);
+            let mut pacing_mode = pacing_mode;
+            let mut live_seen = LIVE_TRANSPORT_AS_NEGOTIATED;
             let mut packetizer = H264Packetizer::new();
             #[cfg(feature = "bench")]
             let mut au_dump = AuDump::from_env();
@@ -2165,8 +2296,42 @@ pub(crate) async fn activate_session(
                             );
                         }
                         timing.mark_packetize_done();
-                        pacer.set_target_bps(pacing_target.load(Ordering::Relaxed));
-                        pacer.begin_frame();
+                        let live = live_transport.load(Ordering::Relaxed);
+                        if live != live_seen {
+                            live_seen = live;
+                            // back to the negotiated constants when the path no longer calls for a
+                            // change (a switch to a relayed pair)
+                            {
+                                let (mode, playout) =
+                                    decode_live_transport(live).unwrap_or(negotiated);
+                                pacing_mode = mode;
+                                let hint = || {
+                                    webrtc::rtp::extension::HeaderExtension::PlayoutDelay(
+                                        webrtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension::new(
+                                            0, playout,
+                                        ),
+                                    )
+                                };
+                                #[cfg(any(windows, target_os = "macos"))]
+                                if let Some((_, ext)) = rtx.as_mut() {
+                                    ext[0] = hint();
+                                }
+                                extensions[0] = hint();
+                            }
+                        }
+                        // constant QP ignores the bitrate estimate, so pacing from it only made
+                        // the writer late; and never below what the link was just seen to deliver
+                        let target = if telemetry.bitrate_inert.load(Ordering::Relaxed)
+                            || super::config::link_governor_disabled()
+                        {
+                            pipeline.max_bitrate_bps
+                        } else {
+                            pacing_target.load(Ordering::Relaxed)
+                        };
+                        pacer.set_target_bps(target.max(feedback.received_bps()));
+                        // frames already waiting: this one goes at line rate, or the backlog only
+                        // grows until the broadcast drops frames on this viewer
+                        let behind = !rx.is_empty();
                         let frame_bytes = frame.data.len() as u64;
                         // paced to the link: the session's own pacer stands aside for this frame
                         // and says when the frame will have left. Not paced, the mode it always
@@ -2184,7 +2349,12 @@ pub(crate) async fn activate_session(
                                 .link
                                 .set_writer_until(audio::host_now_ns() + left.as_nanos() as u64);
                         } else {
-                            pacer.set_mode(pacing_mode);
+                            pacer.set_mode(if behind { PacingMode::Off } else { pacing_mode });
+                        }
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        pacer.set_mode(if behind { PacingMode::Off } else { pacing_mode });
+                        if pacer.mode() != PacingMode::Off {
+                            pacer.begin_frame(Instant::now());
                         }
                         if super::telemetry::frame_trace_enabled() {
                             timing.trace_bytes = frame_bytes as u32;
@@ -2427,19 +2597,51 @@ pub(crate) async fn activate_session(
     let grace_cancel_tx = Arc::new(grace_cancel_tx);
     let grace_cancel_rx_closure = grace_cancel_rx.clone();
     let expected_locality = locality;
+    let live_transport_state = Arc::clone(&live_transport);
     let superseded = Mutex::new(superseded);
-    // a new candidate pair is a new path: the QP governor forgets the old one's delay
+    // whose classification of the path is current
+    let path_turns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // a new candidate pair is a new path: the QP governor forgets the old one's delay, and the
+    // pacing and playout delay are measured again (a switch to a relay gets the negotiated ones)
     #[cfg(any(windows, target_os = "macos"))]
     {
         let path_telemetry = Arc::clone(&pipeline.telemetry);
+        let pc_weak = Arc::downgrade(&pc);
+        let live = Arc::clone(&live_transport);
+        let turns = Arc::clone(&path_turns);
+        let selections = std::sync::atomic::AtomicU32::new(0);
         pc.sctp()
             .transport()
             .ice_transport()
             .on_selected_candidate_pair_change(Box::new(move |_| {
                 path_telemetry.link.path_changed();
+                if selections.fetch_add(1, Ordering::Relaxed) > 0 {
+                    let (pc, live, turns) =
+                        (pc_weak.clone(), Arc::clone(&live), Arc::clone(&turns));
+                    tokio::spawn(async move {
+                        let ticket = turns.fetch_add(1, Ordering::Relaxed) + 1;
+                        let Some(strong) = pc.upgrade() else { return };
+                        let (observed, _, relayed) = detect_session_locality(&strong).await;
+                        drop(strong);
+                        tprintln!(
+                            "selected candidate pair changed: {observed:?}, relayed={relayed}"
+                        );
+                        apply_measured_path(
+                            pc,
+                            expected_locality,
+                            observed,
+                            relayed,
+                            &live,
+                            &turns,
+                            ticket,
+                        )
+                        .await;
+                    });
+                }
                 Box::pin(async {})
             }));
     }
+    let path_turns_state = Arc::clone(&path_turns);
     let connected_state = Arc::clone(&pipeline.telemetry);
     let liveness_state = Arc::clone(&liveness);
     let watchdog_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2488,10 +2690,14 @@ pub(crate) async fn activate_session(
             if !locality_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let pc = pc_state.clone();
                 let qos_slot = Arc::clone(&qos_flow_state);
+                let live_transport = Arc::clone(&live_transport_state);
+                let turns = Arc::clone(&path_turns_state);
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    let Some(pc) = pc.upgrade() else { return };
-                    let (observed, remote) = detect_session_locality(&pc).await;
+                    let ticket = turns.fetch_add(1, Ordering::Relaxed) + 1;
+                    let weak = pc;
+                    let Some(pc) = weak.upgrade() else { return };
+                    let (observed, remote, relayed) = detect_session_locality(&pc).await;
                     // Windows marks DSCP only through qWAVE, which needs a destination, and none
                     // exists until a pair is nominated. On failure (qWAVE off or absent) the
                     // traffic stays unmarked.
@@ -2516,12 +2722,23 @@ pub(crate) async fn activate_session(
                     if observed != expected_locality && observed != SessionLocality::Unknown {
                         teprintln!(
                             "session locality was pre-classified {expected_locality:?} but the \
-                             nominated candidate pair says {observed:?}; transport constants for \
-                             this session were chosen for the former"
+                             nominated candidate pair says {observed:?}; the MTU stays as chosen, \
+                             pacing follows the measured path"
                         );
                     } else {
                         tprintln!("session locality confirmed: {observed:?}");
                     }
+                    drop(pc);
+                    apply_measured_path(
+                        weak,
+                        expected_locality,
+                        observed,
+                        relayed,
+                        &live_transport,
+                        &turns,
+                        ticket,
+                    )
+                    .await;
                 });
             }
         }
@@ -2910,9 +3127,11 @@ async fn subscribe_blocking(hub: &SharedAudioHub) -> Option<audio::AudioSubscrip
     }
 }
 
-async fn unsubscribe_blocking(hub: &SharedAudioHub) {
+async fn unsubscribe_blocking(hub: &SharedAudioHub, sub: audio::AudioSubscription) {
     let hub = Arc::clone(hub);
-    let _ = tokio::task::spawn_blocking(move || hub.unsubscribe()).await;
+    let generation = sub.generation;
+    drop(sub);
+    let _ = tokio::task::spawn_blocking(move || hub.unsubscribe(generation)).await;
 }
 
 async fn forward_datachannel(
@@ -2962,8 +3181,9 @@ async fn forward_datachannel(
                 prev_payload = None;
             }
             (false, true) => {
-                sub = None;
-                unsubscribe_blocking(&audio.hub).await;
+                if let Some(s) = sub.take() {
+                    unsubscribe_blocking(&audio.hub, s).await;
+                }
             }
             _ => {}
         }
@@ -3031,8 +3251,8 @@ async fn forward_datachannel(
             Err(_) => continue,
         }
     }
-    if sub.take().is_some() {
-        unsubscribe_blocking(&audio.hub).await;
+    if let Some(s) = sub.take() {
+        unsubscribe_blocking(&audio.hub, s).await;
     }
     tprintln!("audio: DataChannel forwarder stopped");
 }
@@ -3097,8 +3317,9 @@ async fn forward_track(
                 }
             }
             (false, true) => {
-                sub = None;
-                unsubscribe_blocking(&audio.hub).await;
+                if let Some(s) = sub.take() {
+                    unsubscribe_blocking(&audio.hub, s).await;
+                }
             }
             _ => {}
         }
@@ -3157,11 +3378,14 @@ async fn forward_track(
             Err(_) => continue,
         }
     }
-    if sub.take().is_some() {
-        unsubscribe_blocking(&audio.hub).await;
+    if let Some(s) = sub.take() {
+        unsubscribe_blocking(&audio.hub, s).await;
     }
     tprintln!("audio: track forwarder stopped");
 }
+
+/// How far back the best delivered rate is remembered for an app-limited estimate's ceiling.
+const BEST_DELIVERED_SPAN: Duration = Duration::from_secs(10);
 
 fn spawn_bitrate_driver(
     pc: Arc<webrtc::peer_connection::RTCPeerConnection>,
@@ -3190,6 +3414,10 @@ fn spawn_bitrate_driver(
     let mut last_receiver_report: Option<(u64, u64)> = None;
     let mut stale_report_run: u32 = 0;
     let mut stale_run_logged = false;
+    // what transport-wide feedback said arrived, per poll, over the last `BEST_DELIVERED_SPAN`:
+    // how far an app-limited estimate may climb
+    let mut delivered_seen: std::collections::VecDeque<(Instant, u32)> =
+        std::collections::VecDeque::with_capacity(96);
 
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(BWE_POLL_INTERVAL);
@@ -3304,15 +3532,30 @@ fn spawn_bitrate_driver(
                 }
             };
 
+            // what the path was just seen to carry: the send rate is app-limited on a still screen
+            let carried_bps = measured_send_bps.max(delivered_bps);
             let mut estimate = match loss_signal {
-                Some(l) => estimate_from_loss(estimate_bps, measured_send_bps, l),
+                Some(l) => estimate_from_loss(estimate_bps, carried_bps, l),
                 // nothing new: hold the estimate, since re-running the controller on a stale
                 // reading turns one loss event into several cuts
                 None => estimate_bps,
             };
 
+            if delivered_bps > 0 {
+                delivered_seen.push_back((now, delivered_bps));
+            }
+            while delivered_seen
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t) > BEST_DELIVERED_SPAN)
+            {
+                delivered_seen.pop_front();
+            }
+            let best_delivered = delivered_seen.iter().map(|(_, d)| *d).max().unwrap_or(0);
+
+            let mut delay_cap = None;
             if let Some(state) = delay_state {
                 let delay_bps = delay_estimate.update(state, delivered_bps, now);
+                delay_cap = Some(delay_bps.max(min_bps));
                 if state == NetworkState::Overuse {
                     pipeline
                         .telemetry
@@ -3337,20 +3580,44 @@ fn spawn_bitrate_driver(
                 }
             }
 
+            // a clean path (nothing lost, delay normal) never holds the estimate under what it
+            // just delivered, and an estimate the stream does not fill walks back up
+            if loss_signal.is_some_and(|l| l <= LOSS_FLOOR)
+                && delay_state == Some(NetworkState::Normal)
+            {
+                estimate = recover_clean(
+                    estimate,
+                    delivered_bps,
+                    measured_send_bps,
+                    best_delivered,
+                    max_bps,
+                );
+                // and never past what the delay controller allows
+                if let Some(cap) = delay_cap {
+                    estimate = estimate.min(cap);
+                }
+            }
+
             if let Some(remb) = feedback.remb_bps() {
                 estimate = estimate.min(remb.max(min_bps));
             }
 
-            // a viewer the local broadcast dropped frames on has an oversubscribed link:
-            // cutting here keeps the keyframe that follows small
+            // constant QP ignores the target, so the estimate reaches only the pacer; with
+            // "highest quality" on nothing may lower it at all
+            let inert = pipeline.telemetry.bitrate_inert.load(Ordering::Relaxed);
+            let highest = crate::streamer::config::link_governor_disabled();
             let lags = feedback.take_lag_events();
             if lags > 0 {
-                let base = if measured_send_bps > 0 {
-                    measured_send_bps
-                } else {
-                    estimate
-                };
-                estimate = estimate.min(((base as f64) * 0.85) as u32).max(min_bps);
+                estimate = after_lag(
+                    estimate,
+                    measured_send_bps,
+                    delivered_bps,
+                    min_bps,
+                    inert || highest,
+                );
+            }
+            if highest {
+                estimate = max_bps;
             }
 
             estimate_bps = estimate.clamp(min_bps, max_bps);
@@ -3558,6 +3825,35 @@ mod tests {
             return;
         }
         assert!(!super::media_socket_enabled());
+    }
+
+    #[test]
+    fn an_unclassified_pair_never_turns_pacing_off() {
+        // no nominated pair, or candidates with no type: possibly a TURN relay next door
+        let cross = SessionLocality::CrossNetwork;
+        assert_eq!(
+            super::transport_for_path(cross, SessionLocality::Unknown, false, Some(3.0)),
+            None
+        );
+        assert_eq!(
+            super::transport_for_path(cross, cross, false, Some(3.0)),
+            Some((PacingMode::Off, 0))
+        );
+        // a later switch to a relay measures to `None`, which the writer reads as the negotiated
+        // constants
+        assert_eq!(
+            super::transport_for_path(cross, cross, true, Some(3.0)),
+            None
+        );
+        assert_eq!(
+            super::decode_live_transport(LIVE_TRANSPORT_AS_NEGOTIATED),
+            None
+        );
+        let full = super::encode_live_transport(PacingMode::Full, PLAYOUT_DELAY_MAX_RELAY);
+        assert_eq!(
+            super::decode_live_transport(full),
+            Some((PacingMode::Full, PLAYOUT_DELAY_MAX_RELAY))
+        );
     }
 
     #[cfg(windows)]

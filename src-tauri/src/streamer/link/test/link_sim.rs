@@ -129,6 +129,9 @@ struct LinkSim {
     queues: Vec<f64>,
     /// When each attempt on the link began (ms).
     attempts: Vec<u64>,
+    /// Delay the path adds past the bottleneck, by host ms and packet (order kept).
+    extra_delay: Box<dyn Fn(u64, usize) -> f64>,
+    last_arrival_ms: f64,
 }
 
 impl LinkSim {
@@ -184,7 +187,14 @@ impl LinkSim {
             qmax_ms: 0.0,
             queues: Vec::new(),
             attempts: Vec::new(),
+            extra_delay: Box::new(|_, _| 0.0),
+            last_arrival_ms: 0.0,
         }
+    }
+
+    fn with_delay(mut self, delay: Box<dyn Fn(u64, usize) -> f64>) -> Self {
+        self.extra_delay = delay;
+        self
     }
 
     fn with_content(mut self, content: Box<dyn Fn(u64) -> f64>, gain: f64) -> Self {
@@ -410,7 +420,9 @@ impl LinkSim {
                 continue;
             }
             self.link_free_ms = self.link_free_ms.max(sent) + b * 8.0 / cap * 1e3;
-            let arrival = self.link_free_ms + PROP_MS as f64;
+            let arrival = (self.link_free_ms + PROP_MS as f64 + (self.extra_delay)(now_ms, i))
+                .max(self.last_arrival_ms);
+            self.last_arrival_ms = arrival;
             self.pkts[i].arrival_ms = Some(arrival);
             self.arrivals.push_back((arrival, i));
         }
@@ -1059,4 +1071,89 @@ fn at_the_default_qp_paced_frames_go_last_and_come_back_first() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Content that is mostly light with heavy stretches: `weight` over `[from, to)` ms for each burst.
+fn bursts_of(base: f64, heavy: f64, spans: Vec<(u64, u64)>) -> Box<dyn Fn(u64) -> f64> {
+    Box::new(move |t| {
+        if spans.iter().any(|(a, b)| (*a..*b).contains(&t)) {
+            heavy
+        } else {
+            base
+        }
+    })
+}
+
+/// Strong Wi-Fi (100 Mbit/s) at QP 25: a scroll or a window drag is a burst of heavy frames that
+/// queues for a moment and drains by itself, and the browser's PLI asks for a keyframe on top.
+/// None of it is the link being too slow: nothing engages and the stream stays at the user's QP,
+/// the full frame rate and no pace, behind a 100 ms and a 300 ms buffer. 300 ms bursts run at
+/// ~150 Mbit/s, over the link; 1 s bursts at ~90 Mbit/s, under it on average with single frames
+/// over it. (A whole second at 150 Mbit/s behind a 100 ms buffer drops ~27k packets: that is a
+/// link too slow for that second, and it does engage.)
+#[test]
+fn bursts_on_a_fast_link_never_engage() {
+    let mut failed = Vec::new();
+    for (burst_ms, weight, queue_s) in [
+        (300u64, 25.0, 0.1),
+        (300, 25.0, 0.3),
+        (1_000, 15.0, 0.1),
+        (1_000, 15.0, 0.3),
+    ] {
+        // three times over 20 s
+        let spans = vec![
+            (4_000, 4_000 + burst_ms),
+            (9_000, 9_000 + burst_ms),
+            (15_000, 15_000 + burst_ms),
+        ];
+        let mut sim = LinkSim::at_qp(25, Arm::After, Box::new(|_| 100e6))
+            .with_content(bursts_of(1.0, weight, spans), 1.0);
+        sim.queue_s = queue_s;
+        for at in [4_100u64, 9_100, 15_100] {
+            sim.run_to(at);
+            // a PLI right inside the burst
+            sim.plis_in.push_back(at);
+        }
+        sim.run_to(20_000);
+        let engagements = sim.g.link.as_ref().map_or(0, |l| l.engagements);
+        let moved: Vec<_> = sim
+            .states
+            .iter()
+            .enumerate()
+            .filter(|(_, st)| (st.0, st.1, st.2) != (25, 1, 0.0))
+            .collect();
+        let line = format!(
+            "{burst_ms} ms bursts, {:.0} ms buffer: {engagements} engagements, moved in {moved:?}",
+            queue_s * 1e3
+        );
+        eprintln!("{line}\n{}", sim.seconds());
+        if engagements != 0 || !moved.is_empty() {
+            failed.push(line);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A still screen over a path with a 50 ms delay floor and 0-20 ms of jitter for five seconds,
+/// then a burst: the jitter is not a queue, the burst's own queue drains, and nothing engages.
+#[test]
+fn a_jittery_still_screen_then_a_burst_does_not_engage() {
+    let mut sim = LinkSim::at_qp(25, Arm::After, Box::new(|_| 100e6))
+        .with_content(bursts_of(0.05, 25.0, vec![(5_000, 5_500)]), 1.0)
+        .with_delay(Box::new(|_, i| {
+            let r =
+                ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64 / (1u64 << 53) as f64;
+            50.0 + 20.0 * r
+        }));
+    sim.run_to(12_000);
+    let engagements = sim.g.link.as_ref().map_or(0, |l| l.engagements);
+    eprintln!("{engagements} engagements\n{}", sim.seconds());
+    assert_eq!(engagements, 0, "{}", sim.seconds());
+    assert!(
+        sim.states
+            .iter()
+            .all(|st| (st.0, st.1, st.2) == (25, 1, 0.0)),
+        "{}",
+        sim.seconds()
+    );
 }

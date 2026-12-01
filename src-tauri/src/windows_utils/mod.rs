@@ -763,9 +763,13 @@ pub fn remove_device_override(state: State<'_, AppState>, device: String) {
     let Some(token) = resolve_device(&state, &device) else {
         return;
     };
-    state.device_overrides.lock_recover().remove(&token);
-    state.audio_sinks.lock_recover().remove(&token);
-    let ended = session::kick_device(&state.sessions, &token, session::ByeReason::Kicked);
+    let ended = session::remove_device(
+        &state.device_overrides,
+        &state.audio_sinks,
+        &state.approved_devices,
+        &state.sessions,
+        &token,
+    );
     tprintln!("device {token} removed; {ended} live session(s) ended");
 }
 

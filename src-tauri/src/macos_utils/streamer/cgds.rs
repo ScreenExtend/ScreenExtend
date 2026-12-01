@@ -133,6 +133,7 @@ pub struct CgDisplayStreamBackend {
     stream: Option<CFRetained<CGDisplayStream>>,
     _queue: Option<DispatchRetained<DispatchQueue>>,
     _handler: Option<FrameHandler>,
+    asked: Arc<AtomicBool>,
     /// Stops the once-a-second drop reporter thread.
     report_stop: Option<Arc<AtomicBool>>,
     report_thread: Option<std::thread::JoinHandle<()>>,
@@ -159,6 +160,7 @@ impl CgDisplayStreamBackend {
             stream: None,
             _queue: None,
             _handler: None,
+            asked: Arc::new(AtomicBool::new(false)),
             report_stop: None,
             report_thread: None,
         })
@@ -298,6 +300,9 @@ struct HandlerCtx {
     published_one: AtomicBool,
     width: usize,
     height: usize,
+    /// Set before our own `CGDisplayStreamStop`; a `Stopped` without it came from the OS.
+    asked: Arc<AtomicBool>,
+    display_id: DisplayId,
 }
 
 fn handle_frame(
@@ -322,6 +327,18 @@ fn handle_frame(
         }
     }
 
+    if status == CGDisplayStreamFrameStatus::Stopped {
+        // the last delivery a stream makes. Only posted (no lock, no allocation); the host's
+        // stop handler reads the display list and the permission to say what it was
+        if !ctx.asked.swap(true, Ordering::AcqRel) {
+            crate::streamer::capture_stop::post(crate::streamer::capture_stop::CaptureStop {
+                source: crate::streamer::capture_stop::StopSource::Display(ctx.display_id),
+                signal: crate::streamer::capture_stop::StopSignal::CgdsStopped,
+                backend: "CGDisplayStream",
+            });
+        }
+        return;
+    }
     if status != CGDisplayStreamFrameStatus::FrameComplete {
         return;
     }
@@ -417,6 +434,8 @@ impl CaptureBackend for CgDisplayStreamBackend {
             published_one: AtomicBool::new(false),
             width: self.cfg.width,
             height: self.cfg.height,
+            asked: Arc::clone(&self.asked),
+            display_id: self.display_id,
         };
         let handler: FrameHandler = RcBlock::new(
             move |status: CGDisplayStreamFrameStatus,
@@ -445,6 +464,7 @@ impl CaptureBackend for CgDisplayStreamBackend {
         let err = unsafe { (api.start)((&*stream as *const CGDisplayStream).cast_mut()) };
         if err != CG_ERROR_SUCCESS {
             teprintln!("[cgds] CGDisplayStreamStart failed: CGError {err}");
+            self.asked.store(true, Ordering::Release);
             return Err(CaptureError::StartFailed);
         }
 
@@ -473,6 +493,7 @@ impl CaptureBackend for CgDisplayStreamBackend {
         if let Some(join) = self.report_thread.take() {
             let _ = join.join();
         }
+        self.asked.store(true, Ordering::Release);
         if let (Some(api), Some(stream)) = (cg_api(), &self.stream) {
             let _ = unsafe { (api.stop)((&**stream as *const CGDisplayStream).cast_mut()) };
             tprintln!(

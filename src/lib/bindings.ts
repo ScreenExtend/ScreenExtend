@@ -377,6 +377,7 @@ deviceAudioOutputs: DeviceAudioOutputs,
 deviceJoin: DeviceJoin,
 deviceModify: DeviceModify,
 deviceRemove: DeviceRemove,
+deviceStoppedFromSystem: DeviceStoppedFromSystem,
 displayLayoutChanged: DisplayLayoutChanged,
 hostedNetworkNoPassword: HostedNetworkNoPassword,
 joinAttemptsPaused: JoinAttemptsPaused,
@@ -391,6 +392,7 @@ deviceAudioOutputs: "device-audio-outputs",
 deviceJoin: "device-join",
 deviceModify: "device-modify",
 deviceRemove: "device-remove",
+deviceStoppedFromSystem: "device-stopped-from-system",
 displayLayoutChanged: "display-layout-changed",
 hostedNetworkNoPassword: "hosted-network-no-password",
 joinAttemptsPaused: "join-attempts-paused",
@@ -583,6 +585,17 @@ export type DeviceModify = Device
  */
 export type DevicePlacement = { token: string; x: number; y: number }
 export type DeviceRemove = Device
+/**
+ * macOS: the person at the host stopped a device's screen capture from the system's own
+ * controls (the menu-bar screen-recording item). The host has already ended its sessions and
+ * dropped its settings and approval; the desktop UI answers by removing the device exactly as
+ * its remove button does. `serve` drops the saved row itself and never emits this.
+ */
+export type DeviceStoppedFromSystem = { token: string; 
+/**
+ * The address the device was last seen at: a label, and the key of a pre-token row.
+ */
+ip: string; name: string; sessions_ended: number }
 export type DisplayCapacity = { max: number | null; in_use: number; full: boolean; backend: string }
 /**
  * What the virtual display driver's host process has built up, read without elevation.

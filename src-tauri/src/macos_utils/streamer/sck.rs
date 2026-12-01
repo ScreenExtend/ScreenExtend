@@ -7,7 +7,7 @@
 
 use std::ffi::{c_void, CStr};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::NSString;
 
+use crate::streamer::capture_stop::{self, CaptureStop, StopSignal, StopSource};
 use crate::streamer::telemetry::SharedTelemetry;
 
 use super::frame::{Backing, Frame, FrameSink, HeldSurface};
@@ -51,6 +52,19 @@ const K_CF_NUMBER_S_INT64_TYPE: isize = 4;
 const DELEGATE_CLASS_NAME: &CStr = c"ScreenExtendSckOutput";
 /// The ivar (a single boxed-context pointer) the delegate carries.
 const CTX_IVAR_NAME: &CStr = c"ctx";
+/// The delegate's own `Arc<StopState>`, for `stream:didStopWithError:`. SCK calls that on a queue
+/// of its own, not the delivery queue `stop` drains, so it may not read the frame context; this
+/// one is released only in the delegate's `dealloc`.
+const STOP_IVAR_NAME: &CStr = c"stop";
+
+struct StopState {
+    /// Set until the stream has started and again before our own `stopCapture`: a stop then is
+    /// ours, not the OS's.
+    asked: AtomicBool,
+    /// Set by the first stop callback: a stream stops once.
+    stopped: AtomicBool,
+    display_id: DisplayId,
+}
 
 /// Resolve an SCK CFString constant by its C symbol name, or `None` when the
 /// running framework does not export it (always `None` on < 12.3).
@@ -94,6 +108,7 @@ pub struct SckBackend {
     telemetry: SharedTelemetry,
     // kept alive for the session:
     stream: Option<Retained<AnyObject>>,
+    stop_state: Option<Arc<StopState>>,
     delegate: Option<Retained<AnyObject>>,
     _content_filter: Option<Retained<AnyObject>>,
     _queue: Option<DispatchRetained<DispatchQueue>>,
@@ -121,6 +136,7 @@ impl SckBackend {
             frames: Arc::new(AtomicU64::new(0)),
             telemetry,
             stream: None,
+            stop_state: None,
             delegate: None,
             _content_filter: None,
             _queue: None,
@@ -160,6 +176,24 @@ fn delegate_class() -> &'static AnyClass {
             .expect("ClassBuilder for SCK output delegate");
 
         builder.add_ivar::<*mut c_void>(CTX_IVAR_NAME);
+        builder.add_ivar::<*mut c_void>(STOP_IVAR_NAME);
+
+        // SAFETY: each IMP's signature matches its selector; `dealloc` chains to NSObject's
+        unsafe {
+            builder.add_method(
+                sel!(dealloc),
+                delegate_dealloc as unsafe extern "C-unwind" fn(*mut AnyObject, Sel),
+            );
+            builder.add_method(
+                sel!(stream:didStopWithError:),
+                did_stop
+                    as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
+            builder.add_method(
+                sel!(userDidStopStream:),
+                user_did_stop as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+        }
 
         // SAFETY: the IMP's signature matches `-stream:didOutputSampleBuffer:ofType:` (id, SEL,
         // id, id, NSInteger). The receiver is `*mut AnyObject`, not `&AnyObject`:
@@ -178,10 +212,12 @@ fn delegate_class() -> &'static AnyClass {
             );
         }
 
-        // best effort: SCK only needs `respondsToSelector:`, and the protocol is not
+        // best effort: SCK only needs `respondsToSelector:`, and the protocols are not
         // registered on 10.15
-        if let Some(proto) = objc2::runtime::AnyProtocol::get(c"SCStreamOutput") {
-            builder.add_protocol(proto);
+        for name in [c"SCStreamOutput", c"SCStreamDelegate"] {
+            if let Some(proto) = objc2::runtime::AnyProtocol::get(name) {
+                builder.add_protocol(proto);
+            }
         }
 
         builder.register() as *const AnyClass as usize
@@ -252,6 +288,11 @@ impl CaptureBackend for SckBackend {
             published_one: AtomicBool::new(false),
         }));
 
+        let stop_state = Arc::new(StopState {
+            asked: AtomicBool::new(true),
+            stopped: AtomicBool::new(false),
+            display_id: self.display_id,
+        });
         let delegate = unsafe {
             let d: *mut AnyObject = msg_send![delegate_class(), new];
             let d = retain_new(d).ok_or(CaptureError::StreamCreateFailed)?;
@@ -259,6 +300,12 @@ impl CaptureBackend for SckBackend {
                 drop(Box::from_raw(ctx));
                 teprintln!("[sck] the output delegate has no ctx ivar; cannot start SCK capture");
                 return Err(CaptureError::StreamCreateFailed);
+            }
+            if let Some(slot) = stop_slot(&d) {
+                slot.store(
+                    Arc::into_raw(Arc::clone(&stop_state)) as *mut c_void,
+                    Ordering::Release,
+                );
             }
             d
         };
@@ -298,14 +345,9 @@ impl CaptureBackend for SckBackend {
             return Err(CaptureError::StreamCreateFailed);
         }
 
-        let (tx, rx) = mpsc::channel::<Option<String>>();
+        let (tx, rx) = mpsc::channel::<Option<(Option<String>, i64, String)>>();
         let handler = RcBlock::new(move |error: *mut AnyObject| {
-            let msg = if error.is_null() {
-                None
-            } else {
-                Some(nserror_description(error))
-            };
-            let _ = tx.send(msg);
+            let _ = tx.send((!error.is_null()).then(|| nserror_parts(error)));
         });
         unsafe {
             let _: () = msg_send![
@@ -315,10 +357,15 @@ impl CaptureBackend for SckBackend {
         }
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(None) => {}
-            Ok(Some(detail)) => {
+            Ok(Some((domain, code, detail))) => {
                 drop(unsafe { Box::from_raw(ctx) });
                 teprintln!("[sck] startCapture failed: {detail}");
-                return Err(CaptureError::StartFailed);
+                // carried, not posted: CGDisplayStream may still start, and only a ladder that
+                // fails as a whole is a refusal (`start_capture` posts it then)
+                return Err(CaptureError::StartRefused(StopSignal::start_refused(
+                    domain.as_deref(),
+                    code,
+                )));
             }
             Err(_) => {
                 drop(unsafe { Box::from_raw(ctx) });
@@ -340,6 +387,9 @@ impl CaptureBackend for SckBackend {
 
         self.ctx = ctx;
         self.stream = Some(stream);
+        // only a stream that started can be stopped by anyone else
+        stop_state.asked.store(false, Ordering::Release);
+        self.stop_state = Some(stop_state);
         self.delegate = Some(delegate);
         self._content_filter = Some(filter);
         self._queue = Some(queue);
@@ -355,7 +405,13 @@ impl CaptureBackend for SckBackend {
             unsafe { set_ctx_ivar(delegate, ptr::null_mut()) };
             // return ignored: the queue barrier below is what makes the free safe
         }
-        if let Some(stream) = &self.stream {
+        let already_stopped = self.stop_state.as_ref().is_some_and(|st| {
+            st.asked.store(true, Ordering::Release);
+            st.stopped.load(Ordering::Acquire)
+        });
+        // a stream the OS already ended has nothing to stop (asked anyway, SCK answers -3808,
+        // already stopped: harmless, and not logged)
+        if let Some(stream) = self.stream.as_ref().filter(|_| !already_stopped) {
             // wait for the stop so the delegate is not called again before its context is freed
             let (tx, rx) = mpsc::channel::<()>();
             let handler = RcBlock::new(move |_error: *mut AnyObject| {
@@ -377,6 +433,7 @@ impl CaptureBackend for SckBackend {
         }
         // release the stream and delegate (detaches the output) before freeing the context
         self.stream = None;
+        self.stop_state = None;
         self.delegate = None;
         self._content_filter = None;
         self._queue = None;
@@ -424,6 +481,92 @@ unsafe fn get_ctx_ivar(delegate: &AnyObject) -> *mut OutputCtx {
     // SAFETY: declared as `*mut c_void` on this class.
     let slot = unsafe { ivar.load_ptr::<*mut c_void>(delegate) };
     unsafe { (*slot).cast::<OutputCtx>() }
+}
+
+/// The delegate's stop-state slot, read and written atomically: SCK's own queue reads it while
+/// the capture thread may be releasing the delegate.
+fn stop_slot(delegate: &AnyObject) -> Option<&AtomicPtr<c_void>> {
+    let ivar = delegate.class().instance_variable(STOP_IVAR_NAME)?;
+    // SAFETY: declared as `*mut c_void` on this class; `AtomicPtr` has the same layout
+    Some(unsafe { &*(ivar.load_ptr::<*mut c_void>(delegate) as *const AtomicPtr<c_void>) })
+}
+
+/// The OS ended the stream. Posted raw; `capture_stop`'s policy says what it means.
+extern "C-unwind" fn did_stop(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _stream: *mut AnyObject,
+    error: *mut AnyObject,
+) {
+    let (domain, code, detail) = nserror_parts(error);
+    note_stop(this, StopSignal::sck(domain.as_deref(), code), &detail);
+}
+
+/// The system sharing UI's stop. Not in Apple's published reference; WebRTC's SCK capturer
+/// answers it as a user stop from macOS 14.4 (26.7.1 sent only -3817). Whichever of the two
+/// callbacks comes first wins.
+extern "C-unwind" fn user_did_stop(this: *mut AnyObject, _cmd: Sel, _stream: *mut AnyObject) {
+    note_stop(this, StopSignal::SckUserDidStop, "userDidStopStream");
+}
+
+fn note_stop(this: *mut AnyObject, signal: StopSignal, detail: &str) {
+    let Some(this) = NonNull::new(this) else {
+        return;
+    };
+    // SAFETY: SCK holds the delegate for the call, so its `dealloc` cannot run underneath
+    let Some(slot) = stop_slot(unsafe { this.as_ref() }) else {
+        return;
+    };
+    let raw = slot.load(Ordering::Acquire);
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: set from `Arc::into_raw` at start, released only in `dealloc`
+    let st = unsafe { &*(raw as *const StopState) };
+    if st.asked.load(Ordering::Acquire) || st.stopped.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tprintln!(
+        "[sck] ScreenCaptureKit stopped the capture of display {} unasked ({detail})",
+        st.display_id
+    );
+    capture_stop::post(CaptureStop {
+        source: StopSource::Display(st.display_id),
+        signal,
+        backend: "ScreenCaptureKit",
+    });
+}
+
+/// Releases the delegate's `StopState`, then lets NSObject finish.
+unsafe extern "C-unwind" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    // SAFETY: called once, by the runtime, on a live instance of our class
+    unsafe {
+        if let Some(slot) = stop_slot(&*this) {
+            let p = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !p.is_null() {
+                drop(Arc::from_raw(p as *const StopState));
+            }
+        }
+        let _: () = msg_send![super(&*this, class_nsobject()), dealloc];
+    }
+}
+
+/// An `NSError`'s domain, code and a line for the log. A nil error (SCK has sent one with no
+/// user action) has no domain.
+pub(crate) fn nserror_parts(error: *mut AnyObject) -> (Option<String>, i64, String) {
+    if error.is_null() {
+        return (None, 0, "no error object".to_string());
+    }
+    // SAFETY: a valid NSError for the call
+    let domain: *mut NSString = unsafe { msg_send![&*error, domain] };
+    let code: isize = unsafe { msg_send![&*error, code] };
+    let domain = (!domain.is_null()).then(|| unsafe { &*domain }.to_string());
+    let detail = format!(
+        "{} {code}: {}",
+        domain.as_deref().unwrap_or("(no domain)"),
+        nserror_description(error)
+    );
+    (domain, code as i64, detail)
 }
 
 /// Resolve the `SCDisplay` whose `displayID == display_id`, bridging the async

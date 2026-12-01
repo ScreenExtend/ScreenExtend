@@ -526,6 +526,9 @@ pub struct Encoder {
     rate_tier: Option<RateTier>,
     /// The `AverageBitRate` a constant-quality bitrate tier set (`None` otherwise).
     rate_bps: Option<u32>,
+    /// On those tiers, the slider's rate and the tier's top ([`constant_quality_bitrate`] at
+    /// QP 1), which "highest quality" runs at.
+    quality_rates: Option<(u32, u32)>,
     /// What the tier was chosen from.
     caps: Capabilities,
     /// Complete frames after every submit (the per-family extras table can ask for it).
@@ -759,6 +762,7 @@ impl Encoder {
             qp_mode: cfg.qp.is_some(),
             rate_tier: None,
             rate_bps: None,
+            quality_rates: None,
             caps: Capabilities::default(),
             flush_each_frame: false,
             identity: EncoderIdentity::default(),
@@ -867,6 +871,7 @@ impl Encoder {
             qp_mode: cfg.qp.is_some() || recipe.pins_rate(),
             rate_tier: None,
             rate_bps: None,
+            quality_rates: None,
             caps: Capabilities::default(),
             flush_each_frame: false,
             identity: EncoderIdentity::default(),
@@ -1180,7 +1185,15 @@ impl Encoder {
             }
             RateTier::ClampCeiling => {}
             RateTier::LowLatencyBitrate | RateTier::StandardBitrate => {
-                let target = constant_quality_bitrate(cfg.width, cfg.height, cfg.fps, q);
+                let slider = constant_quality_bitrate(cfg.width, cfg.height, cfg.fps, q);
+                let top = constant_quality_bitrate(cfg.width, cfg.height, cfg.fps, 1);
+                self.quality_rates = Some((slider, top));
+                // "highest quality": these tiers have no QP to pin, so they run at their top
+                let target = if crate::streamer::config::link_governor_disabled() {
+                    top
+                } else {
+                    slider
+                };
                 let n = CFNumber::new_i32(target as i32);
                 report.note(
                     "AverageBitRate",
@@ -1571,6 +1584,35 @@ impl Encoder {
         Ok(BitrateApplied::Applied)
     }
 
+    /// "Highest quality" on a constant-quality bitrate tier: the tier's top rate instead of the
+    /// slider's, live (the adaptive tiers retarget `AverageBitRate` the same way all the time).
+    /// Nothing on the per-frame-QP and clamp tiers, which have no rate to raise.
+    pub fn set_highest_quality(&mut self, on: bool) {
+        let Some((slider, top)) = self.quality_rates else {
+            return;
+        };
+        let bps = if on { top } else { slider };
+        if self.rate_bps == Some(bps) {
+            return;
+        }
+        let n = CFNumber::new_i32(bps as i32);
+        set_cftype(
+            self.vt_session(),
+            unsafe { kVTCompressionPropertyKey_AverageBitRate },
+            &n,
+        );
+        self.rate_bps = Some(bps);
+        tprintln!(
+            "[vt] constant quality now runs at {:.1} Mbps ({})",
+            bps as f64 / 1e6,
+            if on {
+                "highest quality"
+            } else {
+                "the quality slider"
+            }
+        );
+    }
+
     pub fn low_latency(&self) -> bool {
         self.low_latency
     }
@@ -1858,13 +1900,22 @@ pub fn low_latency_confirmed(
 /// `AverageBitRate` standing in for constant quality `q` on an encoder with no QP control.
 ///
 /// `base = clamp(w*h*fps / 10, 6 Mbps, 30 Mbps)` (the adaptive default, `live_encoder_config`),
-/// then `base * 1.6 * 2^((15 - q) / 6)` (6 QP steps double the bits), clamped to 2..62.5 Mbps.
-/// The constants are a first fit: on `h264.gva` (2012 Intel, 10.15.8) 20 Mbps gave 47.6 dB luma
-/// PSNR on the synthetic stress clip, the picture quality the M1 reaches at QP 15. 1080p60 at
-/// q = 15 lands at 19.9 Mbps here.
+/// then `base * 1.6 * 2^((15 - q) / 6)` at and under q = 15 (6 QP steps double the bits), and
+/// `base * 1.6 * 2^((15 - q) / 12)` above it, clamped to 2..62.5 Mbps. The constants under 15
+/// are a first fit: on `h264.gva` (2012 Intel, 10.15.8) 20 Mbps gave 47.6 dB luma PSNR on the
+/// synthetic stress clip, the picture quality the M1 reaches at QP 15; 1080p60 at q = 15 lands at
+/// 19.9 Mbps.
+///
+/// Above 15 the rate halves every 12 steps, not 6. Six steps halve what a constant QP spends on
+/// average, but this is a rate controller's budget, which has to cover the worst moment: at
+/// q = 25 the old curve gave 6.3 Mbps at 1080p60 (13 KB a frame), and every big change on the
+/// screen went blocky for the second or two the controller took to catch up. Still content costs
+/// the same either way: the encoder does not pad up to the budget.
 pub fn constant_quality_bitrate(width: u32, height: u32, fps: u32, q: u8) -> u32 {
     let base = ((width as u64 * height as u64 * fps as u64) / 10).clamp(6_000_000, 30_000_000);
-    let scale = 1.6 * 2f64.powf((15.0 - q.clamp(1, 51) as f64) / 6.0);
+    let steps = 15.0 - q.clamp(1, 51) as f64;
+    let per_halving = if steps >= 0.0 { 6.0 } else { 12.0 };
+    let scale = 1.6 * 2f64.powf(steps / per_halving);
     (base as f64 * scale).clamp(2_000_000.0, 62_500_000.0) as u32
 }
 
@@ -3379,15 +3430,19 @@ mod tests {
         // 1080p60: base 12.44 Mbps, x1.6 at q = 15
         assert_eq!(constant_quality_bitrate(1920, 1080, 60, 15), 19_906_560);
         // six QP steps halve / double it
+        // above 15 it halves every 12 steps: a budget for the worst moment, not an average
         let b21 = constant_quality_bitrate(1920, 1080, 60, 21);
-        assert!((b21 as i64 - 9_953_280).abs() <= 1, "{b21}");
+        assert!((b21 as i64 - 14_076_063).abs() <= 1, "{b21}");
+        let b25 = constant_quality_bitrate(1920, 1080, 60, 25);
+        assert!(b25 > 11_000_000 && b25 < 11_300_000, "{b25}");
         let b9 = constant_quality_bitrate(1920, 1080, 60, 9);
         assert!((b9 as i64 - 39_813_120).abs() <= 1, "{b9}");
         // the base clamps (6 .. 30 Mbps) and the output clamps (2 .. 62.5 Mbps)
         assert_eq!(constant_quality_bitrate(640, 360, 30, 15), 9_600_000);
         assert_eq!(constant_quality_bitrate(3840, 2160, 120, 15), 48_000_000);
         assert_eq!(constant_quality_bitrate(3840, 2160, 120, 1), 62_500_000);
-        assert_eq!(constant_quality_bitrate(1920, 1080, 60, 51), 2_000_000);
+        assert_eq!(constant_quality_bitrate(1920, 1080, 60, 51), 2_488_320);
+        assert_eq!(constant_quality_bitrate(640, 360, 30, 51), 2_000_000);
         // q is clamped to 1..=51 like BaseFrameQP
         assert_eq!(
             constant_quality_bitrate(1920, 1080, 60, 0),

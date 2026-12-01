@@ -47,6 +47,7 @@ import { ThemeProvider } from "@/components/theme-provider";
 import { PermissionLapseDialog } from "@/components/permission-lapse-dialog";
 import { commands, events } from "@/lib/bindings";
 import { buildQrValues } from "@/lib/utils";
+import { removeDevice } from "@/lib/remove-device";
 import { toast } from "@/components/ui/use-toast";
 import { ToastAction } from "@/components/ui/toast";
 import { t, useTranslation } from "@/i18n";
@@ -405,6 +406,30 @@ function GlobalState({ children }: { children: ReactNode }) {
         void notifyIfUnfocused(
           t("notifications.deviceRemove.title"),
           t("notifications.deviceRemove.body", { name }),
+        );
+      }));
+      unlisteners.push(await events.deviceStoppedFromSystem.listen(event => {
+        // the host has ended the sessions and dropped its own state; the saved rows are ours
+        const { token, ip, name } = event.payload;
+        const rows = devicesRef.current.filter(d => d.token === token);
+        const label = name || rows[0]?.name || ip;
+        void removeDevice(token, ip, rows).then(
+          () => toast({
+            title: t("toasts.device.stoppedFromSystemTitle"),
+            description: t("toasts.device.stoppedFromSystemDescription", { name: label }),
+          }),
+          (e: unknown) => {
+            console.error("removing the device stopped from the menu bar failed", e);
+            toast({
+              variant: "destructive",
+              title: t("toasts.device.removeFailedTitle"),
+              description: t("toasts.device.removeFailedDescription"),
+            });
+          },
+        );
+        void notifyIfUnfocused(
+          t("notifications.deviceStoppedFromSystem.title"),
+          t("notifications.deviceStoppedFromSystem.body", { name: label }),
         );
       }));
       unlisteners.push(await events.hostedNetworkNoPassword.listen(() => {

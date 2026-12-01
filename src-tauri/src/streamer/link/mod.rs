@@ -20,8 +20,8 @@ pub(crate) mod tune {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn on(name: &'static str) -> bool {
+        // the "highest quality" switch is followed live by the running governor (`QpControl`)
         crate::macos_utils::streamer::tune::enabled(name)
-            && !(name == "link_governor" && crate::streamer::config::link_governor_disabled())
     }
 
     #[cfg(target_os = "macos")]

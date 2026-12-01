@@ -18,6 +18,8 @@ pub struct LeaveSignal {
 pub enum ByeReason {
     Kicked,
     HostExit,
+    /// The device was removed: its settings and approval are gone and it must join afresh.
+    Removed,
 }
 
 impl ByeReason {
@@ -25,6 +27,7 @@ impl ByeReason {
         match self {
             ByeReason::Kicked => crate::streamer::input::protocol::bye::KICKED,
             ByeReason::HostExit => crate::streamer::input::protocol::bye::HOST_EXIT,
+            ByeReason::Removed => crate::streamer::input::protocol::bye::REMOVED,
         }
     }
 }
@@ -668,6 +671,15 @@ pub fn mark_session_connected(sessions: &SharedSessions, join: &str) {
     }
 }
 
+/// Whether any attempt on this join ever reached its client. A renegotiation of a watched join
+/// inherits it: the flag is the join's, not the attempt's.
+pub fn session_ever_connected(sessions: &SharedSessions, join: &str) -> bool {
+    sessions
+        .lock_recover()
+        .get(join)
+        .is_some_and(|s| s.ever_connected)
+}
+
 /// The join a page load opened and never received, as `(join, device_token)`.
 ///
 /// The lost-answer case: the host answered, the page never saw the answer, gave up after its
@@ -1062,6 +1074,52 @@ pub fn kick_device(sessions: &SharedSessions, token: &str, reason: ByeReason) ->
     joins.len()
 }
 
+/// Tokens removed in this run, so a page that never heard its bye cannot rejoin on the join it
+/// still holds. One host per process, so process-wide; a removed token gets no settings back,
+/// and the set only grows by one per removal.
+static REMOVED_DEVICES: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Whether this token was removed by the host and has not joined afresh since.
+pub fn is_device_removed(token: &str) -> bool {
+    !token.is_empty()
+        && REMOVED_DEVICES
+            .lock_recover()
+            .as_ref()
+            .is_some_and(|s| s.contains(token))
+}
+
+/// A fresh join with the code clears the mark.
+pub fn clear_device_removed(token: &str) {
+    if let Some(s) = REMOVED_DEVICES.lock_recover().as_mut() {
+        s.remove(token);
+    }
+}
+
+/// What removing a device means, wherever it is asked for (the dashboard's remove button, a
+/// stop from the macOS menu bar): its settings, its speaker choice and its auto-join approval
+/// go, its pages are told they were removed, and a page that missed that has to enter the code
+/// again. Returns how many live sessions it ended.
+pub fn remove_device(
+    overrides: &SharedDeviceOverrides,
+    audio_sinks: &SharedAudioSinks,
+    approved: &SharedApprovedDevices,
+    sessions: &SharedSessions,
+    token: &str,
+) -> usize {
+    if token.is_empty() {
+        return 0;
+    }
+    overrides.lock_recover().remove(token);
+    audio_sinks.lock_recover().remove(token);
+    // without this the next offer from a page still holding the token is waved straight in
+    approved.lock_recover().remove(token);
+    REMOVED_DEVICES
+        .lock_recover()
+        .get_or_insert_with(Default::default)
+        .insert(token.to_string());
+    kick_device(sessions, token, ByeReason::Removed)
+}
+
 pub fn set_active_capture(sessions: &SharedSessions, join: &str, seq: u64, stop: CaptureStopper) {
     sessions
         .lock_recover()
@@ -1096,6 +1154,15 @@ pub fn next_session_seq(sessions: &SharedSessions, join: &str) -> u64 {
     let entry = map.entry(join.to_string()).or_default();
     entry.session_seq += 1;
     entry.session_seq
+}
+
+/// The attempt that owns this join now (0 when there is none), for a later
+/// `bump_reconfig_epoch_if_current` that must not reach a session that ended in between.
+pub fn current_session_seq(sessions: &SharedSessions, join: &str) -> u64 {
+    sessions
+        .lock_recover()
+        .get(join)
+        .map_or(0, |s| s.session_seq)
 }
 
 pub fn is_current_session(sessions: &SharedSessions, join: &str, seq: u64) -> bool {
@@ -1854,6 +1921,55 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_ne!(a, b, "two mints must not collide");
+    }
+
+    #[test]
+    fn removing_a_device_takes_its_approval_and_marks_it() {
+        let overrides: SharedDeviceOverrides = Arc::new(Mutex::new(HashMap::new()));
+        let sinks: SharedAudioSinks = Arc::new(Mutex::new(HashMap::new()));
+        let approved = new_shared_approved_devices();
+        let sessions: SharedSessions = Arc::new(Mutex::new(HashMap::new()));
+        let token = mint_device_token();
+        let other = mint_device_token();
+        overrides
+            .lock_recover()
+            .insert(token.clone(), DeviceOverride::join_defaults());
+        sinks.lock_recover().insert(token.clone(), "spk".into());
+        approved.lock_recover().insert(token.clone());
+        approved.lock_recover().insert(other.clone());
+        for join in ["a", "b"] {
+            sessions.lock_recover().insert(
+                join.into(),
+                DeviceSessionState {
+                    device_token: token.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        assert!(!is_device_removed(&token));
+        assert_eq!(
+            remove_device(&overrides, &sinks, &approved, &sessions, &token),
+            2
+        );
+        assert!(!is_known_device(&overrides, &token));
+        assert!(sinks.lock_recover().is_empty());
+        assert!(
+            !is_device_approved(&approved, &token),
+            "a removed device must not auto-join"
+        );
+        assert!(is_device_approved(&approved, &other), "only that device");
+        assert!(is_device_removed(&token));
+        assert!(!is_device_removed(&other));
+        assert!(sessions.lock_recover().values().all(|s| s.kick_epoch == 1));
+
+        clear_device_removed(&token);
+        assert!(!is_device_removed(&token));
+        assert_eq!(
+            remove_device(&overrides, &sinks, &approved, &sessions, ""),
+            0
+        );
+        assert!(!is_device_removed(""));
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod audio;
 pub mod compatibility;
 pub mod device_reporter;
 pub mod display_layout;
+pub mod dock_icon;
 pub mod elevate;
 pub mod hosted_dhcp;
 pub mod hosted_network;
@@ -204,7 +205,305 @@ pub async fn setup(app_handle: tauri::AppHandle) -> bool {
 
     app_handle.manage(state);
     start_session_watchdog(app_handle.clone());
+    start_capture_stop_handler(app_handle.clone());
     true
+}
+
+/// Acts on the screen streams the OS stopped unasked (`streamer::capture_stop`), whichever
+/// backend saw it.
+///
+/// Each display has its own `StopPolicy`. A stop from the system's own controls (the menu-bar
+/// screen-recording item) is the person at the Mac saying "stop sharing" to that device, so it
+/// is handled exactly like the dashboard's remove button: that device's settings and approval
+/// go, its pages are told they were removed, the saved row is dropped (by the desktop UI, or
+/// here under `serve`), and when no other session wants system audio the shared audio capture
+/// stops in the same handling, so its indicator goes too. Other devices keep streaming. A
+/// revocation ends the device's sessions and reopens the permission gate, as the TCC watchdog
+/// does. A stop nobody explained restarts that stream once, through the same renegotiation a
+/// stream refresh uses; the policy escalates if the restart does not hold. Every stream reports
+/// on its own, so this is idempotent per join.
+fn start_capture_stop_handler(app_handle: tauri::AppHandle) {
+    use crate::streamer::capture_stop::{self, StopContext, StopDecision, StopPolicy, StopSource};
+    let _ = std::thread::Builder::new()
+        .name("se-capture-stop".into())
+        .spawn(move || {
+            let epoch = Instant::now();
+            let mut policies: HashMap<u32, StopPolicy> = HashMap::new();
+            let mut handled: std::collections::HashSet<String> = Default::default();
+            while let Some(stop) = capture_stop::recv() {
+                let Some(state) = app_handle.try_state::<AppState>() else {
+                    continue;
+                };
+                // joins that have gone since are forgotten, so the set stays the size of the map
+                {
+                    let live = state.sessions.lock_recover();
+                    handled.retain(|j| live.contains_key(j));
+                }
+                let display = match stop.source {
+                    StopSource::Display(display) => display,
+                    StopSource::SharedAudio => {
+                        note_shared_audio_stop(&state);
+                        continue;
+                    }
+                };
+                let hits = joins_on_display(&state.sessions, display);
+                if hits.is_empty() {
+                    // a stream no session owns any more (its teardown overtook the callback)
+                    policies.remove(&display);
+                    continue;
+                }
+                let ctx = StopContext {
+                    display_present: streamer::display::active_displays().contains(&display),
+                    permission_denied: permissions::screen_recording_live() == Some(false),
+                };
+                let now_ms = epoch.elapsed().as_millis() as u64;
+                let decision =
+                    policies
+                        .entry(display)
+                        .or_default()
+                        .on_stop(stop.signal, ctx, now_ms);
+                tprintln!(
+                    "[capture] {} stopped display {display} unasked ({:?}): {decision:?}",
+                    stop.backend,
+                    stop.signal
+                );
+                match decision {
+                    StopDecision::Transient => continue,
+                    StopDecision::Restart => {
+                        let joins = hits
+                            .iter()
+                            .map(|(j, _, _)| {
+                                (j.clone(), session::current_session_seq(&state.sessions, j))
+                            })
+                            .collect();
+                        restart_capture_once(&app_handle, joins);
+                        continue;
+                    }
+                    StopDecision::EndSessions => {
+                        // nobody said the person did it: the sessions end, the device stays
+                        for (join, token, _) in &hits {
+                            if handled.insert(join.clone()) {
+                                session::kick_join(
+                                    &state.sessions,
+                                    join,
+                                    session::ByeReason::Kicked,
+                                );
+                                teprintln!(
+                                    "[capture] join {join} (device {token}): the capture of \
+                                     display {display} stopped again right after its restart; \
+                                     session ended, the device keeps its settings"
+                                );
+                            }
+                        }
+                        policies.remove(&display);
+                        continue;
+                    }
+                    StopDecision::UserStopped | StopDecision::Revoked => {}
+                }
+                let mut tokens: Vec<(String, String)> = Vec::new();
+                for (join, token, ip) in hits {
+                    if handled.contains(&join) || token.is_empty() {
+                        continue;
+                    }
+                    if !tokens.iter().any(|(t, _)| *t == token) {
+                        tokens.push((token, ip));
+                    }
+                }
+                for (token, ip) in tokens {
+                    let joins = session::joins_for_token(&state.sessions, &token);
+                    handled.extend(joins.iter().cloned());
+                    if decision == StopDecision::Revoked {
+                        end_device_revoked(&app_handle, &state, &token);
+                    } else {
+                        end_device_stopped_by_user(&app_handle, &state, &token, &ip, &joins);
+                    }
+                }
+                policies.remove(&display);
+            }
+        });
+}
+
+/// The shared system-audio stream was stopped unasked, the menu-bar Stop included. It is tied to
+/// no device, so no session ends: its worker has already started it again, and this only says
+/// for how many sessions, or releases it when none wants audio.
+fn note_shared_audio_stop(state: &AppState) {
+    use crate::streamer::capture_stop::{audio_after_stop, AudioAfterStop};
+    let wanting = {
+        let sessions = state.sessions.lock_recover();
+        let overrides = state.device_overrides.lock_recover();
+        sessions
+            .values()
+            // a renegotiation in flight has no display for a moment and still wants audio
+            .filter(|s| !s.device_token.is_empty())
+            .filter(|s| !session::is_device_removed(&s.device_token))
+            .filter(|s| {
+                overrides
+                    .get(&s.device_token)
+                    .map(|o| o.audio_enabled)
+                    .unwrap_or(session::DEFAULT_AUDIO_ENABLED)
+            })
+            .count()
+    };
+    match audio_after_stop(wanting) {
+        AudioAfterStop::Restart { sessions } => tprintln!(
+            "audio capture was stopped from the system; restarting it for {sessions} session(s)"
+        ),
+        AudioAfterStop::StayStopped => {
+            if state.audio_hub.stop_now() {
+                tprintln!(
+                    "audio capture was stopped from the system; no session wants audio, so it \
+                     stays stopped"
+                );
+            }
+        }
+    }
+}
+
+/// Stop every capture this device's sessions hold, here and now: each is its own entry in the
+/// menu-bar sharing item, and waiting for the sessions' teardown would leave them listed.
+fn stop_device_captures_now(state: &AppState, joins: &[String]) {
+    for join in joins {
+        if let Some(stop) = session::take_active_capture(&state.sessions, join) {
+            stop();
+        }
+    }
+}
+
+/// The one automatic restart: the same renegotiation a stream refresh asks for, after the
+/// system has had a moment. The new stream's own stop, if it comes, goes back to the policy.
+fn restart_capture_once(app_handle: &tauri::AppHandle, joins: Vec<(String, u64)>) {
+    let app_handle = app_handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("se-capture-restart".into())
+        .spawn(move || {
+            std::thread::sleep(crate::streamer::capture_stop::RESTART_DELAY);
+            let Some(state) = app_handle.try_state::<AppState>() else {
+                return;
+            };
+            for (join, seq) in joins {
+                // one check and one write under one lock: a session that ended meanwhile is
+                // left ended, not brought back by the bump
+                if !session::bump_reconfig_epoch_if_current(&state.sessions, &join, seq) {
+                    continue;
+                }
+                tprintln!(
+                    "[capture] restarting the capture of join {join} once; stopped again within \
+                     {} s, it is taken as stopped from the system's controls",
+                    crate::streamer::capture_stop::ESCALATE_WINDOW.as_secs()
+                );
+            }
+        });
+}
+
+/// `(join, token, ip)` of every session whose display has this CoreGraphics id.
+fn joins_on_display(sessions: &SharedSessions, display: u32) -> Vec<(String, String, String)> {
+    sessions
+        .lock_recover()
+        .iter()
+        .filter(|(_, s)| {
+            s.live_display.as_ref().is_some_and(|d| {
+                d.display_id == display || d.device_name.trim().parse::<u32>().ok() == Some(display)
+            })
+        })
+        .map(|(join, s)| (join.clone(), s.device_token.clone(), s.ip.clone()))
+        .collect()
+}
+
+fn end_device_stopped_by_user(
+    app_handle: &tauri::AppHandle,
+    state: &AppState,
+    token: &str,
+    ip: &str,
+    joins: &[String],
+) {
+    let name = joins
+        .iter()
+        .find_map(|j| {
+            state
+                .sessions
+                .lock_recover()
+                .get(j)
+                .map(|s| s.device_name.clone())
+        })
+        .unwrap_or_default();
+    stop_device_captures_now(state, joins);
+    session::remove_device(
+        &state.device_overrides,
+        &state.audio_sinks,
+        &state.approved_devices,
+        &state.sessions,
+        token,
+    );
+    for join in joins {
+        tprintln!(
+            "[capture] join {join} (device {token}) stopped from the macOS menu bar; session \
+             ended and device removed"
+        );
+    }
+    stop_audio_unless_wanted(state, token);
+    // the saved row: the desktop UI owns config.json while it is open, and writing it from here
+    // would be overwritten by its next save. Headless, nobody else will
+    if app_handle.get_webview_window("main").is_none() {
+        crate::cli::forget_saved_device(app_handle, token);
+        return;
+    }
+    use tauri_specta::Event as _;
+    if let Err(e) = (crate::DeviceStoppedFromSystem {
+        token: token.to_string(),
+        ip: ip.to_string(),
+        name,
+        sessions_ended: joins.len() as u32,
+    })
+    .emit(app_handle)
+    {
+        teprintln!("[capture] could not emit DeviceStoppedFromSystem: {e}");
+    }
+}
+
+/// The shared audio capture rides the same indicator as the screen streams: with the device
+/// that was stopped gone and no other session wanting audio, stop it now rather than when the
+/// removed sessions' forwarders get round to unsubscribing.
+fn stop_audio_unless_wanted(state: &AppState, removed: &str) {
+    let remaining: Vec<(String, bool)> = {
+        let sessions = state.sessions.lock_recover();
+        let overrides = state.device_overrides.lock_recover();
+        sessions
+            .values()
+            .filter(|s| !s.device_token.is_empty())
+            .map(|s| {
+                let audio = overrides
+                    .get(&s.device_token)
+                    .map(|o| o.audio_enabled)
+                    .unwrap_or(session::DEFAULT_AUDIO_ENABLED);
+                (s.device_token.clone(), audio)
+            })
+            .collect()
+    };
+    let wanted = crate::streamer::capture_stop::audio_still_needed(
+        removed,
+        remaining.iter().map(|(t, a)| (t.as_str(), *a)),
+    );
+    if !wanted && state.audio_hub.stop_now() {
+        tprintln!("[capture] no other session wants system audio; its capture is stopped too");
+    }
+}
+
+fn end_device_revoked(app_handle: &tauri::AppHandle, state: &AppState, token: &str) {
+    let ended = session::kick_device(&state.sessions, token, session::ByeReason::Kicked);
+    teprintln!(
+        "[tcc] ScreenCaptureKit reports Screen Recording withdrawn; {ended} session(s) of device \
+         {token} ended. Approve ScreenExtend under System Settings -> Privacy & Security -> \
+         Screen Recording, then reconnect."
+    );
+    use tauri_specta::Event as _;
+    if let Err(e) = (crate::ScreenRecordingRevoked {
+        key: permissions::KEY_SCREEN_RECORDING.to_string(),
+        sessions_ended: ended as u32,
+    })
+    .emit(app_handle)
+    {
+        teprintln!("[tcc] could not emit ScreenRecordingRevoked: {e}");
+    }
 }
 
 /// How often the watchdog wakes. Cheap enough to be frequent: the AirPlay latch is an
@@ -752,9 +1051,13 @@ pub fn remove_device_override(state: State<'_, AppState>, device: String) {
     let Some(token) = resolve_device(&state, &device) else {
         return;
     };
-    state.device_overrides.lock().unwrap().remove(&token);
-    state.audio_sinks.lock().unwrap().remove(&token);
-    let ended = session::kick_device(&state.sessions, &token, session::ByeReason::Kicked);
+    let ended = session::remove_device(
+        &state.device_overrides,
+        &state.audio_sinks,
+        &state.approved_devices,
+        &state.sessions,
+        &token,
+    );
     tprintln!("device {token} removed; {ended} live session(s) ended");
 }
 

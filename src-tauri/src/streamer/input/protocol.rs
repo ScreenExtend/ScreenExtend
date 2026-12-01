@@ -48,6 +48,9 @@ pub mod keyframe_reason {
 pub mod bye {
     pub const KICKED: u8 = 0x01;
     pub const HOST_EXIT: u8 = 0x02;
+    /// Removed by the host (the dashboard's remove, or a stop from the macOS menu bar). A page
+    /// older than this reads any code but `HOST_EXIT` as a kick, which is the same ending.
+    pub const REMOVED: u8 = 0x03;
 }
 
 pub const SRC_MOUSE: u8 = 0x00;
@@ -1524,6 +1527,7 @@ mod tests {
     fn bye_carries_its_reason() {
         assert_eq!(build_bye(bye::KICKED), [op::BYE, bye::KICKED]);
         assert_eq!(build_bye(bye::HOST_EXIT), [op::BYE, bye::HOST_EXIT]);
+        assert_eq!(build_bye(bye::REMOVED), [op::BYE, bye::REMOVED]);
         assert!(parse(&build_bye(bye::HOST_EXIT)).is_err());
     }
 
