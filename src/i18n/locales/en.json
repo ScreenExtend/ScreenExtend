@@ -950,14 +950,10 @@
       }
     },
     "publicSessions": {
-      "enabled": "Public sessions enabled",
-      "disabled": "Public sessions disabled",
       "description": "Let devices join over the internet with the \"Anywhere (Internet)\" link."
     },
     "autostart": {
-      "enabled": "Start on login enabled",
-      "disabled": "Start on login disabled",
-      "description": ""
+      "description": "Start ScreenExtend automatically when you log in to this computer."
     },
     "hostedNetwork": {
       "description": "Host a Wi-Fi network for devices to join.",
@@ -982,14 +978,10 @@
       "description": "The TCP ports devices connect to on your local network. Change these if another app uses 8080 or 8443. Connected devices must rejoin with the new link."
     },
     "streamQuality": {
-      "description": "ScreenExtend lowers picture quality on a slow network.",
-      "alwaysHighest": "Always use the highest quality and frame rate",
-      "alwaysHighestDescription": "Applies to running streams immediately."
+      "description": "Always use the highest quality and frame rate, even on a slow network. Applies to running streams immediately."
     },
     "videoEncoding": {
-      "description": "Video is encoded by your GPU (NVIDIA, Intel, or AMD).",
-      "disableGpu": "Disable GPU video encoding",
-      "disableGpuDescription": "Not recommended. Use only if GPU encoding does not work. Changing it reconnects active devices."
+      "description": "Encode video on the CPU instead of the GPU. Not recommended: use it only if GPU encoding does not work. Changing it reconnects active devices."
     },
     "configFile": {
       "description": "Edit config.json directly. Hover a key for help or press Ctrl+Space for suggestions. Only valid changes are saved."

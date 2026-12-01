@@ -1040,24 +1040,20 @@ export default function Settings() {
         </div>
         <div className="mb-4">
           <Card>
-            <CardHeader>
+            <CardHeader className="pb-2">
               <CardTitle className="flex flex-row items-center">
                 Public Internet Sessions
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="flex items-center space-x-4 p-3 px-0">
+              <div className="flex items-center space-x-4">
                 <div className="flex-1 space-y-1">
-                  <p className="text-sm font-medium leading-none">
-                    {publicSessionsEnabled ? t("settings.publicSessions.enabled") : t("settings.publicSessions.disabled")}
-                  </p>
-                  <p className="text-sm text-muted-foreground">
-                    {t("settings.publicSessions.description")}
-                  </p>
+                  <p className="text-sm text-muted-foreground">{t("settings.publicSessions.description")}</p>
                 </div>
                 <Switch
                   checked={publicSessionsEnabled}
                   onCheckedChange={(checked) => void togglePublicSessions(checked)}
+                  aria-label="Public Internet Sessions"
                 />
               </div>
             </CardContent>
@@ -1065,24 +1061,20 @@ export default function Settings() {
         </div>
         <div className="mb-4">
           <Card>
-            <CardHeader>
+            <CardHeader className="pb-2">
               <CardTitle className="flex flex-row items-center">
                 Launch at Startup
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="flex items-center space-x-4 p-3 px-0">
+              <div className="flex items-center space-x-4">
                 <div className="flex-1 space-y-1">
-                  <p className="text-sm font-medium leading-none">
-                    {autostartEnabled ? t("settings.autostart.enabled") : t("settings.autostart.disabled")}
-                  </p>
-                  <p className="text-sm text-muted-foreground">
-                    {t("settings.autostart.description")}
-                  </p>
+                  <p className="text-sm text-muted-foreground">{t("settings.autostart.description")}</p>
                 </div>
                 <Switch
                   checked={autostartEnabled}
                   onCheckedChange={(checked) => void toggleAutostart(checked)}
+                  aria-label="Launch at Startup"
                 />
               </div>
             </CardContent>
@@ -1677,27 +1669,20 @@ export default function Settings() {
               </div>
               <div className="mb-4">
                 <Card>
-                  <CardHeader>
-                    <div>
-                      <CardTitle>Stream Quality</CardTitle>
-                      <p className="text-sm text-muted-foreground mt-1">
-                        {t("settings.streamQuality.description")}
-                      </p>
-                    </div>
+                  <CardHeader className="pb-2">
+                    <CardTitle className="flex flex-row items-center">
+                      Stream Quality
+                    </CardTitle>
                   </CardHeader>
                   <CardContent>
-                    <div className="flex items-center space-x-4 p-3 px-0">
+                    <div className="flex items-center space-x-4">
                       <div className="flex-1 space-y-1">
-                        <p className="text-sm font-medium leading-none">
-                          {t("settings.streamQuality.alwaysHighest")}
-                        </p>
-                        <p className="text-sm text-muted-foreground">
-                          {t("settings.streamQuality.alwaysHighestDescription")}
-                        </p>
+                        <p className="text-sm text-muted-foreground">{t("settings.streamQuality.description")}</p>
                       </div>
                       <Switch
                         checked={disableLinkGovernor}
                         onCheckedChange={(checked) => void toggleLinkGovernor(checked)}
+                        aria-label="Stream Quality"
                       />
                     </div>
                   </CardContent>
@@ -1706,27 +1691,20 @@ export default function Settings() {
               {IS_WINDOWS && (
                 <div className="mb-4">
                   <Card>
-                    <CardHeader>
-                      <div>
-                        <CardTitle>Video Encoding</CardTitle>
-                        <p className="text-sm text-muted-foreground mt-1">
-                          {t("settings.videoEncoding.description")}
-                        </p>
-                      </div>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="flex flex-row items-center">
+                        Video Encoding
+                      </CardTitle>
                     </CardHeader>
                     <CardContent>
-                      <div className="flex items-center space-x-4 p-3 px-0">
+                      <div className="flex items-center space-x-4">
                         <div className="flex-1 space-y-1">
-                          <p className="text-sm font-medium leading-none">
-                            {t("settings.videoEncoding.disableGpu")}
-                          </p>
-                          <p className="text-sm text-muted-foreground">
-                            {t("settings.videoEncoding.disableGpuDescription")}
-                          </p>
+                          <p className="text-sm text-muted-foreground">{t("settings.videoEncoding.description")}</p>
                         </div>
                         <Switch
                           checked={disableGpuEncode}
                           onCheckedChange={(checked) => void toggleGpuEncode(checked)}
+                          aria-label="Video Encoding"
                         />
                       </div>
                     </CardContent>
