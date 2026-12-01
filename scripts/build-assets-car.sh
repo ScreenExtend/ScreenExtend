@@ -29,7 +29,9 @@ for x in /Applications/Xcode_26.0.1.app /Applications/Xcode_26.0.app; do
     sudo DEVELOPER_DIR="$d" xcodebuild -runFirstLaunch 2>&1 | tail -5 | sed 's/^/  /'
     raw="$(ask)"
   fi
-  v="$(printf '%s' "$raw" | python3 -c 'import plistlib,sys; print(plistlib.load(sys.stdin.buffer)["com.apple.actool.version"]["short-bundle-version"])' 2>/dev/null || true)"
+  # the string after short-bundle-version in actool's plist reply
+  v="$(printf '%s\n' "$raw" | tr -d '\t ' | grep -A1 '<key>short-bundle-version</key>' \
+      | sed -n 's|^<string>\(.*\)</string>$|\1|p' | head -1)"
   echo "$x: actool ${v:-unreadable}"
   [ -n "$raw" ] && [ -z "$v" ] && printf '%s\n' "$raw" | head -20 | sed 's/^/  /'
   case "$v" in 26.0|26.0.*) dev="$d"; break ;; esac
