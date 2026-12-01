@@ -20,6 +20,15 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 
+    <!-- The app icon in Assets.car, compiled by release CI with Xcode 26.0.x from
+         icons/ScreenExtend.icon (the macOS 26 icon) and icons/Assets.xcassets (the transparent
+         bitmaps older macOS reads from it). Without an Assets.car the system uses
+         CFBundleIconFile (icon.icns, written by Tauri); checked on macOS 26.7.1.
+         NSDockTilePlugIn is added by release CI only when the plug-in is built
+         (src-tauri/icons/README.md). -->
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
+
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

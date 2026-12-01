@@ -136,6 +136,103 @@ jobs:
             src-tauri/resources/libopus.dylib
           codesign -dv src-tauri/resources/libopus.dylib 2>&1 | grep -E '^(Authority|TeamIdentifier)='
 
+      # macOS 26 plates any .icns whose edges are transparent in a grey squircle. Two things fix
+      # what the bundle controls (src-tauri/icons/README.md):
+      #
+      # 1. Assets.car with the Icon Composer icon, named by CFBundleIconName (src-tauri/Info.plist).
+      #    It must not change macOS 10.15-15, which keep the transparent icon.icns: only Xcode
+      #    26.0.x honours --enable-icon-stack-fallback-generation=disabled, which keeps actool from
+      #    deriving squircle bitmaps for older systems from the .icon (ignored since 26.1, Apple
+      #    Dev Forums 794485), so the catalog's legacy bitmaps are our own transparent ones from
+      #    icons/Assets.xcassets. Flags as in Chromium's tools/mac/icons/compile_car.py. A
+      #    committed icons/AppIcon.car (built the same way) is used as is. With neither, no
+      #    Assets.car ships: CFBundleIconName then names nothing and every macOS uses icon.icns
+      # 2. the Dock tile plug-in (macos/ScreenExtendDockTile), below
+      - name: compile the macOS app icon (Assets.car)
+        id: iconcar
+        if: matrix.platform == 'macos-latest'
+        run: |
+          car=""
+          if [ -s src-tauri/icons/AppIcon.car ]; then
+            echo "using the committed src-tauri/icons/AppIcon.car"
+            car=src-tauri/icons/AppIcon.car
+          else
+            dev=""
+            for x in /Applications/Xcode_26.0.1.app /Applications/Xcode_26.0.app; do
+              d="$x/Contents/Developer"
+              [ -d "$d" ] || continue
+              v=$(DEVELOPER_DIR="$d" xcrun actool --output-format=xml1 --version 2>/dev/null \
+                  | python3 -c 'import plistlib,sys; print(plistlib.load(sys.stdin.buffer)["com.apple.actool.version"]["short-bundle-version"])' 2>/dev/null || true)
+              echo "$x: actool ${v:-absent}"
+              case "$v" in 26.0|26.0.*) dev="$d"; break ;; esac
+            done
+            if [ -z "$dev" ]; then
+              echo "::warning::no Xcode 26.0.x on this runner and no committed icons/AppIcon.car: shipping icon.icns only, which macOS 26 shows inside the grey squircle (src-tauri/icons/README.md)"
+              exit 0
+            fi
+            tmp="$RUNNER_TEMP/appicon"
+            rm -rf "$tmp" && mkdir -p "$tmp/out"
+            # the icon takes the package's name inside the catalog
+            cp -R src-tauri/icons/ScreenExtend.icon "$tmp/AppIcon.icon"
+            if ! DEVELOPER_DIR="$dev" xcrun actool --output-format=human-readable-text \
+                   --notices --warnings --errors --platform=macosx --target-device=mac \
+                   --lightweight-asset-runtime-mode=enabled \
+                   --enable-icon-stack-fallback-generation=disabled --include-all-app-icons \
+                   --app-icon=AppIcon --minimum-deployment-target=10.15 \
+                   --output-partial-info-plist="$tmp/partial.plist" --compile="$tmp/out" \
+                   src-tauri/icons/Assets.xcassets "$tmp/AppIcon.icon"; then
+              echo "::warning::actool failed: shipping icon.icns only (macOS 26 plates it)"
+              exit 0
+            fi
+            plutil -p "$tmp/partial.plist" || true
+            car="$tmp/out/Assets.car"
+          fi
+          if [ ! -s "$car" ]; then
+            echo "::warning::no Assets.car was produced: shipping icon.icns only (macOS 26 plates it)"
+            exit 0
+          fi
+          xcrun assetutil --info "$car" > "$RUNNER_TEMP/car-info.json"
+          # every legacy bitmap of AppIcon must be one of ours (transparent, as icon.icns); one
+          # actool derived from the .icon would put the squircle on macOS 10.15-15
+          if ! python3 scripts/check-assets-car.py "$RUNNER_TEMP/car-info.json" \
+                 src-tauri/icons/Assets.xcassets/AppIcon.appiconset; then
+            echo "::warning::Assets.car would change the icon on macOS 10.15-15: shipping icon.icns only"
+            exit 0
+          fi
+          # runner-only copy; the overlay goes to tauri build only when the file exists
+          cp "$car" src-tauri/icons/Assets.car
+          printf '{"bundle":{"macOS":{"files":{"Resources/Assets.car":"icons/Assets.car"}}}}\n' \
+            > src-tauri/assets-car.conf.json
+          echo "config_arg=--config src-tauri/assets-car.conf.json" >> "$GITHUB_OUTPUT"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      # the Dock tile plug-in draws the transparent mark on the tile of a quit app kept in the
+      # Dock (macOS 26+; a no-op before). Tauri signs the app without --deep, so the plug-in is
+      # signed here first: Developer ID with the hardened runtime and a timestamp when the
+      # identity is set up (notarization requires it of nested code), ad-hoc otherwise. The
+      # NSDockTilePlugIn key is added to the runner's copy of src-tauri/Info.plist only when the
+      # plug-in is built, so a build without it never names a missing bundle
+      - name: build the Dock tile plug-in
+        id: docktile
+        if: matrix.platform == 'macos-latest'
+        run: |
+          identity="-"
+          if [ "$HAVE_DEVELOPER_ID" = "true" ]; then identity="$APPLE_SIGNING_IDENTITY"; fi
+          out="$RUNNER_TEMP/docktile"
+          if ! bash src-tauri/macos/ScreenExtendDockTile/build.sh "$out" "$identity"; then
+            echo "::warning::the Dock tile plug-in did not build: a quit ScreenExtend kept in the Dock shows the bundle icon on macOS 26"
+            exit 0
+          fi
+          rm -rf src-tauri/target/docktile && mkdir -p src-tauri/target/docktile
+          ditto "$out/ScreenExtendDockTile.docktileplugin" \
+                src-tauri/target/docktile/ScreenExtendDockTile.docktileplugin
+          /usr/libexec/PlistBuddy -c 'Add :NSDockTilePlugIn string ScreenExtendDockTile.docktileplugin' \
+            src-tauri/Info.plist
+          printf '{"bundle":{"macOS":{"files":{"PlugIns/ScreenExtendDockTile.docktileplugin":"target/docktile/ScreenExtendDockTile.docktileplugin"}}}}\n' \
+            > src-tauri/docktile.conf.json
+          echo "config_arg=--config src-tauri/docktile.conf.json" >> "$GITHUB_OUTPUT"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -154,7 +251,7 @@ jobs:
           releaseBody: 'See the assets to download this version and install.'
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.iconcar.outputs.config_arg }} ${{ steps.docktile.outputs.config_arg }}
 
       # the release-profile binary and its installers, on every run: a build-only run has no
       # release to carry them
@@ -190,6 +287,19 @@ jobs:
             fi
           done
           /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' -c 'Print :CFBundleIconName' "$plist"
+          if [ "${{ steps.iconcar.outputs.built }}" = "true" ] && [ ! -s "$app/Contents/Resources/Assets.car" ]; then
+            echo "::error::Assets.car was compiled but is not in the bundle; macOS 26 would plate the icon"
+            exit 1
+          fi
+          if [ "${{ steps.docktile.outputs.built }}" = "true" ]; then
+            plugin="$app/Contents/PlugIns/ScreenExtendDockTile.docktileplugin"
+            /usr/libexec/PlistBuddy -c 'Print :NSDockTilePlugIn' "$plist" || {
+              echo "::error::the Dock tile plug-in was built but NSDockTilePlugIn is not in the bundled Info.plist"; exit 1; }
+            codesign --verify --strict --verbose=2 "$plugin" || {
+              echo "::error::the bundled Dock tile plug-in is missing or its signature is broken"; exit 1; }
+            lipo -archs "$plugin/Contents/MacOS/ScreenExtendDockTile"
+          fi
           if [ ! -f "$app/Contents/Resources/resources/ScreenExtendAudio.pkg" ]; then
             echo "::error::the audio driver package is not in the bundle; the 10.15-12.x \
                   system-audio tier would be unreachable in this release"
@@ -249,6 +359,18 @@ jobs:
           if ! bash scripts/check-macos-developer-id.sh "$app" "$APPLE_TEAM_ID"; then
             echo "::error::the app is not a notarized Developer ID build of team $APPLE_TEAM_ID"
             exit 1
+          fi
+          # nested code the notary service also checks: same team, hardened runtime, timestamp
+          plugin="$app/Contents/PlugIns/ScreenExtendDockTile.docktileplugin"
+          if [ -d "$plugin" ]; then
+            pinfo=$(codesign -dvv "$plugin" 2>&1)
+            grep -q "^TeamIdentifier=$APPLE_TEAM_ID\$" <<<"$pinfo" \
+              && grep -q '^Authority=Developer ID Application:' <<<"$pinfo" \
+              && grep -q '^Timestamp=' <<<"$pinfo" \
+              && grep -q '^CodeDirectory.*flags=.*runtime' <<<"$pinfo" || {
+              echo "$pinfo"
+              echo "::error::the Dock tile plug-in is not Developer ID signed by $APPLE_TEAM_ID with the hardened runtime"
+              exit 1; }
           fi
           tarball=$(find src-tauri/target/universal-apple-darwin/release/bundle/macos \
                          -maxdepth 1 -name '*.app.tar.gz' | head -1)
