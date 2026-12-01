@@ -1,7 +1,7 @@
 {
   "name": "screenextend",
   "private": true,
-  "version": "1.1.2",
+  "version": "1.2.0",
   "type": "module",
   "browserslist": [
     "safari >= 13.1",
