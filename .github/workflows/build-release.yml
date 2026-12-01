@@ -156,48 +156,20 @@ jobs:
           if [ -s src-tauri/icons/AppIcon.car ]; then
             echo "using the committed src-tauri/icons/AppIcon.car"
             car=src-tauri/icons/AppIcon.car
+            xcrun assetutil --info "$car" > "$RUNNER_TEMP/car-info.json"
+            # every legacy bitmap of AppIcon must be one of ours (transparent, as icon.icns); one
+            # actool derived from the .icon would put the squircle on macOS 10.15-15
+            if ! python3 scripts/check-assets-car.py "$RUNNER_TEMP/car-info.json"                    src-tauri/icons/Assets.xcassets/AppIcon.appiconset; then
+              echo "::warning::the committed AppIcon.car would change the icon on macOS 10.15-15: shipping icon.icns only"
+              exit 0
+            fi
           else
-            dev=""
-            for x in /Applications/Xcode_26.0.1.app /Applications/Xcode_26.0.app; do
-              d="$x/Contents/Developer"
-              [ -d "$d" ] || continue
-              v=$(DEVELOPER_DIR="$d" xcrun actool --output-format=xml1 --version 2>/dev/null \
-                  | python3 -c 'import plistlib,sys; print(plistlib.load(sys.stdin.buffer)["com.apple.actool.version"]["short-bundle-version"])' 2>/dev/null || true)
-              echo "$x: actool ${v:-absent}"
-              case "$v" in 26.0|26.0.*) dev="$d"; break ;; esac
-            done
-            if [ -z "$dev" ]; then
-              echo "::warning::no Xcode 26.0.x on this runner and no committed icons/AppIcon.car: shipping icon.icns only, which macOS 26 shows inside the grey squircle (src-tauri/icons/README.md)"
+            # scripts/build-assets-car.sh compiles with Xcode 26.0.x and runs the same check
+            if ! bash scripts/build-assets-car.sh "$RUNNER_TEMP/appicon"; then
+              echo "::warning::no Assets.car that keeps macOS 10.15-15 transparent: shipping icon.icns only, which macOS 26 shows inside the grey squircle (src-tauri/icons/README.md)"
               exit 0
             fi
-            tmp="$RUNNER_TEMP/appicon"
-            rm -rf "$tmp" && mkdir -p "$tmp/out"
-            # the icon takes the package's name inside the catalog
-            cp -R src-tauri/icons/ScreenExtend.icon "$tmp/AppIcon.icon"
-            if ! DEVELOPER_DIR="$dev" xcrun actool --output-format=human-readable-text \
-                   --notices --warnings --errors --platform=macosx --target-device=mac \
-                   --lightweight-asset-runtime-mode=enabled \
-                   --enable-icon-stack-fallback-generation=disabled --include-all-app-icons \
-                   --app-icon=AppIcon --minimum-deployment-target=10.15 \
-                   --output-partial-info-plist="$tmp/partial.plist" --compile="$tmp/out" \
-                   src-tauri/icons/Assets.xcassets "$tmp/AppIcon.icon"; then
-              echo "::warning::actool failed: shipping icon.icns only (macOS 26 plates it)"
-              exit 0
-            fi
-            plutil -p "$tmp/partial.plist" || true
-            car="$tmp/out/Assets.car"
-          fi
-          if [ ! -s "$car" ]; then
-            echo "::warning::no Assets.car was produced: shipping icon.icns only (macOS 26 plates it)"
-            exit 0
-          fi
-          xcrun assetutil --info "$car" > "$RUNNER_TEMP/car-info.json"
-          # every legacy bitmap of AppIcon must be one of ours (transparent, as icon.icns); one
-          # actool derived from the .icon would put the squircle on macOS 10.15-15
-          if ! python3 scripts/check-assets-car.py "$RUNNER_TEMP/car-info.json" \
-                 src-tauri/icons/Assets.xcassets/AppIcon.appiconset; then
-            echo "::warning::Assets.car would change the icon on macOS 10.15-15: shipping icon.icns only"
-            exit 0
+            car="$RUNNER_TEMP/appicon/Assets.car"
           fi
           # runner-only copy; the overlay goes to tauri build only when the file exists
           cp "$car" src-tauri/icons/Assets.car

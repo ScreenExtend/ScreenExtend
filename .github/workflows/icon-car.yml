@@ -1,0 +1,32 @@
+name: macOS app icon (Assets.car)
+
+# Run by hand from the Actions tab. Compiles the macOS 26 icon catalog on both macOS runner
+# images, checks that macOS 10.15-15 keep the transparent icon, and uploads the result. A passing
+# Assets.car can be committed as src-tauri/icons/AppIcon.car, which the release build then uses.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  assets-car:
+    name: Assets.car (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: compile and check
+        run: bash scripts/build-assets-car.sh "$RUNNER_TEMP/car"
+
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-car-${{ matrix.os }}
+          path: ${{ runner.temp }}/car/
+          if-no-files-found: warn
