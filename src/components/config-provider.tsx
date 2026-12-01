@@ -191,10 +191,13 @@ const sameSavedDevice = (d: Device, token: string, ip: string) =>
 export const saveDeviceSettings = async (device: Device) => {
   const existing = await getSavedDevices();
   const prev = existing.find(d => sameSavedDevice(d, device.token, device.ip));
+  // a connected device carries its join id, which is per session and never saved
+  const row: Device & { joinId?: string } = { ...device, name: "", placement: device.placement ?? prev?.placement };
+  delete row.joinId;
   const devices = [
     ...existing.filter(d => !sameSavedDevice(d, device.token, device.ip)),
     // the settings panel knows nothing of the arrangement: keep where the display was placed
-    { ...device, name: "", placement: device.placement ?? prev?.placement },
+    row,
   ];
   await updateConfig({ devices });
 };

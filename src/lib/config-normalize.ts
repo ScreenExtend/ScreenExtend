@@ -258,6 +258,34 @@ function version1(row: Record<string, unknown>): Record<string, unknown> {
 }
 
 /**
+ * `joinId` names one live join and is runtime-only (`ConnectedDevice`), but older builds saved it
+ * into `devices[]` rows. Drop it wherever a stored row still carries it, whatever the version.
+ */
+function stripJoinIds(
+  raw: Record<string, unknown>,
+  config: Config,
+): { config: Config; notes: string[]; writes: Record<string, unknown> } {
+  const notes: string[] = [];
+  const writes: Record<string, unknown> = {};
+  const next: Record<string, unknown> = { ...config };
+  for (const key of ["devices", "knownDevices"] as const) {
+    const rows = raw[key];
+    if (!Array.isArray(rows)) continue;
+    const count = rows.filter(r => r !== null && typeof r === "object" && "joinId" in r).length;
+    if (count === 0) continue;
+    const strip = (row: unknown) => {
+      if (row === null || typeof row !== "object" || !("joinId" in row)) return row;
+      const { joinId: _stale, ...rest } = row as Record<string, unknown>;
+      return rest;
+    };
+    writes[key] = rows.map(strip);
+    next[key] = (config[key] as unknown[]).map(strip);
+    notes.push(`[migrate] ${key}: removed the stale joinId from ${count} saved row${count === 1 ? "" : "s"}`);
+  }
+  return { config: next as unknown as Config, notes, writes };
+}
+
+/**
  * One-time upgrades for a config written by an older build, keyed on the stored `configVersion`
  * (`raw`, not the normalised value, which fills an absent key with the current version).
  *
@@ -270,11 +298,14 @@ function version1(row: Record<string, unknown>): Record<string, unknown> {
  * The write-back touches only the migrated fields of the stored rows, never the defaults the
  * normaliser filled in: an older config is not rewritten wholesale for a key it does not carry.
  */
-export function migrateConfig(raw: Record<string, unknown>, config: Config): MigratedConfig {
+export function migrateConfig(raw: Record<string, unknown>, rawConfig: Config): MigratedConfig {
+  const stale = stripJoinIds(raw, rawConfig);
+  const config = stale.config;
   const stored = raw.configVersion;
   const version = typeof stored === "number" && Number.isFinite(stored) ? stored : 0;
-  if (version >= CONFIG_VERSION) return { config, notes: [], writes: {} };
-  const notes: string[] = [];
+  if (version >= CONFIG_VERSION) return { config, notes: stale.notes, writes: stale.writes };
+  raw = { ...raw, ...stale.writes };
+  const notes: string[] = [...stale.notes];
   const patches = config.devices.map(d => {
     const patch = version1(d as unknown as Record<string, unknown>);
     for (const [key, value] of Object.entries(patch)) {
@@ -284,8 +315,8 @@ export function migrateConfig(raw: Record<string, unknown>, config: Config): Mig
     return patch;
   });
   const devices = config.devices.map((d, i) => ({ ...d, ...patches[i] }));
-  const writes: Record<string, unknown> = { configVersion: CONFIG_VERSION };
-  if (notes.length > 0) {
+  const writes: Record<string, unknown> = { ...stale.writes, configVersion: CONFIG_VERSION };
+  if (notes.length > stale.notes.length) {
     // the normaliser keeps rows in order and drops only malformed ones, and a dropped row makes
     // `devices` a repaired key, which the caller writes whole
     const rows = raw.devices;
