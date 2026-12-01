@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy } from "lucide-react";
 
 import { toast } from "@/components/ui/use-toast";
 import { useTranslation } from "@/i18n";
@@ -132,28 +131,11 @@ export function LogTerminal() {
       <div className="flex items-center justify-end">
         <button
           type="button"
-          className="mr-4 inline-flex items-center text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
+          className="text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
           disabled={lines.length === 0}
           onClick={() => void copyLogs()}
         >
-          <span className="mr-1 grid">
-            <Copy
-              size={12}
-              className={`col-start-1 row-start-1 transition-all duration-200 ${copied ? "scale-50 opacity-0" : "scale-100 opacity-100"}`}
-            />
-            <Check
-              size={12}
-              className={`col-start-1 row-start-1 text-green-500 transition-all duration-200 ${copied ? "scale-100 opacity-100" : "scale-50 opacity-0"}`}
-            />
-          </span>
           {copied ? t("logTerminal.copied") : t("logTerminal.copy")}
-        </button>
-        <button
-          type="button"
-          className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-          onClick={() => { pending.current = []; setLines([]); }}
-        >
-          Clear
         </button>
       </div>
       <div

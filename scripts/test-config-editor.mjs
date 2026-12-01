@@ -21,10 +21,12 @@ import { dirname, resolve } from 'node:path';
 import { CONFIG_VERSION, DEFAULT_VIDEO_QUALITY, defaultConfig } from '../src/lib/config-defaults.ts';
 import {
   configJsonSchema,
+  localizeSchema,
   validateConfig,
   blockingErrors,
   MASKED_CONFIG_PATHS,
 } from '../src/lib/config-schema.ts';
+import { createTranslate } from '../src/i18n/core.ts';
 import { migrateConfig, normalizeConfig } from '../src/lib/config-normalize.ts';
 import { scanJson, maskedSpans, isMaskedPath } from '../src/lib/json-structure.ts';
 
@@ -44,6 +46,10 @@ function test(what, run) {
 
 // A real config.json, merged with the defaults exactly as `readStore` does, with every secret
 // replaced by a dummy of the same shape.
+// the schema's text and the validation messages are en.json keys, resolved as the app does
+const t = createTranslate(JSON.parse(read('src/i18n/locales/en.json')));
+const validate = (value, opts = {}) => validateConfig(value, { ...opts, t });
+
 const fixture = read('scripts/fixtures/config-owner.json');
 const fixtureConfig = JSON.parse(fixture);
 
@@ -96,35 +102,35 @@ for (const [typeName, key] of [['Device', 'devices'], ['KnownDevice', 'knownDevi
 console.log('=== validation ===');
 
 test('the defaults validate with nothing reported', () => {
-  assert.deepEqual(validateConfig(defaultConfig), []);
+  assert.deepEqual(validate(defaultConfig), []);
 });
 
 test("the owner's config validates with nothing reported", () => {
-  assert.deepEqual(validateConfig(fixtureConfig), []);
+  assert.deepEqual(validate(fixtureConfig), []);
 });
 
 test('stunUrls specifically is accepted', () => {
   // a config carrying the default STUN list must not be rejected as
   // "Property stunUrls is not allowed"
   assert.equal('stunUrls' in fixtureConfig, true, 'fixture lost its stunUrls key');
-  const errors = validateConfig({ ...fixtureConfig, stunUrls: 'stun:stun.l.google.com:19302' });
+  const errors = validate({ ...fixtureConfig, stunUrls: 'stun:stun.l.google.com:19302' });
   assert.deepEqual(errors, []);
 });
 
 test('an empty stunUrls is accepted, a nonsense one is not', () => {
-  assert.deepEqual(validateConfig({ ...fixtureConfig, stunUrls: '' }), []);
-  assert.equal(blockingErrors(validateConfig({ ...fixtureConfig, stunUrls: 'http://x' })).length, 1);
+  assert.deepEqual(validate({ ...fixtureConfig, stunUrls: '' }), []);
+  assert.equal(blockingErrors(validate({ ...fixtureConfig, stunUrls: 'http://x' })).length, 1);
 });
 
 test('a permanent link the join form could not type is refused', () => {
   const on = (sessionId, otp) => ({ ...fixtureConfig, permanentLink: { enabled: true, sessionId, otp } });
-  assert.deepEqual(validateConfig(on('23456789ABCD', '012345')), []);
-  assert.equal(blockingErrors(validateConfig(on('2345', '012345'))).length, 1);
-  assert.equal(blockingErrors(validateConfig(on('23456789ABCD', '12ab56'))).length, 1);
+  assert.deepEqual(validate(on('23456789ABCD', '012345')), []);
+  assert.equal(blockingErrors(validate(on('2345', '012345'))).length, 1);
+  assert.equal(blockingErrors(validate(on('23456789ABCD', '12ab56'))).length, 1);
 });
 
 test('an unknown key is a warning, and the document still saves', () => {
-  const found = validateConfig({ ...fixtureConfig, somethingNew: 1 });
+  const found = validate({ ...fixtureConfig, somethingNew: 1 });
   assert.equal(found.length, 1);
   assert.equal(found[0].severity, 'warning');
   assert.deepEqual(blockingErrors(found), []);
@@ -132,12 +138,12 @@ test('an unknown key is a warning, and the document still saves', () => {
 
 test('an unknown dontShowAgain flag is a warning too', () => {
   const dontShowAgain = { ...fixtureConfig.dontShowAgain, someFutureDialog: true };
-  const found = validateConfig({ ...fixtureConfig, dontShowAgain });
+  const found = validate({ ...fixtureConfig, dontShowAgain });
   assert.deepEqual(blockingErrors(found), []);
 });
 
 test('a warning does not swallow the cross-field checks after it', () => {
-  const found = validateConfig({
+  const found = validate({
     ...fixtureConfig,
     somethingNew: 1,
     serverPorts: { http: 8080, https: 8080 },
@@ -156,7 +162,7 @@ test('real errors still block', () => {
     [{ turnConfig: { urls: 'nope', username: '', credential: '' } }, /turn:/],
   ];
   for (const [patch, expected] of cases) {
-    const blocking = blockingErrors(validateConfig({ ...fixtureConfig, ...patch }));
+    const blocking = blockingErrors(validate({ ...fixtureConfig, ...patch }));
     assert.ok(blocking.length > 0, JSON.stringify(patch) + ' should block');
     assert.ok(
       blocking.some(e => expected.test(e.message)),
@@ -168,9 +174,27 @@ test('real errors still block', () => {
 test('a missing required key is reported rather than silently defaulted', () => {
   const withoutStun = { ...fixtureConfig };
   delete withoutStun.stunUrls;
-  const blocking = blockingErrors(validateConfig(withoutStun));
+  const blocking = blockingErrors(validate(withoutStun));
   assert.equal(blocking.length, 1);
   assert.match(blocking[0].message, /missing required key "stunUrls"/);
+});
+
+test('every description, enum description and pattern message in the schema resolves in en.json', () => {
+  const unresolved = [];
+  const check = (value) => {
+    if (typeof value === 'string' && t(value) === value) unresolved.push(value);
+  };
+  const walk = (node) => {
+    check(node.description);
+    check(node.patternErrorMessage);
+    (node.enumDescriptions ?? []).forEach(check);
+    if (node.items) walk(node.items);
+    Object.values(node.properties ?? {}).forEach(walk);
+  };
+  walk(configJsonSchema);
+  assert.deepEqual(unresolved, []);
+  const localized = localizeSchema(configJsonSchema, t);
+  assert.match(localized.properties.serverPorts.properties.http.description, /join URL/);
 });
 
 console.log('=== secret masking ===');
@@ -365,7 +389,7 @@ test('every top-level key malformed at once still yields the declared shape', ()
   assert.equal(repaired.length, Object.keys(defaultConfig).length);
   assert.deepEqual(config, defaultConfig);
   // and the document that comes out is one the editor accepts
-  assert.deepEqual(validateConfig(config), []);
+  assert.deepEqual(validate(config), []);
 });
 
 test('null, a missing key and a wrong scalar all read as absent', () => {
@@ -461,7 +485,7 @@ test("the owner's own config survives normalisation unchanged", () => {
   const { config, notes, repaired } = normalizeConfig(fixtureConfig);
   assert.deepEqual(notes, []);
   assert.deepEqual(repaired, [], 'a valid document must never be rewritten');
-  assert.deepEqual(validateConfig(config), []);
+  assert.deepEqual(validate(config), []);
   const unchanged = (was, now, path) => {
     if (was === null || typeof was !== 'object') {
       assert.deepEqual(now, was, path + ' changed under normalisation');
@@ -510,7 +534,7 @@ test('an unversioned config: old defaults move, chosen values stay, the version 
   assert.deepEqual(Object.keys(writes).sort(), ['configVersion', 'devices']);
   assert.equal(writes.configVersion, CONFIG_VERSION);
   assert.equal(config.configVersion, CONFIG_VERSION);
-  assert.deepEqual(validateConfig(config), []);
+  assert.deepEqual(validate(config), []);
 });
 
 test('the write-back changes only the migrated fields of the stored rows', () => {

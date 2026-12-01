@@ -1,8 +1,12 @@
 // the plain-data module, not `@/components/config-provider`: scripts/test-config-editor.mjs
 // imports this file under bare `node`, which strips types but cannot parse JSX or resolve React
 import { CONFIG_VERSION, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_SYSTEM_AUDIO, DEFAULT_VIDEO_QUALITY } from "./config-defaults.ts";
+import type { Translate } from "../i18n/core.ts";
 
 type JsonSchema = Record<string, unknown>;
+
+// Every description, enumDescriptions entry and patternErrorMessage below is an en.json key
+// (configSchema.*); `localizeSchema` resolves them for the editor's hover docs.
 
 const str = (description: string, extra: JsonSchema = {}): JsonSchema => ({
   type: "string",
@@ -26,67 +30,67 @@ const int = (description: string, minimum: number, maximum: number, def?: number
 
 const deviceSchema: JsonSchema = {
   type: "object",
-  description: "Saved streaming overrides for one device, keyed by its IP address.",
+  description: "configSchema.devices.item.description",
   required: ["ip"],
   additionalProperties: false,
   properties: {
-    ip: str("IP address of the device on the local network. This is what the overrides are matched against when the device rejoins."),
-    token: str("Trust token the host minted when this device first joined with the code. Devices with a token skip the code prompt on rejoin. Leave empty for devices that predate tokens."),
-    name: str("Display name reported by the device. Saved entries normally leave this empty and take the name the device reports when it joins."),
-    scale: int("Display scale in percent: the DPI scaling Windows/macOS applies to the virtual display. 100 is 1:1.", 25, 200, 100),
+    ip: str("configSchema.devices.item.ip.description"),
+    token: str("configSchema.devices.item.token.description"),
+    name: str("configSchema.devices.item.name.description"),
+    scale: int("configSchema.devices.item.scale.description", 25, 200, 100),
     orientation: {
       type: "string",
-      description: "Orientation of the virtual display created for this device.",
+      description: "configSchema.devices.item.orientation.description",
       enum: ["Portrait", "Landscape"],
       enumDescriptions: [
-        "Taller than wide: phones held upright.",
-        "Wider than tall: tablets and laptops.",
+        "configSchema.devices.item.orientation.enum.Portrait",
+        "configSchema.devices.item.orientation.enum.Landscape",
       ],
       default: "Landscape",
     },
-    refreshRate: int("Refresh rate of the virtual display, in Hz. Higher is smoother but costs more bandwidth and CPU/GPU.", 15, 550, 60),
-    videoScale: int("Percentage of the display resolution actually encoded and streamed. Lower values trade sharpness for bandwidth.", 10, 100, 100),
-    videoQuality: int("H.264 quantiser (QP), the number the quality slider shows. Lower means better quality and a larger stream; 1 is near-lossless, 51 is worst. 25 by default.", 1, 51, DEFAULT_VIDEO_QUALITY),
-    remoteControl: bool("Let this device control the host with its keyboard, mouse and touch input.", false),
+    refreshRate: int("configSchema.devices.item.refreshRate.description", 15, 550, 60),
+    videoScale: int("configSchema.devices.item.videoScale.description", 10, 100, 100),
+    videoQuality: int("configSchema.devices.item.videoQuality.description", 1, 51, DEFAULT_VIDEO_QUALITY),
+    remoteControl: bool("configSchema.devices.item.remoteControl.description", false),
     pointerScope: {
       type: "string",
-      description: "How far this device's pointer may travel when it has taken pointer lock. Only meaningful when remoteControl is on.",
+      description: "configSchema.devices.item.pointerScope.description",
       enum: ["display", "all"],
       enumDescriptions: [
-        "Clamp the cursor to the display created for this device. It cannot reach a monitor the device's user cannot see.",
-        "Clamp to the union of every attached display, so the cursor can cross onto the host's own monitors. The default, and what dragging a window back off the virtual display needs.",
+        "configSchema.devices.item.pointerScope.enum.display",
+        "configSchema.devices.item.pointerScope.enum.all",
       ],
       default: "all",
     },
-    autoFrameRate: bool("Let the stream drop below refreshRate on its own when the picture is still or the link is busy. Off, the default, holds the chosen rate and repeats an unchanged frame instead of skipping it.", false),
-    adaptiveQuality: bool("Treat videoQuality as a floor under an adaptive bitrate that follows the connection, instead of coding every frame at that constant quality. Off, the default, is the fixed form.", false),
-    nativeDpr: bool("Render at the pixel ratio the device reports on each join instead of dpr. On by default.", true),
-    autoOrientation: bool("Always follow the way the device is held instead of orientation. Off, the default, keeps orientation for the life of a session (a physical rotation is still followed). On by default.", true),
-    systemAudio: bool("Stream the host's system audio to this device, on its default output unless audioOutputDeviceId names another. On by default.", DEFAULT_SYSTEM_AUDIO),
-    audioOutputDeviceId: str("Identifier of the audio output on the device that system audio is played through. Empty means the device's default output."),
-    audioOutputDeviceLabel: str("Human-readable label for audioOutputDeviceId, shown in the device settings."),
-    os: str("Operating system the device reported when it joined."),
-    screenSize: str("Screen size the device reported when it joined, e.g. \"1920x1080\"."),
+    autoFrameRate: bool("configSchema.devices.item.autoFrameRate.description", false),
+    adaptiveQuality: bool("configSchema.devices.item.adaptiveQuality.description", false),
+    nativeDpr: bool("configSchema.devices.item.nativeDpr.description", true),
+    autoOrientation: bool("configSchema.devices.item.autoOrientation.description", true),
+    systemAudio: bool("configSchema.devices.item.systemAudio.description", DEFAULT_SYSTEM_AUDIO),
+    audioOutputDeviceId: str("configSchema.devices.item.audioOutputDeviceId.description"),
+    audioOutputDeviceLabel: str("configSchema.devices.item.audioOutputDeviceLabel.description"),
+    os: str("configSchema.devices.item.os.description"),
+    screenSize: str("configSchema.devices.item.screenSize.description"),
     dpr: {
       type: "number",
-      description: "Device pixel ratio to render at. Must be at least 1 and no more than maxDpr; higher values give a sharper picture on high-density screens.",
+      description: "configSchema.devices.item.dpr.description",
       minimum: 1,
       maximum: 4,
       default: 1,
     },
     placement: {
       type: "object",
-      description: "Where this device's display sits relative to the main display, in pixels, as last placed on the Devices page. Restored when the device joins again. Leave it out to let the system place it.",
+      description: "configSchema.devices.item.placement.description",
       additionalProperties: false,
       required: ["x", "y"],
       properties: {
-        x: { type: "integer", description: "Left edge relative to the main display's top-left corner." },
-        y: { type: "integer", description: "Top edge relative to the main display's top-left corner." },
+        x: { type: "integer", description: "configSchema.devices.item.placement.x.description" },
+        y: { type: "integer", description: "configSchema.devices.item.placement.y.description" },
       },
     },
     maxDpr: {
       type: "number",
-      description: "Highest device pixel ratio this device reported it can display. Reported by the client: changing it by hand has no effect beyond capping dpr.",
+      description: "configSchema.devices.item.maxDpr.description",
       minimum: 1,
       maximum: 4,
       default: 1,
@@ -96,29 +100,29 @@ const deviceSchema: JsonSchema = {
 
 const knownDeviceSchema: JsonSchema = {
   type: "object",
-  description: "A device the host has seen before, used for the known-devices list and for bans.",
+  description: "configSchema.knownDevices.item.description",
   required: ["ip"],
   additionalProperties: false,
   properties: {
-    token: str("Trust token for this device. Bans and auto-approval are keyed on the token, not the IP."),
-    ip: str("Last IP address this device joined from. Only a display hint."),
-    name: str("Name the device reported when it last joined."),
-    os: str("Operating system the device reported when it last joined."),
-    screenSize: str("Screen size the device reported when it last joined."),
+    token: str("configSchema.knownDevices.item.token.description"),
+    ip: str("configSchema.knownDevices.item.ip.description"),
+    name: str("configSchema.knownDevices.item.name.description"),
+    os: str("configSchema.knownDevices.item.os.description"),
+    screenSize: str("configSchema.knownDevices.item.screenSize.description"),
     lastSeen: {
       type: "integer",
-      description: "When the device last joined, as milliseconds since the Unix epoch.",
+      description: "configSchema.knownDevices.item.lastSeen.description",
       minimum: 0,
       default: 0,
     },
-    banned: bool("Refuse connections from this device. Banned devices cannot rejoin even with the correct code.", false),
+    banned: bool("configSchema.knownDevices.item.banned.description", false),
   },
 };
 
 export const configJsonSchema: JsonSchema = {
   $schema: "http://json-schema.org/draft-07/schema#",
   title: "ScreenExtend configuration",
-  description: "The contents of config.json. Everything the desktop app persists between launches.",
+  description: "configSchema.description",
   type: "object",
   required: [
     "name",
@@ -144,131 +148,131 @@ export const configJsonSchema: JsonSchema = {
   ],
   additionalProperties: false,
   properties: {
-    name: str("Your account name. Shown in the profile menu and used to name the hosted network."),
+    name: str("configSchema.name.description"),
     theme: {
       type: "string",
-      description: "Colour theme of the desktop app.",
+      description: "configSchema.theme.description",
       enum: ["system", "light", "dark"],
       enumDescriptions: [
-        "Follow the operating system setting.",
-        "Always light.",
-        "Always dark.",
+        "configSchema.theme.enum.system",
+        "configSchema.theme.enum.light",
+        "configSchema.theme.enum.dark",
       ],
       default: "system",
     },
     devices: {
       type: "array",
-      description: "Per-device streaming overrides. Each entry is reapplied when that device rejoins.",
+      description: "configSchema.devices.description",
       items: deviceSchema,
       default: [],
     },
     knownDevices: {
       type: "array",
-      description: "Devices that have joined before, with their ban state.",
+      description: "configSchema.knownDevices.description",
       items: knownDeviceSchema,
       default: [],
     },
-    sessionPassword: str("Reserved for a fixed session password. Sessions currently use the rotating six-digit code shown in the app, so this is normally empty."),
-    publicSessionsEnabled: bool("Register the session with the ScreenExtend relay so devices on other networks can join. Turning this off restricts joining to your local network.", true),
+    sessionPassword: str("configSchema.sessionPassword.description"),
+    publicSessionsEnabled: bool("configSchema.publicSessionsEnabled.description", true),
     zoomFactor: {
       type: "number",
-      description: "Interface zoom of the desktop app. 1 is 100%; the app's zoom buttons step through 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75 and 2.",
+      description: "configSchema.zoomFactor.description",
       minimum: 0.5,
       maximum: 2,
       default: 1,
     },
-    disableGpuEncode: bool("Force CPU-only (software) H.264 encoding instead of the GPU encoder. Not recommended: it raises CPU usage and can cost quality or frame rate.", false),
-    disableLinkGovernor: bool("Highest quality and frame rate no matter what: never lower the picture to fit a slow network or a bitrate ceiling (the link governor on Windows, the bitrate ceiling on macOS). On a slow link the stream may stall instead. Applies from the next join.", false),
-    configVersion: int("Which one-time upgrades this file has had. The app sets it; lowering it runs them again (1: devices still at an old default video quality move to 25).", 0, 1000, CONFIG_VERSION),
-    legacyVolumeKeyProxy: bool("macOS 10.15-12.x only. Keeps the hardware volume keys working while the ScreenExtend virtual audio device is the system output.", false),
-    walkthroughCompleted: bool("Whether the onboarding walkthrough has been finished. Set this to false to see it again on the next launch.", false),
-    disconnectGraceSecs: int("How long a device's virtual display survives after it drops off, in seconds. 0 removes the display immediately; the host clamps this to 0-600.", 0, 600, 3),
+    disableGpuEncode: bool("configSchema.disableGpuEncode.description", false),
+    disableLinkGovernor: bool("configSchema.disableLinkGovernor.description", false),
+    configVersion: int("configSchema.configVersion.description", 0, 1000, CONFIG_VERSION),
+    legacyVolumeKeyProxy: bool("configSchema.legacyVolumeKeyProxy.description", false),
+    walkthroughCompleted: bool("configSchema.walkthroughCompleted.description", false),
+    disconnectGraceSecs: int("configSchema.disconnectGraceSecs.description", 0, 600, 3),
     serverPorts: {
       type: "object",
-      description: "TCP ports the local-network server listens on. Change these if another app already uses 8080/8443; devices must rejoin with the new link afterwards.",
+      description: "configSchema.serverPorts.description",
       required: ["http", "https"],
       additionalProperties: false,
       properties: {
-        http: int("Plain HTTP port. This is the port in the join URL and QR code.", 1, 65535, DEFAULT_HTTP_PORT),
-        https: int("HTTPS port, served with a self-signed certificate. Must differ from the HTTP port.", 1, 65535, DEFAULT_HTTPS_PORT),
+        http: int("configSchema.serverPorts.http.description", 1, 65535, DEFAULT_HTTP_PORT),
+        https: int("configSchema.serverPorts.https.description", 1, 65535, DEFAULT_HTTPS_PORT),
       },
     },
     hostedNetworkCredentials: {
       type: "object",
-      description: "Credentials for the Wi-Fi network the host can create for devices to join when there is no shared network.",
+      description: "configSchema.hostedNetworkCredentials.description",
       required: ["name", "password"],
       additionalProperties: false,
       properties: {
-        name: str("Network name (SSID). Must start with \"ScreenExtend\" and be at most 32 characters.", {
+        name: str("configSchema.hostedNetworkCredentials.name.description", {
           maxLength: 32,
           pattern: "^(ScreenExtend.*)?$",
-          patternErrorMessage: "The network name must start with \"ScreenExtend\".",
+          patternErrorMessage: "configSchema.hostedNetworkCredentials.name.patternError",
         }),
-        password: str("Network password. At least 8 characters on Windows, 10 on macOS.", { maxLength: 63 }),
+        password: str("configSchema.hostedNetworkCredentials.password.description", { maxLength: 63 }),
       },
     },
     permanentLink: {
       type: "object",
-      description: "A join link that never changes: its session id and OTP are accepted beside the rotating ones while enabled. Anyone with the link can connect.",
+      description: "configSchema.permanentLink.description",
       required: ["enabled", "sessionId", "otp"],
       additionalProperties: false,
       properties: {
-        enabled: bool("Accept the permanent session id and OTP.", false),
-        sessionId: str("12 characters from 23456789ABCDEFGHJKLMNPQRSTUVWXYZ, or empty.", {
+        enabled: bool("configSchema.permanentLink.enabled.description", false),
+        sessionId: str("configSchema.permanentLink.sessionId.description", {
           maxLength: 12,
           pattern: "^([23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12})?$",
-          patternErrorMessage: "The permanent session id is 12 characters from 23456789ABCDEFGHJKLMNPQRSTUVWXYZ.",
+          patternErrorMessage: "configSchema.permanentLink.sessionId.patternError",
         }),
-        otp: str("6 digits, or empty.", {
+        otp: str("configSchema.permanentLink.otp.description", {
           maxLength: 6,
           pattern: "^([0-9]{6})?$",
-          patternErrorMessage: "The permanent OTP is 6 digits.",
+          patternErrorMessage: "configSchema.permanentLink.otp.patternError",
         }),
       },
     },
     turnConfig: {
       type: "object",
-      description: "TURN relay used when two devices are on different networks and cannot connect directly. Leave the URL empty to disable relaying.",
+      description: "configSchema.turnConfig.description",
       required: ["urls", "username", "credential"],
       additionalProperties: false,
       properties: {
-        urls: str("TURN server URL, e.g. \"turn:turn.example.com:3478\". Several servers can be listed separated by commas. Empty disables the relay.", {
+        urls: str("configSchema.turnConfig.urls.description", {
           pattern: "^( *turns?:.*)?$",
-          patternErrorMessage: "Must start with \"turn:\" or \"turns:\", or be empty to disable the relay.",
+          patternErrorMessage: "configSchema.turnConfig.urls.patternError",
         }),
-        username: str("Username for the TURN server."),
-        credential: str("Password or credential for the TURN server."),
+        username: str("configSchema.turnConfig.username.description"),
+        credential: str("configSchema.turnConfig.credential.description"),
       },
     },
     stunUrls: str(
-      "STUN servers offered to a device that is not already known to be on this subnet, as a comma-separated list. Empty means no STUN at all, which is a valid setting for a host that is only ever joined from the local network. Read once when the host starts, so a change here applies from the next launch; also writable with `ScreenExtend stun set|clear`.",
+      "configSchema.stunUrls.description",
       {
         pattern: "^( *stuns?:.*)?$",
-        patternErrorMessage: "Must start with \"stun:\" or \"stuns:\", or be empty to disable STUN.",
+        patternErrorMessage: "configSchema.stunUrls.patternError",
       }
     ),
     dontShowAgain: {
       type: "object",
-      description: "Confirmation dialogs the user has chosen to suppress.",
+      description: "configSchema.dontShowAgain.description",
       required: ["editDevice", "editNetwork", "compatibility"],
       additionalProperties: false,
       properties: {
-        editDevice: bool("Suppress the \"unsaved changes\" warning when closing the device editor.", false),
-        editNetwork: bool("Suppress the warning shown before restarting the hosted network with new credentials.", false),
-        compatibility: bool("Suppress the compatibility report shown at startup.", false),
-        configEditor: bool("Suppress the \"unsaved changes\" warning when leaving Settings with unsaved edits in this editor.", false),
+        editDevice: bool("configSchema.dontShowAgain.editDevice.description", false),
+        editNetwork: bool("configSchema.dontShowAgain.editNetwork.description", false),
+        compatibility: bool("configSchema.dontShowAgain.compatibility.description", false),
+        configEditor: bool("configSchema.dontShowAgain.configEditor.description", false),
       },
     },
     driverRepair: {
       type: "object",
-      description: "What ScreenExtend has already tried to do about the Windows display driver since this machine last booted. It gets one install, one reinstall and one restart per boot, so a repair that did not work is not repeated behind another administrator prompt. Clearing the counts here offers those attempts again without a restart.",
+      description: "configSchema.driverRepair.description",
       required: ["boot", "install", "reinstall", "relaunch"],
       additionalProperties: false,
       properties: {
-        boot: str("Identifies the boot these counts belong to. Counts from an earlier boot are ignored, so a restart clears them; empty means the platform does not report one."),
-        install: int("Times the driver has been installed this boot.", 0, 99, 0),
-        reinstall: int("Times the driver has been removed and installed again this boot.", 0, 99, 0),
-        relaunch: int("Times ScreenExtend has restarted itself this boot to reopen the driver.", 0, 99, 0),
+        boot: str("configSchema.driverRepair.boot.description"),
+        install: int("configSchema.driverRepair.install.description", 0, 99, 0),
+        reinstall: int("configSchema.driverRepair.reinstall.description", 0, 99, 0),
+        relaunch: int("configSchema.driverRepair.relaunch.description", 0, 99, 0),
       },
     },
   },
@@ -285,6 +289,26 @@ export const MASKED_CONFIG_PATHS = [
   "turnConfig.credential",
 ];
 
+const TEXT_FIELDS = new Set(["description", "patternErrorMessage"]);
+
+/** A copy of `schema` with its description keys resolved through `t`, for the editor. */
+export function localizeSchema(schema: JsonSchema, t: Translate): JsonSchema {
+  const out: JsonSchema = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (TEXT_FIELDS.has(key) && typeof value === "string") out[key] = t(value);
+    else if (key === "enumDescriptions" && Array.isArray(value)) out[key] = value.map(v => t(String(v)));
+    else if (key === "items" && value && typeof value === "object") out[key] = localizeSchema(value as JsonSchema, t);
+    else if (key === "properties" && value && typeof value === "object") {
+      const properties: JsonSchema = {};
+      for (const [name, child] of Object.entries(value as Record<string, JsonSchema>)) {
+        properties[name] = localizeSchema(child, t);
+      }
+      out[key] = properties;
+    } else out[key] = value;
+  }
+  return out;
+}
+
 export interface ConfigError {
   path: string;
   message: string;
@@ -296,7 +320,6 @@ export interface ConfigError {
 export const blockingErrors = (errors: ConfigError[]): ConfigError[] =>
   errors.filter(error => error.severity === "error");
 
-const label = (path: string) => (path === "" ? "(root)" : path);
 
 const typeOf = (value: unknown): string => {
   if (value === null) return "null";
@@ -321,12 +344,13 @@ const matchesType = (value: unknown, type: string): boolean => {
   }
 };
 
-function walk(schema: JsonSchema, value: unknown, path: string, errors: ConfigError[]) {
+function walk(schema: JsonSchema, value: unknown, path: string, errors: ConfigError[], t: Translate) {
+  const label = (p: string) => (p === "" ? t("configEditor.validation.root") : p);
   const type = schema.type as string | undefined;
   if (type && !matchesType(value, type)) {
     errors.push({
       path,
-      message: `${label(path)}: expected ${type}, got ${typeOf(value)}`,
+      message: t("configEditor.validation.expectedType", { path: label(path), expected: type, actual: typeOf(value) }),
       severity: "error",
     });
     return;
@@ -336,7 +360,11 @@ function walk(schema: JsonSchema, value: unknown, path: string, errors: ConfigEr
   if (allowed && !allowed.includes(value)) {
     errors.push({
       path,
-      message: `${label(path)}: ${JSON.stringify(value)} is not one of ${allowed.map(v => JSON.stringify(v)).join(", ")}`,
+      message: t("configEditor.validation.notOneOf", {
+        path: label(path),
+        value: JSON.stringify(value),
+        allowed: allowed.map(v => JSON.stringify(v)).join(", "),
+      }),
       severity: "error",
     });
     return;
@@ -345,10 +373,18 @@ function walk(schema: JsonSchema, value: unknown, path: string, errors: ConfigEr
   if (typeof value === "number") {
     const { minimum, maximum } = schema as { minimum?: number; maximum?: number };
     if (minimum !== undefined && value < minimum) {
-      errors.push({ path, message: `${label(path)}: ${value} is below the minimum of ${minimum}`, severity: "error" });
+      errors.push({
+        path,
+        message: t("configEditor.validation.belowMinimum", { path: label(path), value, minimum }),
+        severity: "error",
+      });
     }
     if (maximum !== undefined && value > maximum) {
-      errors.push({ path, message: `${label(path)}: ${value} is above the maximum of ${maximum}`, severity: "error" });
+      errors.push({
+        path,
+        message: t("configEditor.validation.aboveMaximum", { path: label(path), value, maximum }),
+        severity: "error",
+      });
     }
   }
 
@@ -359,25 +395,33 @@ function walk(schema: JsonSchema, value: unknown, path: string, errors: ConfigEr
       pattern?: string;
     };
     if (minLength !== undefined && value.length < minLength) {
-      errors.push({ path, message: `${label(path)}: must be at least ${minLength} characters`, severity: "error" });
+      errors.push({
+        path,
+        message: t("configEditor.validation.tooShort", { path: label(path), count: minLength }),
+        severity: "error",
+      });
     }
     if (maxLength !== undefined && value.length > maxLength) {
-      errors.push({ path, message: `${label(path)}: must be at most ${maxLength} characters`, severity: "error" });
+      errors.push({
+        path,
+        message: t("configEditor.validation.tooLong", { path: label(path), count: maxLength }),
+        severity: "error",
+      });
     }
     if (pattern !== undefined && !new RegExp(pattern).test(value)) {
       const hint = (schema as { patternErrorMessage?: string }).patternErrorMessage;
       errors.push({
         path,
         message: hint
-          ? `${label(path)}: ${hint}`
-          : `${label(path)}: ${JSON.stringify(value)} does not match ${pattern}`,
+          ? t("configEditor.validation.patternHint", { path: label(path), hint: t(hint) })
+          : t("configEditor.validation.patternMismatch", { path: label(path), value: JSON.stringify(value), pattern }),
         severity: "error",
       });
     }
   }
 
   if (Array.isArray(value) && schema.items) {
-    value.forEach((item, i) => walk(schema.items as JsonSchema, item, `${path}[${i}]`, errors));
+    value.forEach((item, i) => walk(schema.items as JsonSchema, item, `${path}[${i}]`, errors, t));
     return;
   }
 
@@ -386,7 +430,11 @@ function walk(schema: JsonSchema, value: unknown, path: string, errors: ConfigEr
     const record = value as Record<string, unknown>;
     for (const key of (schema.required as string[] | undefined) ?? []) {
       if (!(key in record)) {
-        errors.push({ path, message: `${label(path)}: missing required key "${key}"`, severity: "error" });
+        errors.push({
+          path,
+          message: t("configEditor.validation.missingKey", { path: label(path), key }),
+          severity: "error",
+        });
       }
     }
     for (const [key, child] of Object.entries(record)) {
@@ -394,21 +442,26 @@ function walk(schema: JsonSchema, value: unknown, path: string, errors: ConfigEr
       const childSchema = properties[key];
       if (!childSchema) {
         if (schema.additionalProperties === false) {
-          errors.push({ path: childPath, message: `${label(path)}: "${key}" is not a known key`, severity: "warning" });
+          errors.push({
+            path: childPath,
+            message: t("configEditor.validation.unknownKey", { path: label(path), key }),
+            severity: "warning",
+          });
         }
         continue;
       }
-      walk(childSchema, child, childPath, errors);
+      walk(childSchema, child, childPath, errors, t);
     }
   }
 }
 
 export function validateConfig(
   value: unknown,
-  opts: { minHostedNetworkPasswordLength?: number } = {}
+  opts: { t: Translate; minHostedNetworkPasswordLength?: number }
 ): ConfigError[] {
+  const { t } = opts;
   const errors: ConfigError[] = [];
-  walk(configJsonSchema, value, "", errors);
+  walk(configJsonSchema, value, "", errors, t);
   // only a real error makes the shape below unsafe to index: a warning must not suppress
   // the cross-field checks
   if (blockingErrors(errors).length > 0) return errors;
@@ -422,7 +475,7 @@ export function validateConfig(
   if (config.serverPorts.http === config.serverPorts.https) {
     errors.push({
       path: "serverPorts.https",
-      message: "serverPorts: the HTTP and HTTPS ports must differ",
+      message: t("configEditor.validation.portsDiffer"),
       severity: "error",
     });
   }
@@ -432,7 +485,7 @@ export function validateConfig(
   if (password.length > 0 && password.length < minPassword) {
     errors.push({
       path: "hostedNetworkCredentials.password",
-      message: `hostedNetworkCredentials.password: must be empty or at least ${minPassword} characters on this platform`,
+      message: t("configEditor.validation.passwordLength", { count: minPassword }),
       severity: "error",
     });
   }
@@ -446,7 +499,7 @@ export function validateConfig(
     if (seen.has(key)) {
       errors.push({
         path: device.token ? `devices[${i}].token` : `devices[${i}].ip`,
-        message: `devices[${i}]: duplicate entry for ${label}`,
+        message: t("configEditor.validation.duplicateDevice", { index: i, device: label }),
         severity: "error",
       });
     }
@@ -454,7 +507,7 @@ export function validateConfig(
     if (device.dpr !== undefined && device.maxDpr !== undefined && device.dpr > device.maxDpr) {
       errors.push({
         path: `devices[${i}].dpr`,
-        message: `devices[${i}]: dpr ${device.dpr} is above the device's maxDpr of ${device.maxDpr}`,
+        message: t("configEditor.validation.dprAboveMax", { index: i, dpr: device.dpr, maxDpr: device.maxDpr }),
         severity: "error",
       });
     }

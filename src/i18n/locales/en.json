@@ -131,6 +131,8 @@
       "updateFailedTitle": "Couldn't Update Device Settings",
       "removeFailedTitle": "Couldn't Remove Device",
       "removeFailedDescription": "This device couldn't be removed. It may still be able to join. Please try again.",
+      "stoppedFromSystemTitle": "Device Removed",
+      "stoppedFromSystemDescription": "Sharing to {name} was stopped from the macOS menu bar, so the device was removed. It can join again with the code.",
       "refreshedTitle": "Refreshing Stream",
       "refreshedDescription": "{name} is reconnecting its video stream. Its extended display stays where it is.",
       "refreshOfflineTitle": "Nothing to Refresh",
@@ -402,6 +404,10 @@
     "deviceRemove": {
       "title": "Device Disconnected",
       "body": "{name} left."
+    },
+    "deviceStoppedFromSystem": {
+      "title": "Sharing Stopped",
+      "body": "Sharing to {name} was stopped from the menu bar. The device was removed."
     },
     "slowConnection": {
       "title": "Slow Connection to {name}",

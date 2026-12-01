@@ -42,6 +42,7 @@ import { useZoom } from "@/components/global-provider";
 import {
   blockingErrors,
   configJsonSchema,
+  localizeSchema,
   validateConfig,
   MASKED_CONFIG_PATHS,
 } from "@/lib/config-schema";
@@ -98,8 +99,11 @@ export function ConfigJsonEditor({
   onDirtyChange,
   onSaved,
 }: ConfigJsonEditorProps) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const zoom = useZoom();
+  // the hover docs are en.json keys in the schema; a new object per locale re-registers it
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const schema = useMemo(() => localizeSchema(configJsonSchema, t), [t, locale]);
 
   const editorRef = useRef<JsonEditorHandle>(null);
   const seed = useRef<string | null>(null);
@@ -273,7 +277,7 @@ export function ConfigJsonEditor({
         return;
       }
 
-      const found = validateConfig(parsed, { minHostedNetworkPasswordLength });
+      const found = validateConfig(parsed, { t, minHostedNetworkPasswordLength });
       const invalid = blockingErrors(found);
       if (invalid.length > 0) {
         fail(
@@ -391,7 +395,7 @@ export function ConfigJsonEditor({
             name="screenextend-config"
             defaultValue={seed.current}
             onChange={onChange}
-            schema={configJsonSchema}
+            schema={schema}
             maskedValuePaths={MASKED_PATHS}
             theme={theme}
             onMarkersChange={setMarkers}

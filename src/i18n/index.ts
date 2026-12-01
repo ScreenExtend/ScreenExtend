@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 
-type Dict = { [key: string]: string | Dict };
+import { interpolate, lookup, type Dict } from "./core";
+
+export type { Translate } from "./core";
 
 const modules = import.meta.glob<{ default: Dict }>("./locales/*.json", {
   eager: true,
@@ -45,25 +47,6 @@ export function setLocale(code: string): void {
     // ignore write failures; the in-memory locale still updates
   }
   listeners.forEach((listener) => listener());
-}
-
-function lookup(dict: Dict | undefined, path: string[]): string | undefined {
-  let node: string | Dict | undefined = dict;
-  for (const key of path) {
-    if (node && typeof node === "object" && key in node) {
-      node = node[key];
-    } else {
-      return undefined;
-    }
-  }
-  return typeof node === "string" ? node : undefined;
-}
-
-function interpolate(text: string, vars?: Record<string, string | number>): string {
-  if (!vars) return text;
-  return text.replace(/\{(\w+)\}/g, (match, name: string) =>
-    name in vars ? String(vars[name]) : match
-  );
 }
 
 export function t(key: string, vars?: Record<string, string | number>): string {

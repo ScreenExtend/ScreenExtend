@@ -50,7 +50,7 @@ const ConfigJsonEditor = lazy(() =>
 );
 import { useTheme, type Theme } from "@/components/theme-provider";
 import { toast } from "@/components/ui/use-toast";
-import { useTranslation } from "@/i18n";
+import { useTranslation, type Translate } from "@/i18n";
 import { commands, type HostedNetworkReport, type ServerPorts } from "@/lib/bindings";
 import { cn, buildCloudQrValue, buildQrValues, buildWifiQrValue, generateOtp, type QrEntry } from "@/lib/utils";
 import { saveAvatar, clearAvatar } from "@/lib/avatar";
@@ -83,15 +83,15 @@ function isLikelyIp(value: string): boolean {
   return value.includes(":") && /^[0-9a-fA-F:]+$/.test(value);
 }
 
-function formatLastSeen(ts: number): string {
+function formatLastSeen(ts: number, t: Translate): string {
   if (!ts) return "-";
   const mins = Math.floor((Date.now() - ts) / 60000);
-  if (mins < 1) return "Just now";
-  if (mins < 60) return `${mins} min ago`;
+  if (mins < 1) return t("settings.pastDevices.lastSeen.justNow");
+  if (mins < 60) return t("settings.pastDevices.lastSeen.minutes", { count: mins });
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs} hr${hrs === 1 ? "" : "s"} ago`;
+  if (hrs < 24) return t(`settings.pastDevices.lastSeen.${hrs === 1 ? "hour" : "hours"}`, { count: hrs });
   const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days} day${days === 1 ? "" : "s"} ago`;
+  if (days < 30) return t(`settings.pastDevices.lastSeen.${days === 1 ? "day" : "days"}`, { count: days });
   return new Date(ts).toLocaleDateString();
 }
 
@@ -108,10 +108,11 @@ const PastDevicesTable = React.memo(function PastDevicesTable({
   onBan: (device: { token?: string; ip: string }, banned: boolean) => Promise<boolean>;
   onForget: (device: { token?: string; ip: string }) => Promise<void>;
 }) {
+  const { t } = useTranslation();
   if (devices.length === 0) {
     return (
       <p className="text-sm text-muted-foreground py-2">
-        No devices have connected yet.
+        {t("settings.pastDevices.empty")}
       </p>
     );
   }
@@ -134,8 +135,8 @@ const PastDevicesTable = React.memo(function PastDevicesTable({
               <div className="flex items-center space-x-2">
                 <span>{device.name || "Unknown device"}</span>
                 {connectedTokens.has(device.token ?? "") && (
-                  <span className="inline-flex items-center space-x-1 text-xs text-green-600">
-                    <span className="h-1.5 w-1.5 rounded-full bg-green-500" />
+                  <span className="inline-flex items-center text-xs text-green-600">
+                    <span className="mr-1.5 h-1.5 w-1.5 rounded-full bg-green-500" />
                     Connected
                   </span>
                 )}
@@ -149,7 +150,7 @@ const PastDevicesTable = React.memo(function PastDevicesTable({
             </TableCell>
             <TableCell>{device.os || "-"}</TableCell>
             <TableCell>{device.ip}</TableCell>
-            <TableCell className="text-muted-foreground">{formatLastSeen(device.lastSeen)}</TableCell>
+            <TableCell className="text-muted-foreground">{formatLastSeen(device.lastSeen, t)}</TableCell>
             <TableCell className="text-right">
               <div className="flex items-center justify-end space-x-2">
                 <Button
@@ -1048,10 +1049,10 @@ export default function Settings() {
               <div className="flex items-center space-x-4 p-3 px-0">
                 <div className="flex-1 space-y-1">
                   <p className="text-sm font-medium leading-none">
-                    {publicSessionsEnabled ? "Public sessions enabled" : "Public sessions disabled"}
+                    {publicSessionsEnabled ? t("settings.publicSessions.enabled") : t("settings.publicSessions.disabled")}
                   </p>
                   <p className="text-sm text-muted-foreground">
-                    Allow devices to join over the internet via the "Anywhere (Internet)" option using session.screenextend.app.
+                    {t("settings.publicSessions.description")}
                   </p>
                 </div>
                 <Switch
@@ -1073,10 +1074,10 @@ export default function Settings() {
               <div className="flex items-center space-x-4 p-3 px-0">
                 <div className="flex-1 space-y-1">
                   <p className="text-sm font-medium leading-none">
-                    {autostartEnabled ? "Start on login enabled" : "Start on login disabled"}
+                    {autostartEnabled ? t("settings.autostart.enabled") : t("settings.autostart.disabled")}
                   </p>
                   <p className="text-sm text-muted-foreground">
-                    Automatically open ScreenExtend when you sign in to your computer.
+                    {t("settings.autostart.description")}
                   </p>
                 </div>
                 <Switch
@@ -1093,7 +1094,7 @@ export default function Settings() {
               <div>
                 <CardTitle>Create Hosted Network</CardTitle>
                 <p className="text-sm text-muted-foreground mt-1">
-                  Host a local network for devices to join, useful for speed or when no other network is available.
+                  {t("settings.hostedNetwork.description")}
                 </p>
               </div>
             </CardHeader>
@@ -1198,7 +1199,7 @@ export default function Settings() {
                       />
                     )}
                   </div>
-                  <p className="text-red-500 text-xs mt-1" style={{ position: "absolute", display: (hostedNetworkPassword.length < MIN_HOSTED_NETWORK_PASSWORD_LENGTH ? "initial": "none") }}>A password must have at least {MIN_HOSTED_NETWORK_PASSWORD_LENGTH} characters</p>
+                  <p className="text-red-500 text-xs mt-1" style={{ position: "absolute", display: (hostedNetworkPassword.length < MIN_HOSTED_NETWORK_PASSWORD_LENGTH ? "initial": "none") }}>{t("settings.hostedNetwork.passwordTooShort", { count: MIN_HOSTED_NETWORK_PASSWORD_LENGTH })}</p>
                 </div>
                 <Button disabled={networkFieldsDisabled || hostedNetworkPassword.length < MIN_HOSTED_NETWORK_PASSWORD_LENGTH} onClick={async () => {
                     if (hostedNetworkName !== oldHostedNetworkName || hostedNetworkPassword !== oldHostedNetworkPassword) {
@@ -1266,7 +1267,7 @@ export default function Settings() {
               <div>
                 <CardTitle>Device Disconnect Timeout</CardTitle>
                 <p className="text-sm text-muted-foreground mt-1">
-                  How long a disconnected device's virtual display is kept before being removed.
+                  {t("settings.disconnectTimeout.description")}
                 </p>
               </div>
             </CardHeader>
@@ -1386,7 +1387,7 @@ export default function Settings() {
               <div>
                 <CardTitle>Past Devices</CardTitle>
                 <p className="text-sm text-muted-foreground mt-1">
-                  Every device that has connected to this PC. These devices rejoin automatically without entering the code. Forget a device to require the code again, or ban it to disconnect and block it by its IP address.
+                  {t("settings.pastDevices.description")}
                 </p>
               </div>
             </CardHeader>
@@ -1395,7 +1396,7 @@ export default function Settings() {
                 <div className="relative outline-none flex-1">
                   <Input
                     type="text"
-                    placeholder="IP address to ban (e.g. 192.168.1.42)"
+                    placeholder={t("settings.pastDevices.banPlaceholder")}
                     className="outline-none"
                     value={banIpInput}
                     onChange={event => setBanIpInput(event.target.value)}
@@ -1436,8 +1437,8 @@ export default function Settings() {
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     className="group relative rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                    aria-label="Change profile picture"
-                    title="Change profile picture"
+                    aria-label={t("settings.account.changePicture")}
+                    title={t("settings.account.changePicture")}
                   >
                     <AvatarWrapper className="h-16 w-16 border">
                       <img
@@ -1508,7 +1509,7 @@ export default function Settings() {
               <div>
                 <CardTitle>Zoom</CardTitle>
                 <p className="text-sm text-muted-foreground mt-1">
-                  Scale the entire interface. You can also use Ctrl and + or − to adjust it, and Ctrl 0 to reset.
+                  {t("settings.zoom.description")}
                 </p>
               </div>
             </CardHeader>
@@ -1559,7 +1560,7 @@ export default function Settings() {
             <div>
               <h3 className="text-lg font-semibold">Advanced</h3>
               <p className="text-sm text-muted-foreground mt-1">
-                TURN relay, server ports, the raw configuration file, and application logs.
+                {t("settings.advanced.description")}
               </p>
             </div>
             <ChevronDown
@@ -1577,7 +1578,7 @@ export default function Settings() {
                     <div>
                       <CardTitle>TURN Server</CardTitle>
                       <p className="text-sm text-muted-foreground mt-1">
-                        A TURN server relays video when two devices are on different networks and can't connect directly. Free TURN providers include Metered, Twilio, or Cloudflare.
+                        {t("settings.turn.description")}
                       </p>
                     </div>
                   </CardHeader>
@@ -1635,7 +1636,7 @@ export default function Settings() {
                     <div>
                       <CardTitle>Server Ports</CardTitle>
                       <p className="text-sm text-muted-foreground mt-1">
-                        The TCP ports the local-network server listens on for device connections. Change these if another app already uses 8080/8443. Connected devices must rejoin with the updated link after a change.
+                        {t("settings.serverPorts.description")}
                       </p>
                     </div>
                   </CardHeader>
@@ -1680,7 +1681,7 @@ export default function Settings() {
                     <div>
                       <CardTitle>Stream Quality</CardTitle>
                       <p className="text-sm text-muted-foreground mt-1">
-                        On a network too slow for the stream, ScreenExtend decreases picture quality to accomodate.
+                        {t("settings.streamQuality.description")}
                       </p>
                     </div>
                   </CardHeader>
@@ -1688,10 +1689,10 @@ export default function Settings() {
                     <div className="flex items-center space-x-4 p-3 px-0">
                       <div className="flex-1 space-y-1">
                         <p className="text-sm font-medium leading-none">
-                          Always use the highest quality and frame rate
+                          {t("settings.streamQuality.alwaysHighest")}
                         </p>
                         <p className="text-sm text-muted-foreground">
-                          Turns off bitrate limiting. On a slow network the stream may stutter or freeze instead. Applies to devices that join or reconnect after the change.
+                          {t("settings.streamQuality.alwaysHighestDescription")}
                         </p>
                       </div>
                       <Switch
@@ -1709,7 +1710,7 @@ export default function Settings() {
                       <div>
                         <CardTitle>Video Encoding</CardTitle>
                         <p className="text-sm text-muted-foreground mt-1">
-                          Screen video is normally encoded by your GPU (NVIDIA, Intel, or AMD), which is fast and light on the CPU.
+                          {t("settings.videoEncoding.description")}
                         </p>
                       </div>
                     </CardHeader>
@@ -1717,10 +1718,10 @@ export default function Settings() {
                       <div className="flex items-center space-x-4 p-3 px-0">
                         <div className="flex-1 space-y-1">
                           <p className="text-sm font-medium leading-none">
-                            Disable GPU video encoding
+                            {t("settings.videoEncoding.disableGpu")}
                           </p>
                           <p className="text-sm text-muted-foreground">
-                            Not recommended. Forces slower CPU-only (software) encoding, which raises CPU usage and can reduce quality or frame rate. Leave this off unless hardware encoding is broken or unavailable. Changing it reconnects active devices.
+                            {t("settings.videoEncoding.disableGpuDescription")}
                           </p>
                         </div>
                         <Switch
@@ -1738,7 +1739,7 @@ export default function Settings() {
                     <div>
                       <CardTitle>Configuration File</CardTitle>
                       <p className="text-sm text-muted-foreground mt-1">
-                        Edit config.json directly. Hover a key for its description and allowed values, or press Ctrl+Space for suggestions. Saving validates the whole document and applies it immediately; nothing is written unless it is valid.
+                        {t("settings.configFile.description")}
                       </p>
                     </div>
                   </CardHeader>
