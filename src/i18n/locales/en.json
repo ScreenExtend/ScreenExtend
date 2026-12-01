@@ -17,15 +17,15 @@
   "toasts": {
     "networkCreatedNoPassword": {
       "title": "Network Created Without Password",
-      "description": "The secured network couldn't be started, so it was created as an open network with no password. Anyone nearby can connect to it."
+      "description": "The network was created without a password. Anyone nearby can connect to it."
     },
     "joinAttemptsPaused": {
       "title": "Join Attempts Paused",
-      "description": "Too many incorrect codes were entered from different devices. Someone may be guessing your code. New joins are paused for {seconds} seconds."
+      "description": "Too many incorrect codes were entered. New joins are paused for {seconds} seconds."
     },
     "slowConnection": {
       "title": "Slow Connection to {name}",
-      "description": "Picture quality was lowered to keep the stream moving. The hosted network gives {name} a direct connection to this computer.",
+      "description": "Picture quality was lowered. Use the hosted network to give {name} a direct connection.",
       "action": "Hosted Network"
     },
     "rearrangeDisplays": {
@@ -44,34 +44,34 @@
     "turn": {
       "savedTitle": "TURN Server Saved",
       "clearedTitle": "TURN Server Cleared",
-      "savedDescription": "Devices on other networks will now relay through this TURN server. It applies on the next connection.",
-      "clearedDescription": "No TURN server is configured. Connections across different networks may fail.",
+      "savedDescription": "Devices on other networks will relay through this TURN server from their next connection.",
+      "clearedDescription": "No TURN server is configured.",
       "failureTitle": "Couldn't Save TURN Server",
       "failureDescription": "The relay settings couldn't be saved. The previous settings are still in use."
     },
     "publicSessions": {
       "enabledTitle": "Public Sessions Enabled",
-      "enabledDescription": "Devices on other networks can now join over the internet using your session link on the Add Device screen.",
+      "enabledDescription": "Devices on other networks can now join with the internet link on the Add Device screen.",
       "disabledTitle": "Public Sessions Disabled",
-      "disabledDescription": "The \"Anywhere (Internet)\" option is now hidden and this host is no longer reachable through session.screenextend.app.",
+      "disabledDescription": "Devices can now join only from your local network.",
       "failureTitle": "Couldn't Change Public Sessions",
-      "failureDescription": "The public session setting couldn't be applied. It is unchanged."
+      "failureDescription": "The public session setting couldn't be applied."
     },
     "gpuEncoding": {
       "disabledTitle": "GPU Video Encoding Disabled",
       "enabledTitle": "GPU Video Encoding Enabled",
-      "disabledDescription": "Video is now encoded on the CPU (software). This uses far more CPU and can lower quality or frame rate. Connected devices reconnect using the software encoder.",
-      "enabledDescription": "Video is encoded on the GPU again when hardware is available. Connected devices reconnect with the updated encoder.",
+      "disabledDescription": "Video is now encoded on the CPU. Connected devices will reconnect.",
+      "enabledDescription": "Video is now encoded on the GPU. Connected devices will reconnect.",
       "failureTitle": "Couldn't Change Video Encoding",
-      "failureDescription": "The encoder setting couldn't be applied. The previous encoder is still in use."
+      "failureDescription": "The video encoding setting couldn't be applied. The previous setting is still in use."
     },
     "autostart": {
       "enabledTitle": "Launch at Startup Enabled",
-      "enabledDescription": "ScreenExtend will now open automatically when you sign in to your computer.",
+      "enabledDescription": "ScreenExtend will now open when you sign in.",
       "disabledTitle": "Launch at Startup Disabled",
-      "disabledDescription": "ScreenExtend will no longer open automatically when you sign in.",
+      "disabledDescription": "ScreenExtend will no longer open when you sign in.",
       "failureTitle": "Couldn't Update Launch at Startup",
-      "failureDescription": "The startup setting couldn't be changed. Please try again."
+      "failureDescription": "The startup setting couldn't be changed. Try again."
     },
     "invalidPorts": {
       "title": "Invalid Ports",
@@ -79,66 +79,66 @@
     },
     "serverPorts": {
       "title": "Server Ports Updated",
-      "description": "Local network streaming now uses HTTP port {http} and HTTPS port {https}. Connected devices were disconnected and must rejoin using the updated links.",
+      "description": "Now using HTTP port {http} and HTTPS port {https}. Connected devices were disconnected and must rejoin with the new link.",
       "failureTitle": "Couldn't Update Server Ports",
-      "failureDescription": "The ports couldn't be changed. Another program may already be using them. The previous ports are still in use."
+      "failureDescription": "The ports couldn't be changed. Another program may be using them."
     },
     "networkCreate": {
       "successTitle": "Network Creation Success",
-      "successDescription": "The hosted network has successfully been created. Connect other devices to the \"{name}\" Wifi network.",
+      "successDescription": "Connect your devices to the \"{name}\" Wi-Fi network.",
       "failureTitle": "Network Creation Failure",
-      "failureDescription": "There was an error in creating the hosted network. Try the action again and ensure no other app is using the Wifi-Direct card, such as hotspot."
+      "failureDescription": "Turn off the mobile hotspot and any other app using Wi-Fi Direct."
     },
     "networkStop": {
       "title": "Network Stop Success",
-      "description": "The hosted network has successfully been stopped. All devices have been disconnected.",
+      "description": "All devices on the hosted network were disconnected.",
       "failureTitle": "Couldn't Stop Network",
-      "failureDescription": "The hosted network may still be running. Try again, or turn off the hotspot from Windows settings."
+      "failureDescription": "The hosted network may still be running. Turn off the hotspot from Windows settings."
     },
     "networkSettings": {
       "successTitle": "Network Settings Update Success",
-      "successDescription": "The network settings have successfully been updated.",
+      "successDescription": "The network settings have been updated.",
       "failureTitle": "Network Settings Update Failure",
-      "failureDescription": "There was an error in updating the network settings."
+      "failureDescription": "The network settings couldn't be updated."
     },
     "avatar": {
       "saveFailedTitle": "Couldn't Save Photo",
-      "saveFailedDescription": "There was a problem writing your profile picture to disk. Please try again.",
+      "saveFailedDescription": "Your profile picture couldn't be saved. Try again.",
       "updatedTitle": "Profile Picture Updated",
       "updatedDescription": "Your new profile picture has been saved.",
       "removeFailedTitle": "Couldn't Remove Photo",
-      "removeFailedDescription": "There was a problem removing your profile picture. Please try again.",
+      "removeFailedDescription": "Your profile picture couldn't be removed. Try again.",
       "removedTitle": "Profile Picture Removed",
       "removedDescription": "Your profile picture has been reset to the default.",
-      "loadFailedTitle": "Couldn’t Open Photo",
-      "loadFailedDescription": "That image couldn’t be read. Try a different file, or convert it to JPEG or PNG first."
+      "loadFailedTitle": "Couldn't Open Photo",
+      "loadFailedDescription": "That image couldn't be read. Try a JPEG or PNG file."
     },
     "account": {
       "updatedTitle": "Account Settings Updated",
       "updatedDescription": "Your name has been updated.",
       "updateFailedTitle": "Couldn't Update Account",
-      "updateFailedDescription": "Your name couldn't be saved. Please try again."
+      "updateFailedDescription": "Your name couldn't be saved. Try again."
     },
     "wifi": {
       "turnOnFailedTitle": "Couldn't Turn On Wi-Fi",
-      "turnOnFailedDescription": "Please enable Wi-Fi manually from Windows settings, then try again."
+      "turnOnFailedDescription": "Turn on Wi-Fi from Windows settings."
     },
     "device": {
       "updatedTitle": "Device Settings Updated",
-      "updatedDescription": "Your device settings have successfully been updated.",
+      "updatedDescription": "Your device settings have been updated.",
       "removedTitle": "Device Removed",
-      "removedDescription": "Your device has been successfully removed.",
+      "removedDescription": "The device has been removed.",
       "updateFailedTitle": "Couldn't Update Device Settings",
       "removeFailedTitle": "Couldn't Remove Device",
-      "removeFailedDescription": "This device couldn't be removed. It may still be able to join. Please try again.",
+      "removeFailedDescription": "The device couldn't be removed and may still be able to join. Try again.",
       "stoppedFromSystemTitle": "Device Removed",
-      "stoppedFromSystemDescription": "Sharing to {name} was stopped from the macOS menu bar, so the device was removed. It can join again with the code.",
+      "stoppedFromSystemDescription": "Sharing to {name} was stopped from the menu bar. It can join again with the code.",
       "refreshedTitle": "Refreshing Stream",
-      "refreshedDescription": "{name} is reconnecting its video stream. Its extended display stays where it is.",
+      "refreshedDescription": "{name} is reconnecting its video stream.",
       "refreshOfflineTitle": "Nothing to Refresh",
-      "refreshOfflineDescription": "{name} has no live stream right now. It will get a fresh one when it reconnects.",
+      "refreshOfflineDescription": "{name} has no live stream right now.",
       "refreshFailedTitle": "Couldn't Refresh Stream",
-      "refreshFailedDescription": "The stream couldn't be restarted. The current connection is unchanged. Please try again."
+      "refreshFailedDescription": "The stream couldn't be restarted. Try again."
     },
     "deviceBan": {
       "bannedTitle": "Device Banned",
@@ -148,7 +148,7 @@
       "invalidTitle": "Invalid IP Address",
       "invalidDescription": "Enter a valid IPv4 or IPv6 address to ban.",
       "failureTitle": "Couldn't Update Device Ban",
-      "failureDescription": "The ban list couldn't be changed, so this device's access is unchanged. Please try again."
+      "failureDescription": "The ban list couldn't be changed. Try again."
     },
     "configEditor": {
       "savedTitle": "Configuration saved",
@@ -159,48 +159,48 @@
       "invalidDescription": "{count} problems found. First: {first}",
       "applyFailedTitle": "Could not apply configuration",
       "loadFailedTitle": "Couldn't Load Configuration",
-      "loadFailedDescription": "The configuration file couldn't be read, so the editor can't be opened. Reopen this page to try again.",
+      "loadFailedDescription": "The configuration file couldn't be read. Reopen this page.",
       "copyFailedTitle": "Couldn't Copy Configuration",
-      "copyFailedDescription": "ScreenExtend couldn't write to the clipboard. Select the text in the editor and copy it manually.",
+      "copyFailedDescription": "Select the text and copy it manually.",
       "refreshFailedTitle": "Saved, but the Page Didn't Refresh",
-      "refreshFailedDescription": "Your configuration was applied, but this page couldn't reload it. Reopen Settings to see the current values.",
-      "applyFailedDescription": "The configuration could not be applied to the running host. Your saved settings were not changed. See the problem list below for details."
+      "refreshFailedDescription": "Your configuration was applied. Reopen Settings to see the current values.",
+      "applyFailedDescription": "Your saved settings were not changed. See the problem list below."
     },
     "config": {
       "saveFailedTitle": "Couldn't Save Settings",
-      "saveFailedDescription": "Your change couldn't be written to disk and may be lost when ScreenExtend closes. Please try again.",
+      "saveFailedDescription": "Your change couldn't be saved to disk. Try again.",
       "flushFailedTitle": "Couldn't Save Settings to Disk",
-      "flushFailedDescription": "The change is active for this session but couldn't be written to disk, so it may not survive a restart."
+      "flushFailedDescription": "The change is active now but couldn't be saved to disk."
     },
     "savedSettings": {
       "replayFailedTitle": "Some Saved Settings Weren't Applied",
-      "replayFailedDescription": "ScreenExtend started, but part of your saved configuration couldn't be applied. Check Settings › config.json."
+      "replayFailedDescription": "Part of your saved configuration couldn't be applied. Check Settings › config.json."
     },
     "settings": {
       "loadFailedTitle": "Couldn't Load Settings",
-      "loadFailedDescription": "Some settings couldn't be read and may show default values. Reopen this page to try again.",
+      "loadFailedDescription": "Some settings couldn't be read. Reopen this page.",
       "saveFailedTitle": "Couldn't Save Settings",
-      "saveFailedDescription": "Your change couldn't be saved. Please try again."
+      "saveFailedDescription": "Your change couldn't be saved. Try again."
     },
     "deviceApprove": {
       "failureTitle": "Couldn't Remember Device",
-      "failureDescription": "This device is connected, but it wasn't saved as trusted and will need the join code again next time."
+      "failureDescription": "This device will need the join code again next time."
     },
     "volumeKeyProxy": {
       "failureTitle": "Couldn't Update Volume Key Handling",
-      "failureDescription": "The volume key setting couldn't be applied to the audio driver. Your media keys behave as they did before."
+      "failureDescription": "The volume key setting couldn't be applied."
     },
     "sessionCredentials": {
       "failureTitle": "Couldn't Apply Session Code",
-      "failureDescription": "The host didn't accept the new session ID and join code, so the code on screen won't work. Restart ScreenExtend to try again."
+      "failureDescription": "The code on screen won't work. Restart ScreenExtend."
     },
     "eventBridge": {
       "failureTitle": "Live Updates Unavailable",
-      "failureDescription": "ScreenExtend can't receive updates from the host, so devices and status may not refresh. Restart the app to restore live updates."
+      "failureDescription": "Devices and status may not refresh. Restart ScreenExtend."
     },
     "qrRefresh": {
       "failureTitle": "Couldn't Refresh Join Links",
-      "failureDescription": "The join links and QR codes may be out of date. Reopen the Add Device screen to refresh them."
+      "failureDescription": "The join links and QR codes may be out of date. Reopen the Add Device screen."
     },
     "cloudSession": {
       "failureTitle": "Couldn't Register Public Session",
@@ -208,43 +208,43 @@
     },
     "cloudStatus": {
       "unavailableTitle": "Cloud Status Unavailable",
-      "unavailableDescription": "ScreenExtend can't read the public session status, so the indicator may be out of date."
+      "unavailableDescription": "The public session indicator may be out of date."
     },
     "knownDevices": {
       "loadFailedTitle": "Couldn't Load Past Devices",
-      "loadFailedDescription": "The list of past devices may be out of date. Reopen this page to refresh it."
+      "loadFailedDescription": "The list of past devices may be out of date. Reopen this page."
     },
     "permissions": {
       "checkFailedTitle": "Couldn't Check Permissions",
-      "checkFailedDescription": "ScreenExtend couldn't read the current permission status. Try again, or restart the app.",
+      "checkFailedDescription": "Try again or restart ScreenExtend.",
       "checkUnreadableTitle": "Couldn't Read Permissions",
-      "checkUnreadableDescription": "ScreenExtend could not read which permissions are granted, so it started without knowing. If a device connects to a blank screen, check Screen Recording in this Mac's Privacy settings (System Settings → Privacy & Security, or System Preferences → Security & Privacy → Privacy on macOS 12 and earlier)."
+      "checkUnreadableDescription": "If a device shows a blank screen, turn on ScreenExtend under Screen Recording in System Settings → Privacy & Security (System Preferences → Security & Privacy → Privacy on macOS 12 and earlier)."
     },
     "driverInstall": {
       "failureTitle": "Couldn't Install Drivers",
-      "failureDescription": "Driver installation didn't complete. It needs administrator approval. Try again and accept the prompt."
+      "failureDescription": "Accept the administrator prompt to install the drivers."
     },
     "uninstallDrivers": {
       "failureTitle": "Couldn't Remove Drivers",
-      "failureDescription": "Driver removal didn't complete. It needs administrator approval. ScreenExtend stayed open so you can try again."
+      "failureDescription": "Accept the administrator prompt to remove the drivers."
     },
     "exitApp": {
       "failureTitle": "Couldn't Close ScreenExtend",
-      "failureDescription": "The app couldn't shut down cleanly. Close it from your taskbar or Dock."
+      "failureDescription": "Close it from your taskbar or Dock."
     },
     "relaunch": {
       "failureTitle": "Couldn't Restart ScreenExtend",
-      "failureDescription": "The app couldn't restart itself. Close it and open it again manually."
+      "failureDescription": "Close ScreenExtend and open it again."
     },
     "resetPreferences": {
       "successTitle": "Preferences Reset",
       "successDescription": "Dialog and reminder preferences have been restored to their defaults.",
       "failureTitle": "Couldn't Reset Preferences",
-      "failureDescription": "Your preferences couldn't be reset. Please try again."
+      "failureDescription": "Your preferences couldn't be reset. Try again."
     },
     "replayTour": {
       "failureTitle": "Couldn't Start the Tour",
-      "failureDescription": "The walkthrough couldn't be started. Please try again."
+      "failureDescription": "The walkthrough couldn't be started. Try again."
     },
     "walkthrough": {
       "failureTitle": "Couldn't Save Tour Progress",
@@ -252,25 +252,25 @@
     },
     "theme": {
       "failureTitle": "Couldn't Change Theme",
-      "failureDescription": "The theme couldn't be saved and may revert the next time you open ScreenExtend."
+      "failureDescription": "The theme may reset the next time you open ScreenExtend."
     },
     "zoom": {
       "failureTitle": "Couldn't Change Zoom",
-      "failureDescription": "The zoom level couldn't be applied. Please try again."
+      "failureDescription": "The zoom level couldn't be applied. Try again."
     },
     "clipboard": {
       "copyFailedTitle": "Couldn't Copy",
-      "copyFailedDescription": "ScreenExtend couldn't write to the clipboard. Select the text and copy it manually."
+      "copyFailedDescription": "Select the text and copy it manually."
     },
     "openLink": {
       "failureTitle": "Couldn't Open Link",
-      "failureDescription": "No browser could be opened for this link. Copy the address and open it manually."
+      "failureDescription": "Copy the address and open it in your browser."
     },
     "logs": {
       "backlogFailedTitle": "Couldn't Load Logs",
-      "backlogFailedDescription": "Earlier log lines couldn't be read. New lines will still appear as they arrive.",
+      "backlogFailedDescription": "Earlier log lines couldn't be read. New lines will still appear.",
       "streamFailedTitle": "Live Logs Unavailable",
-      "streamFailedDescription": "New log lines won't appear here. Reopen this page to reconnect."
+      "streamFailedDescription": "New log lines won't appear. Reopen this page."
     },
     "compatibility": {
       "saveFailedTitle": "Couldn't Save Your Choice",
@@ -278,11 +278,11 @@
     },
     "networkAdapters": {
       "failureTitle": "Couldn't Read Network Adapters",
-      "failureDescription": "ScreenExtend is running, but it could not list this computer's networks, so no join links are shown. Reopen the Add Device screen to try again."
+      "failureDescription": "No join links can be shown. Reopen the Add Device screen."
     },
     "driverBusy": {
       "quitFailedTitle": "Couldn't Quit the Other Copy",
-      "quitFailedDescription": "The copy holding the display driver did not answer. Close it yourself: check the taskbar, or any terminal running ScreenExtend, then press Try Again."
+      "quitFailedDescription": "The other copy did not respond. Close it from the taskbar or the terminal running it, then press Try Again."
     },
     "linkGovernor": {
       "failureTitle": "Could not change stream quality",
@@ -292,33 +292,33 @@
   "device": {
     "refreshStream": {
       "label": "Refresh stream",
-      "tip": "Restarts this device's video stream without disturbing its extended display or making it rejoin."
+      "tip": "Restarts this device's video stream without moving its display."
     },
     "systemAudio": {
       "label": "System Audio",
       "tip": "Streams this computer's audio output to the device.",
-      "unsupported": "System audio streaming isn't available on this host's operating system version (needs macOS 10.15 or later, or Windows 10 20H1 or later).",
-      "needsInstall": "System audio on this macOS version needs a one-time audio component install. Turning this on will guide you through it.",
-      "active": "System audio is active via the ScreenExtend Audio device on this macOS version.",
+      "unsupported": "System audio needs macOS 10.15 or Windows 10 20H1 or later.",
+      "needsInstall": "System audio needs a one-time install on this Mac. Turn this on to start it.",
+      "active": "System audio plays through the ScreenExtend Audio device.",
       "installTitle": "Install ScreenExtend Audio?",
-      "installBody": "This macOS version has no built-in way to capture system audio, so ScreenExtend installs a small audio component. There's one admin prompt. While a device is streaming, ScreenExtend becomes your Mac's output device and restores your previous device automatically afterwards. Your volume keys keep working, and local volume is independent of the connected device's volume.",
+      "installBody": "ScreenExtend will install a small audio component. This needs administrator approval. While a device is streaming, ScreenExtend Audio becomes this Mac's sound output. Your speakers are restored afterwards.",
       "installConfirm": "Install",
-      "installing": "Installing audio component…",
+      "installing": "Installing audio component...",
       "installedTitle": "System audio ready",
-      "installedBody": "ScreenExtend Audio is installed. System audio is now available.",
+      "installedBody": "System audio is now available.",
       "installFailedTitle": "Install failed",
-      "installFailedBody": "The audio component could not be installed. You can retry from the audio toggle.",
+      "installFailedBody": "The audio component could not be installed. Use the audio toggle to install it again.",
       "needsRebootTitle": "Restart required",
-      "needsRebootBody": "The audio component is installed but needs a restart to finish enabling. Restart your Mac, then turn system audio on again.",
+      "needsRebootBody": "Restart this Mac, then turn system audio on again.",
       "cancelledBody": "Installation was cancelled.",
       "uninstall": "Remove audio component",
       "uninstalledTitle": "Audio component removed",
-      "uninstalledBody": "ScreenExtend Audio was removed and your default output device restored.",
-      "checkFailed": "System audio support couldn’t be checked. Reopen this device to try again."
+      "uninstalledBody": "ScreenExtend Audio was removed. Your previous speakers are restored.",
+      "checkFailed": "System audio support couldn't be checked. Reopen this device."
     },
     "volumeKeyProxy": {
       "label": "Proxy Volume Keys",
-      "tip": "While ScreenExtend Audio is your Mac's output device, send the hardware volume and mute keys straight to it. Enable this only if the volume keys stop responding while streaming."
+      "tip": "Turn this on if the volume keys stop working while streaming."
     },
     "audioOutput": {
       "label": "Audio Output",
@@ -326,15 +326,15 @@
       "default": "System Default",
       "speaker": "Speaker",
       "earpiece": "Earpiece",
-      "waiting": "Waiting for this device to report its speakers…",
-      "unsupported": "This device's browser can't switch speakers; audio plays on its default output.",
+      "waiting": "Waiting for this device to report its speakers...",
+      "unsupported": "This device's browser can't switch speakers.",
       "unnamed": "(names unavailable)",
-      "generic": "This device's browser withheld its speaker names, so they are listed by position. Choosing one still works.",
+      "generic": "This device's browser hides speaker names. Choosing one still works.",
       "playingOn": "Playing on: {label}",
-      "mismatch": "This device is still playing on {label}. Its browser needs a tap on the page before it will switch."
+      "mismatch": "This device is still playing on {label}. Tap the page on the device to switch."
     },
     "screenRecordingIndicator": {
-      "note": "macOS will show the screen-recording indicator in the menu bar while system audio is on, including when this device's video is off. This version of macOS has no audio-only capture, so ScreenExtend has to run a 2×2 screen stream to receive sound at all."
+      "note": "macOS shows the screen recording indicator in the menu bar while system audio is on."
     },
     "pointerScope": {
       "label": "Restrict Cursor to This Display",
@@ -357,13 +357,13 @@
       "tip": "The device's screen resolution in pixels (read-only)."
     },
     "remoteControl": {
-      "tip": "Let this device control your PC with touch and keyboard. Turn off to keep the display view-only."
+      "tip": "Lets this device control this computer with touch and keyboard."
     },
     "scale": {
       "tip": "Zooms the extended desktop's content up or down."
     },
     "pixelRatio": {
-      "tip": "Renders this display at the device's pixel density for sharper text and UI. Defaults to the screen's native ratio; raise it past that for extra sharpness, or lower it toward 1x to save bandwidth and encoding load."
+      "tip": "Renders this display at the device's pixel density for sharper text. Lower it to use less bandwidth."
     },
     "refreshRate": {
       "tip": "How many frames per second the display targets (Hz)."
@@ -380,13 +380,13 @@
       "notStarted": "Not started",
       "advertised": "Advertised",
       "verified": "Verified",
-      "advertisedTip": "The Wi-Fi radio accepted the network and devices can see it, but nothing has handed out an address yet. A device that joins now may sit on \"obtaining IP address\".",
-      "verifiedTip": "The network is up and serving addresses, so a device that joins can reach this computer.",
+      "advertisedTip": "Devices can see the network. It is not ready to give them an address yet.",
+      "verifiedTip": "The network is ready. Devices that join can reach this computer.",
       "peer": "{ip} has joined over this network."
     },
     "open": {
       "title": "This network has no encryption.",
-      "body": "Your Mac refused every secured Wi-Fi type ScreenExtend asked for, so the network was created open. Anyone in range who joins it can read the join link, the Session ID and the OTP. It stays open until you stop it."
+      "body": "Anyone nearby who joins it can see the join link, Session ID and OTP. It stays open until you stop it."
     },
     "details": {
       "backend": "Created with",
@@ -411,20 +411,20 @@
     },
     "slowConnection": {
       "title": "Slow Connection to {name}",
-      "body": "Picture quality was lowered to keep the stream moving. The hosted network gives {name} a direct connection to this computer."
+      "body": "Picture quality was lowered. Use the hosted network to give {name} a direct connection."
     }
   },
   "dialogs": {
     "editNetwork": {
       "trigger": "Save Settings",
       "title": "Change network settings?",
-      "description": "This action will cause devices on the network to be disconnected. They will need to rejoin the network with the new name and/or password."
+      "description": "Devices on the network will be disconnected. They must rejoin with the new name or password."
     },
     "turnOnWifi": {
       "title": "Turn on Wi-Fi?",
       "description": "Hosting a network requires Wi-Fi to be turned on.",
       "turnOn": "Turn On",
-      "turningOn": "Turning On…"
+      "turningOn": "Turning On..."
     },
     "wifiQr": {
       "title": "Join \"{name}\"",
@@ -435,23 +435,23 @@
     },
     "editDeviceUnsaved": {
       "title": "Edit Device",
-      "description": "You have unsaved changes. Clicking continue will discard your edits."
+      "description": "You have unsaved changes. Continue to discard them."
     },
     "removeDevice": {
       "trigger": "Remove Device",
       "title": "Remove Device",
-      "description": "This action cannot be undone. The device will immediately disconnect but can reconnect for future sessions."
+      "description": "This cannot be undone. The device will disconnect now and its saved settings will be removed. It can join again with the code."
     },
     "avatarCrop": {
       "title": "Adjust your profile picture",
       "description": "Drag to reposition and use the slider to zoom.",
       "zoom": "Zoom",
       "save": "Save Photo",
-      "saving": "Saving…"
+      "saving": "Saving..."
     },
     "configEditorUnsaved": {
       "title": "Unsaved configuration",
-      "description": "You have unsaved changes in the config editor. Clicking continue will discard your edits."
+      "description": "You have unsaved changes. Continue to discard them."
     }
   },
   "bootstrap": {
@@ -459,25 +459,25 @@
     "installingDriver": "Installing the display driver",
     "update": {
       "title": "Downloading Update",
-      "versionNote": "A new version ({version}) of ScreenExtend is being downloaded and installed.",
-      "restartNote": "The app will restart automatically once the update is ready. Please don't close it.",
-      "preparing": "Preparing download…",
+      "versionNote": "Downloading and installing ScreenExtend {version}.",
+      "restartNote": "ScreenExtend will restart when the update is ready. Don't close it.",
+      "preparing": "Preparing download...",
       "downloaded": "Downloaded {size}",
       "progress": "{pct}% • {downloaded} of {total}"
     },
     "updateFailed": {
       "title": "Update Failed",
-      "bodyBeforeLink": "The latest update couldn't be downloaded or installed. You can get the newest version manually from ",
+      "bodyBeforeLink": "Download the newest version from ",
       "link": "screenextend.app",
-      "bodyAfterLink": ". You can also continue with your current version for now."
+      "bodyAfterLink": " or continue with your current version."
     },
     "setupError": {
       "title": "Setup Error",
-      "bodyBeforePrompt": "There was an error while attempting to start ScreenExtend. This often occurs due to core drivers or libraries not being installed. ",
-      "settingsBody": "ScreenExtend started, but your saved settings could not be applied. Your configuration file may be damaged. Open Settings › config.json to check it. This is not a problem with your drivers. ",
-      "internalBody": "ScreenExtend started, but ran into an unexpected error before the dashboard could open. This is not a problem with your drivers. ",
+      "bodyBeforePrompt": "ScreenExtend couldn't start. Drivers or libraries may be missing. ",
+      "settingsBody": "Your saved settings couldn't be applied. Check Settings › config.json. Your drivers are fine. ",
+      "internalBody": "ScreenExtend ran into an unexpected error. Your drivers are fine. ",
       "installPrompt": "Click the button below to install the missing components.",
-      "bodyAfterPrompt": " If this error is recurring, contact support at ",
+      "bodyAfterPrompt": " If this keeps happening, contact support at ",
       "contactSuffix": ".",
       "install": "Install Drivers",
       "retry": "Try Again"
@@ -487,37 +487,37 @@
       "limitedTitle": "Limited System Support",
       "detectedLabel": "Detected system:",
       "minimumLabel": "Minimum required:",
-      "blockingIntro": "ScreenExtend cannot run because the following required platform APIs are unavailable on this system:",
-      "limitedIntro": "The following platform APIs are unavailable. ScreenExtend can continue, but these features will be limited or non-functional:",
+      "blockingIntro": "This system is missing features ScreenExtend needs to run:",
+      "limitedIntro": "This system is missing some features. The following will be limited:",
       "apiRequires": "(requires {version})",
-      "upgradeBefore": "Please upgrade your operating system or contact support at ",
+      "upgradeBefore": "Upgrade your operating system or contact support at ",
       "upgradeSuffix": ".",
       "cannotStartTitle": "ScreenExtend Can't Start on This Computer",
-      "cannotStartIntro": "ScreenExtend needs to create a display and send video, and this computer cannot do either right now. Everything that could be installed automatically has been tried. What is missing:",
-      "driverRestartHint": "ScreenExtend has already tried installing the driver once since this computer started, so it will not ask for administrator approval again. Try Again re-checks; if it still fails, restart Windows and open ScreenExtend once more."
+      "cannotStartIntro": "This computer can't create a display or send video right now. Missing:",
+      "driverRestartHint": "If Try Again doesn't fix it, restart Windows and open ScreenExtend again."
     },
     "permissions": {
       "title": "Permissions Required",
-      "body": "ScreenExtend needs the permissions below to stream to your devices and let them connect. Grant each one; this window updates as soon as the system reports the change.",
-      "autoChecking": "Checking for changes…",
+      "body": "Grant each permission below. This window updates by itself.",
+      "autoChecking": "Checking for changes...",
       "recheck": "Re-check",
       "relaunch": "Restart",
       "revokedTitle": "Screen Recording Is Off",
-      "revokedBody": "macOS is not letting ScreenExtend record the screen: the permission was either never granted or has been turned off, so the connected devices were disconnected. Without it, capture keeps running and sends nothing but your desktop wallpaper, which is why the session is ended instead.",
-      "revokedBodyWithCount": "macOS is not letting ScreenExtend record the screen: the permission was either never granted or has been turned off, so {count} connected device(s) were disconnected. Without it, capture keeps running and sends nothing but your desktop wallpaper, which is why the session is ended instead.",
-      "revokedSteps": "Turn ScreenExtend on under Screen Recording in this Mac's Privacy settings (System Settings → Privacy & Security, or System Preferences → Security & Privacy → Privacy on macOS 12 and earlier), then restart it and reconnect the device. macOS may give a newly granted permission only to a freshly launched app.",
+      "revokedBody": "ScreenExtend can't record the screen. Connected devices were disconnected.",
+      "revokedBodyWithCount": "ScreenExtend can't record the screen. {count} connected device(s) were disconnected.",
+      "revokedSteps": "Turn on ScreenExtend under Screen Recording in System Settings → Privacy & Security (System Preferences → Security & Privacy → Privacy on macOS 12 and earlier), then restart it and reconnect the device.",
       "openSettings": "Open Settings",
       "retry": "Retry",
-      "retryHint": "Ask for this permission again. On macOS, if it is clearly off, ScreenExtend first clears its entry, because macOS will not ask again over an existing one. For network access on Windows, ScreenExtend adds a firewall rule, which needs administrator approval.",
+      "retryHint": "Ask for this permission again. On macOS, a denied permission is reset first. On Windows, network access needs administrator approval.",
       "dismiss": "Dismiss",
       "skipForNow": "Go on regardless",
-      "skipForNowHint": "Start without the permissions still missing. Without Accessibility, devices can view this computer but not control its keyboard and mouse. Without network access, devices can connect only through the internet relay. ScreenExtend asks again the next time it opens."
+      "skipForNowHint": "Start without the missing permissions. ScreenExtend asks again the next time it opens."
     },
     "driverBusy": {
       "title": "ScreenExtend Is Already Running",
-      "body": "Another copy of ScreenExtend is using the virtual display driver on this computer. Only one can use it at a time. Quit the other one and try again.",
-      "bodyWithPid": "Another copy of ScreenExtend (process {pid}) is using the virtual display driver on this computer. Only one can use it at a time. Quit that one and try again.",
-      "hint": "This can also be a ScreenExtend window you have already open, or one started from a terminal with `ScreenExtend serve`. Nothing is wrong with the driver and nothing needs reinstalling.",
+      "body": "Another copy of ScreenExtend is using the display driver. Quit the other copy.",
+      "bodyWithPid": "Another copy of ScreenExtend (process {pid}) is using the display driver. Quit the other copy.",
+      "hint": "It may be an open ScreenExtend window or one started from a terminal.",
       "quitOther": "Quit the Other Copy"
     },
     "adminSetup": {
@@ -525,7 +525,7 @@
       "body": "ScreenExtend needs administrator approval to finish setting up this PC.",
       "missing": "Missing:",
       "approve": "Approve and Set Up",
-      "working": "Finishing setup…",
+      "working": "Finishing setup...",
       "details": "Details",
       "gap": {
         "driverMissing": "Display driver: not installed",
@@ -536,13 +536,13 @@
         "unknown": "Other system setup"
       },
       "failure": {
-        "declined": "The administrator prompt was dismissed, so nothing was changed.",
+        "declined": "The administrator prompt was dismissed. Nothing was changed.",
         "partial": "Part of the setup did not finish.",
-        "timeout": "Setup is taking longer than expected. Wait a moment, then try again.",
+        "timeout": "Setup is taking longer than expected. Try again in a moment.",
         "crashed": "Setup stopped before it finished.",
         "notStarted": "Setup did not start.",
         "notElevated": "Setup did not get administrator rights.",
-        "busy": "An earlier setup step is still running. Wait a moment, then try again.",
+        "busy": "Setup is still running. Try again in a moment.",
         "failed": "Setup could not run."
       }
     },
@@ -552,9 +552,9 @@
       "missing": "Missing:",
       "optional": "optional",
       "approve": "Set Up",
-      "working": "Setting up…",
+      "working": "Setting up...",
       "details": "Details",
-      "autoChecking": "Checking for changes…",
+      "autoChecking": "Checking for changes...",
       "gap": {
         "screenRecording": "Screen Recording: not allowed",
         "localNetwork": "Local Network: not allowed",
@@ -572,27 +572,27 @@
         "systemAudioViaScreenCapture": "Proceed: system audio still streams, through Screen Recording"
       },
       "note": {
-        "stillMissing": "Some items are still missing. Turn them on in System Settings; this window updates by itself.",
-        "installCancelled": "The administrator prompt was dismissed, so the audio driver was not installed.",
-        "installNeedsReboot": "The audio driver was installed, but macOS needs a restart before it appears.",
+        "stillMissing": "Turn on the missing items in System Settings. This window updates by itself.",
+        "installCancelled": "The administrator prompt was dismissed. The audio driver was not installed.",
+        "installNeedsReboot": "The audio driver was installed. Restart this Mac to use it.",
         "installFailed": "The audio driver could not be installed."
       }
     },
     "driverRestart": {
       "title": "Display Driver Restart Required",
-      "body": "The display driver has built up memory from earlier sessions and needs a restart before new displays can be created reliably. It takes a few seconds and needs administrator approval.",
+      "body": "The display driver needs a restart. It takes a few seconds and needs administrator approval.",
       "usage": "The driver is using {size}.",
-      "restarting": "Restarting the display driver…",
+      "restarting": "Restarting the display driver...",
       "restart": "Restart Driver",
       "exit": "Exit App",
       "failure": {
-        "declined": "The restart was not approved. Restarting the driver needs administrator approval.",
-        "timeout": "The driver did not come back in time. Try again, or restart the computer.",
-        "refused": "Another ScreenExtend host is using the driver. Quit it, then try again.",
-        "notElevated": "The restart did not get administrator rights. Try again and approve the prompt.",
-        "needsReboot": "Windows could not restart the driver while it was in use. Restart the computer to free its memory.",
-        "notInstalled": "The display driver is not installed, so there is nothing to restart.",
-        "failed": "The driver could not be restarted. Try again, or restart the computer."
+        "declined": "The administrator prompt was dismissed. The driver was not restarted.",
+        "timeout": "The driver did not restart in time. Try again or restart the computer.",
+        "refused": "Another copy of ScreenExtend is using the display driver. Quit the other copy.",
+        "notElevated": "Accept the administrator prompt to restart the driver.",
+        "needsReboot": "The driver is in use. Restart the computer.",
+        "notInstalled": "The display driver is not installed.",
+        "failed": "The driver could not be restarted. Try again or restart the computer."
       }
     }
   },
@@ -601,7 +601,7 @@
     "copied": "Copied"
   },
   "configEditor": {
-    "loading": "Loading editor…",
+    "loading": "Loading editor...",
     "problems": "Problems",
     "unsavedBadge": "unsaved changes",
     "actions": {
@@ -620,7 +620,7 @@
     },
     "conflict": {
       "title": "Configuration changed since you started editing",
-      "description": "Settings were changed elsewhere in the app while this document had unsaved edits. Compare the two below, then choose which one to keep.",
+      "description": "Settings changed while you were editing. Choose which version to keep.",
       "mine": "Your edits",
       "mineCaption": "unsaved, in this editor",
       "theirs": "Current configuration",
@@ -647,20 +647,20 @@
     }
   },
   "rearrangeDisplays": {
-    "tooltip": "Drag the displays below to place them around your own screen, then press Apply. Click a device's display to edit it.",
+    "tooltip": "Drag the displays to arrange them, then press Apply. Click a device's display to edit it.",
     "primary": "Main display",
     "screenExtendDisplay": "ScreenExtend display",
-    "loading": "Reading the display layout…",
+    "loading": "Reading the display layout...",
     "loadFailed": "Could not read the display layout: {error}",
     "none": "No displays to arrange.",
     "unavailable": "Displays cannot be rearranged here.",
-    "displaysChanged": "The connected displays changed, so the layout was refreshed.",
-    "changesLost": "A display you moved is no longer connected, so your unsaved moves were reset.",
+    "displaysChanged": "The connected displays changed. The layout was refreshed.",
+    "changesLost": "A display you moved was disconnected. Your unsaved changes were reset.",
     "apply": "Apply",
-    "pending": "The display arrangement has changes that are not applied yet.",
+    "pending": "Your new display arrangement has not been applied yet.",
     "clickToEdit": "Click to edit this device",
     "deviceList": "Devices",
-    "applying": "Applying…",
+    "applying": "Applying...",
     "discardTitle": "Discard changes?",
     "discardDescription": "Your new display arrangement has not been applied yet.",
     "discard": "Discard",
@@ -670,7 +670,7 @@
     "title": "Permanent Link",
     "description": "A join link that never changes, for devices you connect often. Open it on the device and press Connect.",
     "warning": "Anyone with this link can connect to this computer while it is on. Share it only with your own devices.",
-    "noNetwork": "No network address to build the link from. Connect this computer to a network.",
+    "noNetwork": "Connect this computer to a network to create the link.",
     "regenerate": "Regenerate",
     "regenerateTitle": "Regenerate the permanent link?",
     "regenerateDescription": "The current link stops working at once. Devices that saved it need the new one.",
@@ -680,29 +680,29 @@
     "internetTitle": "Anywhere (Internet)",
     "internetConnecting": "connecting to session.screenextend.app",
     "internetUnavailable": "unavailable: {detail}",
-    "internetOff": "Turn on Public Internet Sessions to add an internet link through session.screenextend.app."
+    "internetOff": "Turn on Public Internet Sessions to add an internet link."
   },
   "dashboard": {
     "title": "What network is your device connected to?",
     "noNetworks": "Join or <create>Create</create> a Network (none were found)",
     "displayInUse": {
       "title": "Your display is in use",
-      "body": "This Mac creates its extended display over <b>AirPlay</b>; hence, while a device is connected, no other device can join. Disconnect it from <devices>Devices</devices> to free the display slot.",
-      "requirement": "<b>macOS 10.15 Catalina or later</b> is required for more than one display at a time."
+      "body": "Another device is using this Mac's <b>extended display</b>. Disconnect it from <devices>Devices</devices> to free it up.",
+      "requirement": "Upgrade to <b>macOS 10.15 Catalina</b> to use more than one display."
     }
   },
   "walkthrough": {
     "steps": {
-      "welcome": "ScreenExtend turns any phone, tablet, or laptop into a wireless second monitor for this PC. This covers the basics of the user interface.",
-      "connect": "On the device you want to use as a screen, scan one of these QR codes or open the link. Pick the network the device is on: local Wi-Fi for speed, or \"Anywhere (Internet)\" to join from another network.",
-      "navigation": "Add Device has these join codes, Edit Device allows adjustments of connected screens' scale, orientation and refresh rate, and Settings has networks, security and more.",
-      "session": "Joining devices enter this Session ID and OTP to pair securely. You can refresh the OTP any time from the Settings page.",
-      "theme": "Switch between light, dark, or matching your system theme here.",
-      "account": "Update your name and photo, reset preferences, or exit the app from the profile menu. That's it for the tour; enjoy your extra screen!"
+      "welcome": "ScreenExtend turns any phone, tablet, or laptop into a wireless second monitor. Here are the basics.",
+      "connect": "On the device you want to use as a screen, scan one of these QR codes or open the link. Pick the network the device is on, or \"Anywhere (Internet)\" if it is on another network.",
+      "navigation": "Add Device has the join codes. Edit Device changes each screen's scale, orientation and refresh rate. Settings has networks, security and more.",
+      "session": "Devices enter this Session ID and OTP to join. Refresh the OTP any time in Settings.",
+      "theme": "Switch between light, dark, or system theme here.",
+      "account": "Update your name and photo, reset preferences, or exit the app from the profile menu. Enjoy your extra screen!"
     }
   },
   "configSchema": {
-    "description": "The contents of config.json. Everything the desktop app persists between launches.",
+    "description": "Settings the desktop app saves between launches.",
     "name": {
       "description": "Your account name. Shown in the profile menu and used to name the hosted network."
     },
@@ -715,20 +715,20 @@
       }
     },
     "devices": {
-      "description": "Per-device streaming overrides. Each entry is reapplied when that device rejoins.",
+      "description": "Per-device streaming settings, reapplied when the device rejoins.",
       "item": {
-        "description": "Saved streaming overrides for one device, keyed by its IP address.",
+        "description": "Saved streaming settings for one device.",
         "ip": {
-          "description": "IP address of the device on the local network. This is what the overrides are matched against when the device rejoins."
+          "description": "IP address of the device on the local network."
         },
         "token": {
-          "description": "Trust token the host minted when this device first joined with the code. Devices with a token skip the code prompt on rejoin. Leave empty for devices that predate tokens."
+          "description": "Trust token from the device's first join. Devices with a token rejoin without the code. Empty for devices that joined before tokens existed."
         },
         "name": {
-          "description": "Display name reported by the device. Saved entries normally leave this empty and take the name the device reports when it joins."
+          "description": "Device name. Leave empty to use the name the device reports."
         },
         "scale": {
-          "description": "Display scale in percent: the DPI scaling Windows/macOS applies to the virtual display. 100 is 1:1."
+          "description": "Display scale in percent. 100 is 1:1."
         },
         "orientation": {
           "description": "Orientation of the virtual display created for this device.",
@@ -738,44 +738,44 @@
           }
         },
         "refreshRate": {
-          "description": "Refresh rate of the virtual display, in Hz. Higher is smoother but costs more bandwidth and CPU/GPU."
+          "description": "Refresh rate of the virtual display, in Hz."
         },
         "videoScale": {
-          "description": "Percentage of the display resolution actually encoded and streamed. Lower values trade sharpness for bandwidth."
+          "description": "Percentage of the display resolution that is streamed. Lower uses less bandwidth."
         },
         "videoQuality": {
-          "description": "H.264 quantiser (QP), the number the quality slider shows. Lower means better quality and a larger stream; 1 is near-lossless, 51 is worst. 25 by default."
+          "description": "Video quality (QP), as shown on the quality slider. Lower is better quality. 1 is near-lossless, 51 is worst, 25 is the default."
         },
         "remoteControl": {
           "description": "Let this device control the host with its keyboard, mouse and touch input."
         },
         "pointerScope": {
-          "description": "How far this device's pointer may travel when it has taken pointer lock. Only meaningful when remoteControl is on.",
+          "description": "How far this device's cursor can move. Applies only when remoteControl is on.",
           "enum": {
-            "display": "Clamp the cursor to the display created for this device. It cannot reach a monitor the device's user cannot see.",
-            "all": "Clamp to the union of every attached display, so the cursor can cross onto the host's own monitors. The default, and what dragging a window back off the virtual display needs."
+            "display": "Keep the cursor on this device's display.",
+            "all": "Let the cursor cross onto the host's own monitors. The default."
           }
         },
         "autoFrameRate": {
-          "description": "Let the stream drop below refreshRate on its own when the picture is still or the link is busy. Off, the default, holds the chosen rate and repeats an unchanged frame instead of skipping it."
+          "description": "Let the stream drop below refreshRate when the picture is still or the network is busy. Off by default."
         },
         "adaptiveQuality": {
-          "description": "Treat videoQuality as a floor under an adaptive bitrate that follows the connection, instead of coding every frame at that constant quality. Off, the default, is the fixed form."
+          "description": "Adjust quality to the connection, with videoQuality as the floor. Off by default."
         },
         "nativeDpr": {
           "description": "Render at the pixel ratio the device reports on each join instead of dpr. On by default."
         },
         "autoOrientation": {
-          "description": "Always follow the way the device is held instead of orientation. Off, the default, keeps orientation for the life of a session (a physical rotation is still followed). On by default."
+          "description": "Follow the way the device is held instead of orientation. On by default."
         },
         "systemAudio": {
-          "description": "Stream the host's system audio to this device, on its default output unless audioOutputDeviceId names another. On by default."
+          "description": "Stream the host's system audio to this device. On by default."
         },
         "audioOutputDeviceId": {
-          "description": "Identifier of the audio output on the device that system audio is played through. Empty means the device's default output."
+          "description": "ID of the device speaker that plays system audio. Empty means the device's default speaker."
         },
         "audioOutputDeviceLabel": {
-          "description": "Human-readable label for audioOutputDeviceId, shown in the device settings."
+          "description": "Name of the speaker in audioOutputDeviceId, shown in the device settings."
         },
         "os": {
           "description": "Operating system the device reported when it joined."
@@ -784,10 +784,10 @@
           "description": "Screen size the device reported when it joined, e.g. \"1920x1080\"."
         },
         "dpr": {
-          "description": "Device pixel ratio to render at. Must be at least 1 and no more than maxDpr; higher values give a sharper picture on high-density screens."
+          "description": "Device pixel ratio to render at, from 1 to maxDpr. Higher is sharper."
         },
         "placement": {
-          "description": "Where this device's display sits relative to the main display, in pixels, as last placed on the Devices page. Restored when the device joins again. Leave it out to let the system place it.",
+          "description": "Position of this device's display relative to the main display, in pixels. Leave it out to let the system place it.",
           "x": {
             "description": "Left edge relative to the main display's top-left corner."
           },
@@ -796,19 +796,19 @@
           }
         },
         "maxDpr": {
-          "description": "Highest device pixel ratio this device reported it can display. Reported by the client: changing it by hand has no effect beyond capping dpr."
+          "description": "Highest pixel ratio the device reported. Editing it only caps dpr."
         }
       }
     },
     "knownDevices": {
       "description": "Devices that have joined before, with their ban state.",
       "item": {
-        "description": "A device the host has seen before, used for the known-devices list and for bans.",
+        "description": "A device that has joined before.",
         "token": {
-          "description": "Trust token for this device. Bans and auto-approval are keyed on the token, not the IP."
+          "description": "Trust token for this device. Bans and auto-join use it, not the IP."
         },
         "ip": {
-          "description": "Last IP address this device joined from. Only a display hint."
+          "description": "Last IP address this device joined from. Shown for reference only."
         },
         "name": {
           "description": "Name the device reported when it last joined."
@@ -823,48 +823,48 @@
           "description": "When the device last joined, as milliseconds since the Unix epoch."
         },
         "banned": {
-          "description": "Refuse connections from this device. Banned devices cannot rejoin even with the correct code."
+          "description": "Block this device, even with the correct code."
         }
       }
     },
     "sessionPassword": {
-      "description": "Reserved for a fixed session password. Sessions currently use the rotating six-digit code shown in the app, so this is normally empty."
+      "description": "Reserved for a fixed session password. Normally empty."
     },
     "publicSessionsEnabled": {
-      "description": "Register the session with the ScreenExtend relay so devices on other networks can join. Turning this off restricts joining to your local network."
+      "description": "Let devices on other networks join over the internet."
     },
     "zoomFactor": {
-      "description": "Interface zoom of the desktop app. 1 is 100%; the app's zoom buttons step through 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75 and 2."
+      "description": "Interface zoom of the desktop app. 1 is 100%. The zoom buttons step through 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75 and 2."
     },
     "disableGpuEncode": {
-      "description": "Force CPU-only (software) H.264 encoding instead of the GPU encoder. Not recommended: it raises CPU usage and can cost quality or frame rate."
+      "description": "Encode video on the CPU instead of the GPU. Not recommended."
     },
     "disableLinkGovernor": {
-      "description": "Highest quality and frame rate no matter what: never lower the picture to fit a slow network or a bitrate ceiling (the link governor, the QP ceiling, pacing to a bitrate estimate). Adaptive-quality devices run at their quality setting while it is on. On a slow link the stream may stall instead. Applies to running streams immediately."
+      "description": "Always stream at the highest quality and frame rate, even on a slow network. Applies to running streams immediately."
     },
     "configVersion": {
-      "description": "Which one-time upgrades this file has had. The app sets it; lowering it runs them again (1: devices still at an old default video quality move to 25)."
+      "description": "Which one-time upgrades this file has had. Set by the app. Lowering it runs them again (1: moves devices at an old default video quality to 25)."
     },
     "legacyVolumeKeyProxy": {
-      "description": "macOS 10.15-12.x only. Keeps the hardware volume keys working while the ScreenExtend virtual audio device is the system output."
+      "description": "macOS 10.15-12.x only. Keeps the volume keys working while ScreenExtend Audio is the sound output."
     },
     "walkthroughCompleted": {
       "description": "Whether the onboarding walkthrough has been finished. Set this to false to see it again on the next launch."
     },
     "disconnectGraceSecs": {
-      "description": "How long a device's virtual display survives after it drops off, in seconds. 0 removes the display immediately; the host clamps this to 0-600."
+      "description": "How long a disconnected device's display is kept, in seconds, from 0 to 600. 0 removes it immediately."
     },
     "serverPorts": {
-      "description": "TCP ports the local-network server listens on. Change these if another app already uses 8080/8443; devices must rejoin with the new link afterwards.",
+      "description": "TCP ports for local network connections. Change these if another app uses 8080 or 8443. Devices must rejoin with the new link.",
       "http": {
-        "description": "Plain HTTP port. This is the port in the join URL and QR code."
+        "description": "HTTP port, used in the join link and QR code."
       },
       "https": {
-        "description": "HTTPS port, served with a self-signed certificate. Must differ from the HTTP port."
+        "description": "HTTPS port. Must differ from the HTTP port."
       }
     },
     "hostedNetworkCredentials": {
-      "description": "Credentials for the Wi-Fi network the host can create for devices to join when there is no shared network.",
+      "description": "Name and password for the hosted Wi-Fi network.",
       "name": {
         "description": "Network name (SSID). Must start with \"ScreenExtend\" and be at most 32 characters.",
         "patternError": "The network name must start with \"ScreenExtend\"."
@@ -874,7 +874,7 @@
       }
     },
     "permanentLink": {
-      "description": "A join link that never changes: its session id and OTP are accepted beside the rotating ones while enabled. Anyone with the link can connect.",
+      "description": "A join link that never changes. Anyone with the link can connect.",
       "enabled": {
         "description": "Accept the permanent session id and OTP."
       },
@@ -888,9 +888,9 @@
       }
     },
     "turnConfig": {
-      "description": "TURN relay used when two devices are on different networks and cannot connect directly. Leave the URL empty to disable relaying.",
+      "description": "TURN relay for devices on different networks. Leave the URL empty to turn it off.",
       "urls": {
-        "description": "TURN server URL, e.g. \"turn:turn.example.com:3478\". Several servers can be listed separated by commas. Empty disables the relay.",
+        "description": "TURN server URLs, comma-separated, e.g. \"turn:turn.example.com:3478\". Empty turns off the relay.",
         "patternError": "Must start with \"turn:\" or \"turns:\", or be empty to disable the relay."
       },
       "username": {
@@ -901,7 +901,7 @@
       }
     },
     "stunUrls": {
-      "description": "STUN servers offered to a device that is not already known to be on this subnet, as a comma-separated list. Empty means no STUN at all, which is a valid setting for a host that is only ever joined from the local network. Read once when the host starts, so a change here applies from the next launch; also writable with `ScreenExtend stun set|clear`.",
+      "description": "STUN servers for devices on other networks, comma-separated. Empty turns off STUN. Applies from the next launch.",
       "patternError": "Must start with \"stun:\" or \"stuns:\", or be empty to disable STUN."
     },
     "dontShowAgain": {
@@ -920,9 +920,9 @@
       }
     },
     "driverRepair": {
-      "description": "What ScreenExtend has already tried to do about the Windows display driver since this machine last booted. It gets one install, one reinstall and one restart per boot, so a repair that did not work is not repeated behind another administrator prompt. Clearing the counts here offers those attempts again without a restart.",
+      "description": "Windows display driver repairs tried since this PC started. Each runs once per boot. Clear the counts to allow them again without a restart.",
       "boot": {
-        "description": "Identifies the boot these counts belong to. Counts from an earlier boot are ignored, so a restart clears them; empty means the platform does not report one."
+        "description": "Identifies the boot these counts belong to. A restart clears the counts."
       },
       "install": {
         "description": "Times the driver has been installed this boot."
@@ -937,7 +937,7 @@
   },
   "settings": {
     "pastDevices": {
-      "description": "Every device that has connected to this PC. These devices rejoin automatically without entering the code. Forget a device to require the code again, or ban it to disconnect and block it by its IP address.",
+      "description": "Devices that have connected before rejoin without the code. Forget a device to require the code again, or ban it to disconnect and block it.",
       "empty": "No devices have connected yet.",
       "banPlaceholder": "IP address to ban (e.g. 192.168.1.42)",
       "lastSeen": {
@@ -952,47 +952,47 @@
     "publicSessions": {
       "enabled": "Public sessions enabled",
       "disabled": "Public sessions disabled",
-      "description": "Allow devices to join over the internet via the \"Anywhere (Internet)\" option using session.screenextend.app."
+      "description": "Let devices join over the internet with the \"Anywhere (Internet)\" link."
     },
     "autostart": {
       "enabled": "Start on login enabled",
       "disabled": "Start on login disabled",
-      "description": "Automatically open ScreenExtend when you sign in to your computer."
+      "description": ""
     },
     "hostedNetwork": {
-      "description": "Host a local network for devices to join, useful for speed or when no other network is available.",
+      "description": "Host a Wi-Fi network for devices to join.",
       "passwordTooShort": "A password must have at least {count} characters"
     },
     "disconnectTimeout": {
-      "description": "How long a disconnected device's virtual display is kept before being removed."
+      "description": "How long a disconnected device's display is kept."
     },
     "account": {
       "changePicture": "Change profile picture"
     },
     "zoom": {
-      "description": "Scale the entire interface. You can also use Ctrl and + or − to adjust it, and Ctrl 0 to reset."
+      "description": "Scale the interface, or use Ctrl + and Ctrl −. Ctrl 0 resets."
     },
     "advanced": {
       "description": "TURN relay, server ports, the raw configuration file, and application logs."
     },
     "turn": {
-      "description": "A TURN server relays video when two devices are on different networks and can't connect directly. Free TURN providers include Metered, Twilio, or Cloudflare."
+      "description": "A TURN server relays video for devices on other networks. Free providers include Metered, Twilio and Cloudflare."
     },
     "serverPorts": {
-      "description": "The TCP ports the local-network server listens on for device connections. Change these if another app already uses 8080/8443. Connected devices must rejoin with the updated link after a change."
+      "description": "The TCP ports devices connect to on your local network. Change these if another app uses 8080 or 8443. Connected devices must rejoin with the new link."
     },
     "streamQuality": {
-      "description": "On a network too slow for the stream, ScreenExtend decreases picture quality to accomodate.",
+      "description": "ScreenExtend lowers picture quality on a slow network.",
       "alwaysHighest": "Always use the highest quality and frame rate",
-      "alwaysHighestDescription": "Nothing lowers the picture or the frame rate to fit the network: no quality or bitrate limiting, no pacing to a bitrate estimate, and adaptive-quality devices run at their quality setting. On a slow network the stream may stutter or freeze instead. Applies to streams that are already running as soon as you change it."
+      "alwaysHighestDescription": "Applies to running streams immediately."
     },
     "videoEncoding": {
-      "description": "Screen video is normally encoded by your GPU (NVIDIA, Intel, or AMD), which is fast and light on the CPU.",
+      "description": "Video is encoded by your GPU (NVIDIA, Intel, or AMD).",
       "disableGpu": "Disable GPU video encoding",
-      "disableGpuDescription": "Not recommended. Forces slower CPU-only (software) encoding, which raises CPU usage and can reduce quality or frame rate. Leave this off unless hardware encoding is broken or unavailable. Changing it reconnects active devices."
+      "disableGpuDescription": "Not recommended. Use only if GPU encoding does not work. Changing it reconnects active devices."
     },
     "configFile": {
-      "description": "Edit config.json directly. Hover a key for its description and allowed values, or press Ctrl+Space for suggestions. Saving validates the whole document and applies it immediately; nothing is written unless it is valid."
+      "description": "Edit config.json directly. Hover a key for help or press Ctrl+Space for suggestions. Only valid changes are saved."
     }
   }
 }

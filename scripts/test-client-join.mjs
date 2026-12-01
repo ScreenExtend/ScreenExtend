@@ -10,6 +10,14 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { withI18n } from './client-i18n.mjs';
 
+// the shipped string table, so these checks follow its wording instead of pinning old English
+const STRINGS = JSON.parse(fs.readFileSync(new URL('../src-tauri/src/streamer/static/i18n/en.json', import.meta.url), 'utf8'));
+const sentence = (key, vars) => {
+  let text = key.split('.').reduce((n, k) => n[k], STRINGS);
+  for (const [k, v] of Object.entries(vars || {})) text = text.split('{' + k + '}').join(String(v));
+  return new RegExp('^' + text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
+};
+
 const STATIC = process.argv[2] || 'src-tauri/src/streamer/static';
 const page = fs.readFileSync(STATIC + '/index.html', 'utf8');
 
@@ -576,21 +584,21 @@ async function assertRestored(p, what, errRe) {
 // the relay names it with (X-SE-Error), else by the status, never the server's body.
 for (const [what, whep, want] of [
   ['401 invalid_credentials', [{ status: 401, body: 'invalid session id or OTP (4 attempt(s) left)', headers: { 'X-SE-Error': 'invalid_credentials' } }],
-    /^Invalid session ID or OTP\.$/],
+    sentence('error.invalidCredentials')],
   ['429 otp_locked, Retry-After 31', [{ status: 429, body: 'too many invalid OTP attempts; try again in 31s', headers: { 'X-SE-Error': 'otp_locked', 'Retry-After': '31' } }],
-    /^Too many incorrect codes from this device\. Try again in 31 seconds\.$/],
+    sentence('error.otpLocked', { seconds: 31 })],
   ['429 joins_paused with no Retry-After', [{ status: 429, body: 'join attempts temporarily paused', headers: { 'X-SE-Error': 'joins_paused' } }],
-    /^Too many attempts\. Wait a moment, then try again\.$/],
+    sentence('error.rateLimited')],
   ['403 banned', [{ status: 403, body: 'this device has been banned by the host', headers: { 'X-SE-Error': 'banned' } }],
-    /^This device has been blocked by the host\.$/],
+    sentence('error.banned')],
   ['503 from a relay that sends no code ("host offline")', [{ status: 503, body: 'host offline' }],
-    /^The host is offline\. Make sure ScreenExtend is running on it, then try again\.$/],
+    sentence('error.hostOffline')],
   ['503 display_busy', [{ status: 503, body: 'This Mac creates its extended display over AirPlay ...', headers: { 'X-SE-Error': 'display_busy' } }],
-    /^This Mac can only extend to one device at a time/],
+    sentence('error.displayBusy')],
   ['the network refused the POST (the browser says "Failed to fetch")', [{ reject: 'Failed to fetch' }],
-    /^Could not reach the host\. Check this device's connection, then try again\.$/],
+    sentence('error.network')],
   ['418 with an unknown code', [{ status: 418, body: 'teapot', headers: { 'X-SE-Error': 'something_new' } }],
-    /^The host could not start this session \(error 418\)\.$/],
+    sentence('error.whepPostFailed', { status: 418 })],
 ]) {
   const p = bootPage({ whep });
   await p.advance(10);

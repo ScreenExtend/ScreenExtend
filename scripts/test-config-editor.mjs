@@ -194,7 +194,10 @@ test('every description, enum description and pattern message in the schema reso
   walk(configJsonSchema);
   assert.deepEqual(unresolved, []);
   const localized = localizeSchema(configJsonSchema, t);
-  assert.match(localized.properties.serverPorts.properties.http.description, /join URL/);
+  // localized from its en.json key, whatever that sentence says
+  const httpKey = 'configSchema.serverPorts.http.description';
+  assert.notEqual(t(httpKey), httpKey);
+  assert.equal(localized.properties.serverPorts.properties.http.description, t(httpKey));
 });
 
 console.log('=== secret masking ===');

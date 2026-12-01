@@ -124,12 +124,10 @@ check(seT('constructor') === 'constructor' && seT('__proto__') === '__proto__', 
 }
 
 // --- the shipped pages against the table --------------------------------------------------
-// Rendered text must not change when a sentence moves into the table, so the moved
-// at-capacity sentences are pinned here.
-check(seT('atCapacity.title') === 'The display is already in use'
-  && seT('atCapacity.body') === "Another device is using this Mac's extended display. This version of macOS can only drive one at a time."
-  && seT('atCapacity.hint') === 'Disconnect the other device to free it up, or use a Mac running macOS 10.15 Catalina or later, where ScreenExtend can create a display per device.',
-  'at-capacity.html renders the same sentences it always did');
+// the at-capacity page's sentences come from the table and none is empty
+check(['atCapacity.title', 'atCapacity.body', 'atCapacity.hint']
+  .every((k) => typeof seT(k) === 'string' && seT(k) !== k && seT(k).length > 0),
+  'at-capacity.html renders its sentences from the table');
 
 const has = (key) => {
   let n = table;

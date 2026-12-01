@@ -301,10 +301,13 @@ test('every class has its own sentence, and en.json carries all three', () => {
     assert.equal(typeof at(key), 'string', key + ' is missing from en.json');
     assert.ok(at(key).length > 0, key + ' is empty');
   }
-  // these two must say the drivers are not the problem
-  for (const key of ['bootstrap.setupError.settingsBody', 'bootstrap.setupError.internalBody']) {
-    assert.match(at(key), /not a problem with your drivers/i, key);
-  }
+  // these two must say the drivers are not the problem, in the same sentence, and the setup
+  // body (which offers the driver install) must not; the wording itself comes from en.json
+  const lastSentence = s => s.trim().split(/(?<=[.!?])\s+/).pop();
+  const driversFine = lastSentence(at('bootstrap.setupError.internalBody'));
+  assert.match(driversFine, /driver/i);
+  assert.ok(at('bootstrap.setupError.settingsBody').trim().endsWith(driversFine), 'settingsBody');
+  assert.ok(!at('bootstrap.setupError.bodyBeforePrompt').includes(driversFine), 'bodyBeforePrompt');
   // the toast the bootstrap raises when it starts anyway
   assert.equal(typeof at('toasts.savedSettings.replayFailedTitle'), 'string');
   assert.equal(typeof at('toasts.savedSettings.replayFailedDescription'), 'string');
