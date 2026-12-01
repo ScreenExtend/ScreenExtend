@@ -5452,15 +5452,23 @@ mod tests {
         assert!(g.frame(t(63), 800_000).is_none());
         assert!(g.frame(t(64), 20_000).is_none());
         assert_eq!(g.q(), 15);
-        // noise at 1080p60: ~850 KB a frame. The third in a row steps at once
-        assert!(g.frame(t(65), 850_000).is_none());
-        assert!(g.frame(t(66), 850_000).is_none());
-        let (q, why) = g.frame(t(67), 850_000).expect("steps at the third frame");
+        // a short burst of big frames (a window drag) is not noise: still nothing
+        let last = 65 + u64::from(QP_GOV_FAST_FRAMES) - 1;
+        for k in 65..last {
+            assert!(
+                g.frame(t(k), 850_000).is_none(),
+                "stepped early at frame {k}"
+            );
+        }
+        // noise at 1080p60: ~850 KB a frame. The QP_GOV_FAST_FRAMES-th in a row steps at once
+        let (q, why) = g
+            .frame(t(last), 850_000)
+            .expect("steps once the run is long enough");
         assert!(q > 15 && why.contains("at once"), "{q} {why}");
-        // then waits a window before stepping again
-        assert!(g.frame(t(68), 850_000).is_none());
-        assert!(g.frame(t(69), 850_000).is_none());
-        assert!(g.frame(t(70), 850_000).is_none());
+        // then waits out its cooldown before stepping again
+        assert!(g.frame(t(last + 1), 850_000).is_none());
+        assert!(g.frame(t(last + 2), 850_000).is_none());
+        assert!(g.frame(t(last + 3), 850_000).is_none());
     }
 
     /// What a session encodes at as each side moves, writes counted, as `apply_base_qp` does it

@@ -2922,12 +2922,16 @@ mod tests {
         );
         // the deliberate allow-list of `prompt_gate` callers outside this file: `serve` makes
         // the one first Screen Recording request a headless host would otherwise never make
-        // (without it the app never appears in the Screen Recording list). Any other outside
-        // caller is a new prompting path
+        // (without it the app never appears in the Screen Recording list); and the audio worker
+        // asks again, once, when a rebuild after a system stop is refused for want of Screen
+        // Recording. Any other outside caller is a new prompting path
         gate_callers.sort();
         assert_eq!(
             gate_callers,
-            ["cli.rs::run_serve"],
+            [
+                "cli.rs::run_serve",
+                "mod.rs::ask_again_if_refused_for_permission"
+            ],
             "prompt_gate callers outside permissions.rs"
         );
     }
