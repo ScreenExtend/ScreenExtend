@@ -600,8 +600,8 @@ async fn dispatch(
             }
             (204, "text/plain", String::new(), None, None)
         }
-        // the live relay is not known to forward this (its page is older); handled so one that
-        // does gets the device's speakers listed instead of a 404
+        // the relay forwards this, routed by the page's `?sid=`; an older relay that does not
+        // leaves the device's speakers unlisted, nothing worse
         ("POST", "/audio-outputs") => {
             if !relay_join.is_empty() {
                 server::process_audio_outputs(state, &relay_join, body.as_bytes());

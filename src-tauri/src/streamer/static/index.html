@@ -220,6 +220,16 @@
                 // the user forced fullscreen, so video goes through the native <video> player
                 // instead of WebCodecs
                 FULLSCREEN_FORCED_THROUGH_VIDEO: 1 << 25,
+                // no Pointer Events: input.js drives the same handlers from mouse and touch events
+                POINTER_EVENTS_EMULATED: 1 << 26,
+                // storage refused the device token; it lives in this page load only, so the next
+                // visit is a new device
+                DEVICE_TOKEN_NOT_PERSISTED: 1 << 27,
+                // `/reconfig` answered without naming a session (a relay that lost the route), so
+                // settings, kicks and the output choice are not reaching this page
+                SESSION_UNROUTED: 1 << 28,
+                // the browser refused to play the <video> element until a tap
+                VIDEO_PLAY_BLOCKED: 1 << 29,
             };
             let degradeFlags = 0;
             let suppressedErrors = 0;
@@ -234,6 +244,7 @@
             if (!(window.PointerEvent && ('getCoalescedEvents' in PointerEvent.prototype))) {
                 degrade(DEG.COALESCED_EVENTS_UNAVAILABLE);
             }
+            if (!window.PointerEvent) degrade(DEG.POINTER_EVENTS_EMULATED);
 
             let pc = null;
             let worker = null;
@@ -399,24 +410,54 @@
             }
             var attemptId = mintAttemptId();
 
+            // Stored with the time it was last known held. "Duplicate tab" copies `sessionStorage`
+            // into the new tab while the original still streams on that join; a crashed or
+            // discarded tab leaves one nobody holds. Only the second may be released at load.
+            var JOIN_FRESH_MS = 15000;
+            var joinTouchedAt = 0;
+            function joinSessionId() { return (joinData && joinData.sessionId) || ''; }
             function setJoinId(id) {
                 currentJoinId = id || '';
+                touchStoredJoin();
+            }
+            function touchStoredJoin() {
                 try {
-                    if (currentJoinId) sessionStorage.setItem(JOIN_ID_KEY, currentJoinId);
+                    if (currentJoinId) {
+                        sessionStorage.setItem(JOIN_ID_KEY, JSON.stringify({ id: currentJoinId, at: Date.now(), sid: joinSessionId() }));
+                        joinTouchedAt = nowMs();
+                    }
                     else sessionStorage.removeItem(JOIN_ID_KEY);
                 } catch (_) { noteSuppressed(); }
             }
 
-            function readStoredJoinId() {
-                try { return sessionStorage.getItem(JOIN_ID_KEY) || ''; } catch (_) { noteSuppressed(); return ''; }
+            // `{ id, at }`, or a bare id from a build that stored no time (treated as long held)
+            function parseStoredJoin(raw) {
+                if (!raw) return null;
+                if (raw.charAt(0) !== '{') return { id: raw, at: 0, sid: '' };
+                try {
+                    var rec = JSON.parse(raw);
+                    if (rec && typeof rec.id === 'string' && rec.id) {
+                        return { id: rec.id, at: +rec.at || 0, sid: typeof rec.sid === 'string' ? rec.sid : '' };
+                    }
+                } catch (_) { noteSuppressed(); }
+                return null;
+            }
+            function readStoredJoin() {
+                try { return parseStoredJoin(sessionStorage.getItem(JOIN_ID_KEY) || ''); } catch (_) { noteSuppressed(); return null; }
             }
 
             // Every session-scoped request carries the id. Without one the host answers nothing: it
             // will not guess from the address, which moves under a live session and is recycled.
+            // The session id rides beside it for the cloud relay, which routes by it when its own
+            // cookie is missing, expired or names another host; a host ignores it.
             function withJoin(path) {
                 if (!currentJoinId) return path;
-                return path + (path.indexOf('?') < 0 ? '?' : '&') + 'join=' + encodeURIComponent(currentJoinId);
+                return path + (path.indexOf('?') < 0 ? '?' : '&') + joinParams(currentJoinId, joinSessionId());
             }
+            function joinParams(join, sid) {
+                return 'join=' + encodeURIComponent(join) + (sid ? '&sid=' + encodeURIComponent(sid) : '');
+            }
+            function leaveUrl(join, sid) { return '/leave?' + joinParams(join, sid); }
 
             // A POST that survives the page going away, by the best path this browser has: a
             // beacon, a keepalive fetch, a synchronous XHR (it blocks unload until sent), or an
@@ -449,17 +490,20 @@
             function releaseJoin(id) {
                 var join = id || currentJoinId;
                 if (!join) return;
-                sendGoodbye('/leave?join=' + encodeURIComponent(join));
+                sendGoodbye(leaveUrl(join, joinSessionId()));
                 if (join === currentJoinId) setJoinId('');
             }
 
-            // A reloaded tab still has the previous session's id, and the host is holding that
-            // display for a rejoin that will never come: one beacon saves the whole grace.
+            // A tab restored after a crash still has the previous session's id, and the host is
+            // holding that display for a rejoin that will never come: one beacon saves the whole
+            // grace. A fresh one is a duplicated tab whose original still streams on it: forget it
+            // without a word, or the copy takes the original's display down.
             (function releaseStaleJoin() {
-                var stale = readStoredJoinId();
+                var stale = readStoredJoin();
                 if (!stale) return;
                 setJoinId('');
-                sendGoodbye('/leave?join=' + encodeURIComponent(stale));
+                if (Date.now() - stale.at < JOIN_FRESH_MS) return;
+                sendGoodbye(leaveUrl(stale.id, stale.sid));
             })();
 
             let reconfigPoll = null;
@@ -682,6 +726,7 @@
                 if (statsPoll) { clearInterval(statsPoll); statsPoll = null; }
                 clearReconfigWatchdog();
                 if (icePending) { liveHeld = true; return; }
+                if (!webcodecsPainted) armVideoPaintCheck();
                 reconfiguring = false;
                 loadingEl.classList.remove('show');
                 dropStaleCanvas();
@@ -704,6 +749,54 @@
                 // in joinData): more samples, taken now that the page is foregrounded and painting.
                 getRefreshRate(REFRESH_REFINE_SAMPLES).then(
                     (r) => noteRefinedRefreshRate(clampRefresh(r)), noteSuppressed);
+            }
+
+            // The <video> path is the floor, so nothing demotes it, and a browser whose WebRTC
+            // stack cannot decode the stream would sit on a black stage that looks live. Once the
+            // stage goes live on it, a picture has this long to show, counted only while the page
+            // is visible, not waiting on the host and not waiting on a tap to play.
+            const VIDEO_PAINT_DEADLINE_MS = 15000;
+            let videoPaintTimer = 0;
+            function clearVideoPaintCheck() {
+                if (videoPaintTimer) { clearTimeout(videoPaintTimer); videoPaintTimer = 0; }
+            }
+            function armVideoPaintCheck() {
+                clearVideoPaintCheck();
+                videoPaintTimer = setTimeout(function () {
+                    videoPaintTimer = 0;
+                    if (!isLive || kicked || webcodecsPainted) return;
+                    if (videoShowsFrames() || fallbackStats.painted > 0) return;
+                    if (reconfiguring || picturePending || document.visibilityState !== 'visible' ||
+                        unmuteBtn.style.display === 'block') {
+                        armVideoPaintCheck();
+                        return;
+                    }
+                    // The element's size is not the only evidence: an engine can decode while
+                    // reporting no size yet. Frames the receiver decoded count as a picture.
+                    const checkedPc = pc;
+                    videoFramesDecoded(checkedPc).then(function (n) {
+                        if (pc !== checkedPc || !isLive || kicked || webcodecsPainted) return;
+                        if (n > 0 || videoShowsFrames() || fallbackStats.painted > 0) return;
+                        linkLost(seT('error.noPicture'));
+                    }, noteSuppressed);
+                }, VIDEO_PAINT_DEADLINE_MS);
+            }
+            // the receiver's decoded-frame count, or -1 when the stats cannot say
+            function videoFramesDecoded(peer) {
+                try {
+                    if (!peer || typeof peer.getStats !== 'function') return Promise.resolve(-1);
+                    return Promise.resolve(peer.getStats()).then(function (rep) {
+                        let n = 0;
+                        let known = false;
+                        rep.forEach(function (s) {
+                            if (s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video') && typeof s.framesDecoded === 'number') {
+                                known = true;
+                                n += s.framesDecoded;
+                            }
+                        });
+                        return known ? n : -1;
+                    }, function () { noteSuppressed(); return -1; });
+                } catch (_) { noteSuppressed(); return Promise.resolve(-1); }
             }
 
             async function startReconfigPoll() {
@@ -730,16 +823,26 @@
                 const startedAt = nowMs();
                 let payload = null;
                 let unreachable = false;
+                let unrouted = false;
                 try {
                     const r = await fetch(withJoin('/reconfig'));
-                    if (r.ok) payload = await r.json();
-                    else if (r.status >= 502 && r.status <= 504) unreachable = true;
+                    if (r.ok) {
+                        // An answer with no body is a relay that took the request and found no
+                        // session for it: the link is up, the route is not. Not a refusal, so it
+                        // never ends a session the data channel says is alive.
+                        const text = await r.text();
+                        try { payload = text ? JSON.parse(text) : null; } catch (_) { payload = null; }
+                        if (!payload || typeof payload !== 'object') { payload = null; unrouted = true; }
+                    } else if (r.status >= 502 && r.status <= 504) unreachable = true;
                 } catch (_) {
                     unreachable = nowMs() - startedAt < REFUSED_MS;
                 }
                 if (kicked || reconfiguring || !isLive) return;
+                if (unrouted) degrade(DEG.SESSION_UNROUTED);
                 if (payload) {
+                    undegrade(DEG.SESSION_UNROUTED);
                     markAlive();
+                    if (nowMs() - joinTouchedAt > 5000) touchStoredJoin();
                     applyReconfig(payload);
                 } else {
                     refusedStreak = unreachable ? refusedStreak + 1 : 0;
@@ -1175,6 +1278,11 @@
                 if (gestureHandler) return;
                 gestureHandler = () => {
                     if (!locked) return;
+                    // What only a gesture may restart, retried on every tap: an AudioContext iOS
+                    // suspended or interrupted (a call, Siri) and a screen wake lock that was
+                    // refused, or the phone locks mid-session and the sound stays off.
+                    try { if (window.SEAudio && SEAudio.resume) SEAudio.resume(); } catch (_) { noteSuppressed(); }
+                    if (!wakeLockHeld() && !wakeLockPending) { try { enableNoSleep(); } catch (_) { noteSuppressed(); } }
                     // a dialog is up: the user is reaching for the page, not the stage
                     if (modalSuspend) return;
                     if (!fullscreenMode) {
@@ -1449,9 +1557,18 @@
             function sendLeave() {
                 if (leaveSent) return;
                 leaveSent = true;
-                restorePreJoinPage('', false);
+                restorePreJoinPage('', handingOff);
             }
             window.addEventListener('pagehide', sendLeave);
+            // A page the back/forward cache brings back ran `pagehide` already: without this it
+            // never says goodbye again, and its next session's display outlives the tab by the
+            // whole grace. A fresh attempt id too, since the old one's join was released.
+            window.addEventListener('pageshow', function (e) {
+                if (!e || !e.persisted) return;
+                leaveSent = false;
+                handingOff = false;
+                attemptId = mintAttemptId();
+            });
 
             // `/ice-config` answers with the servers and the host's view of where this client is,
             // the only reliable source for whether the session will be relayed. An older host sends
@@ -1766,12 +1883,20 @@
                 };
             }
 
+            // An AbortError is a load the next `srcObject` interrupted, which plays on its own; only
+            // a refusal (autoplay policy, iOS Low Power Mode) needs the tap, and the host hears of it.
             function tryPlay() {
-                const p = video.play();
-                if (p && p.catch) {
-                    p.catch(() => {
+                let p;
+                try { p = video.play(); } catch (_) { noteSuppressed(); return; }
+                if (p && p.then) {
+                    p.then(function () { undegrade(DEG.VIDEO_PLAY_BLOCKED); }, function (err) {
+                        if (err && err.name === 'AbortError') return;
+                        degrade(DEG.VIDEO_PLAY_BLOCKED);
                         unmuteBtn.style.display = 'block';
-                        unmuteBtn.onclick = () => video.play().then(() => { unmuteBtn.style.display = 'none'; }).catch(() => {});
+                        unmuteBtn.onclick = () => video.play().then(() => {
+                            unmuteBtn.style.display = 'none';
+                            undegrade(DEG.VIDEO_PLAY_BLOCKED);
+                        }).catch(noteSuppressed);
                     });
                 }
             }
@@ -1801,6 +1926,7 @@
                 try { if (window.RemoteInput) RemoteInput.teardown(); } catch (_) { noteSuppressed(); }
                 if (transformWatchdog) { clearTimeout(transformWatchdog); transformWatchdog = null; }
                 if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+                clearVideoPaintCheck();
                 if (statsPoll) { clearInterval(statsPoll); statsPoll = null; }
                 if (liveWatch) { clearInterval(liveWatch); liveWatch = null; }
                 if (reconfigPoll) { clearTimeout(reconfigPoll); reconfigPoll = null; }
@@ -2246,6 +2372,10 @@
             const TRANSFORM_START_TIMEOUT_MS = 2500;
             const FRAME_WATCHDOG_MS = 5000;
             const WHEP_TIMEOUT_MS = 10000;
+            // Through the cloud relay the answer crosses two more legs, and the relay waits 15 s
+            // for the host: past that it answers 504 itself, which the page retries once. Aborting
+            // at 10 s threw that answer away and spent the retry on a host still building.
+            const RELAYED_WHEP_TIMEOUT_MS = 17000;
             // The host closes a join whose connection never came up after 20 s (its
             // FIRST_BYTE_WINDOW) and takes its display down, and nothing reaches the page to say
             // so: ICE never formed. This is the page's half of the same deadline.
@@ -2313,17 +2443,55 @@
                 const msg = String(err.message || '');
                 if (msg === ANSWER_TIMEOUT_TEXT) return msg;
                 if (msg === seT('error.invalidCredentials')) return msg;
+                if (err.noDecoder) return msg;
                 if (/Failed to fetch|NetworkError|network error|Load failed/i.test(msg)) return seT('error.network');
                 return seT('error.connectionFailed');
+            }
+
+            // Whether this browser can receive H.264 over WebRTC. `getCapabilities` is missing on
+            // older engines and can list nothing before a codec plug-in is fetched, so only a
+            // non-empty list without H.264 is a "no".
+            function browserReceivesH264() {
+                try {
+                    if (typeof RTCRtpReceiver === 'undefined' || typeof RTCRtpReceiver.getCapabilities !== 'function') return true;
+                    const caps = RTCRtpReceiver.getCapabilities('video');
+                    const codecs = caps && caps.codecs;
+                    if (!codecs || !codecs.length) return true;
+                    return codecs.some(function (c) { return /^video\/h264$/i.test((c && c.mimeType) || ''); });
+                } catch (_) { noteSuppressed(); return true; }
+            }
+            // Candidates this browser offered on the current connection. None at all, when it then
+            // fails, is a browser or extension blocking WebRTC (Brave's and uBlock's WebRTC
+            // shields, an enterprise policy), which "connection failed" leaves the user to guess.
+            let localCandidates = 0;
+            function connectFailedText() {
+                return seT(localCandidates === 0 ? 'error.webrtcBlocked' : 'error.connectionFailed');
             }
 
             // A host-side failure (no answer in time, a refused POST, a dropped connection) says
             // nothing about this browser's decoder: one retry on the same tier with the join id
             // held, then an error with the join kept, never a third offer on the <video> tier.
             let answerRetried = false;
+            // A request that never reached anything (a refused or reset connection) is cheaper to
+            // retry than a host failure, and after a relay or proxy restart it is routine: every
+            // keep-alive socket the browser pooled is dead, and a POST is not retried on a fresh
+            // one for it, so one retry can land on a second dead socket. A few, spaced out.
+            const NETWORK_RETRIES = 3;
+            const NETWORK_RETRY_STEP_MS = 400;
+            let networkRetries = 0;
+            function isNetworkError(err) {
+                return !!err && !err.httpStatus && /Failed to fetch|NetworkError|network error|Load failed/i.test(String(err.message || ''));
+            }
             function setupFailureAction(err, s) {
                 const msg = (err && err.message) || '';
                 if ((err && err.httpStatus === 401) || msg === seT('error.invalidCredentials')) return 'error';
+                // A refusal (rate limit, bad request, banned) says nothing about the decoder either:
+                // demoting to <video> would offer again into the same refusal and spend another slot
+                // of the limit that refused it.
+                if (err && err.httpStatus >= 400 && err.httpStatus <= 499) return 'error';
+                // nothing this browser can decode would change it
+                if (err && err.noDecoder) return 'error';
+                if (isNetworkError(err) && (s.networkRetries || 0) < NETWORK_RETRIES) return 'retry-network';
                 const hostSide = msg === ANSWER_TIMEOUT_TEXT || (err && err.httpStatus >= 500 && err.httpStatus <= 599) || /^WHEP POST failed: 5\d\d|Failed to fetch|NetworkError|network error/i.test(msg);
                 if (hostSide) return s.answerRetried ? 'error' : 'retry';
                 if (s.webcodecsTier) return 'video';
@@ -2365,12 +2533,29 @@
                         preparedWorker = await makeTransformWorker();
                         if (stale()) { try { preparedWorker.terminate(); } catch (_) { noteSuppressed(); } return; }
                     }
-                    const pcConfig = { iceServers, bundlePolicy: 'max-bundle' };
+                    // The host sends H.264 and nothing else. A browser that cannot receive it
+                    // (Chromium built without proprietary codecs, Firefox without its OpenH264
+                    // plug-in) would connect and show black for good, so it is told now. Only a
+                    // list that is present and names other codecs counts as "no".
+                    if (!browserReceivesH264()) {
+                        const e = new Error(seT('error.noH264'));
+                        e.noDecoder = true;
+                        throw e;
+                    }
+                    // `unified-plan` is the default everywhere current; Chrome 69-71 defaulted to
+                    // Plan B, where `addTransceiver` throws, and newer engines ignore the key.
+                    const pcConfig = { iceServers, bundlePolicy: 'max-bundle', sdpSemantics: 'unified-plan' };
                     if (webcodecs && !useScriptTransform) {
                         pcConfig.encodedInsertableStreams = true;
                         pcConfig.forceEncodedVideoInsertableStreams = true;
                     }
                     pc = new RTCPeerConnection(pcConfig);
+                    localCandidates = 0;
+                    try {
+                        pc.addEventListener('icecandidate', function (ev) {
+                            if (ev && ev.candidate && ev.candidate.candidate) localCandidates++;
+                        });
+                    } catch (_) { noteSuppressed(); }
                     const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
                     try {
                         if (window.RemoteInput) {
@@ -2683,7 +2868,7 @@
                             // the <video> path has no WebCodecs frame to wait for, forced or not
                             if (!webcodecs) liveOnConnect();
                         } else if (s === 'failed') {
-                            linkLost(seT('error.connectionFailed'));
+                            linkLost(connectFailedText());
                         }
                     };
                     pc.onconnectionstatechange = () => {
@@ -2759,7 +2944,7 @@
                         whepOpts.signal = whepAbort.signal;
                         whepTimer = setTimeout(function () {
                             try { whepAbort.abort(); } catch (_) { noteSuppressed(); }
-                        }, WHEP_TIMEOUT_MS);
+                        }, netConfig.relayed === true ? RELAYED_WHEP_TIMEOUT_MS : WHEP_TIMEOUT_MS);
                     }
                     let resp;
                     try {
@@ -2778,10 +2963,11 @@
                     if (!resp.ok) throw whepRefusal(resp, await resp.text());
                     // an answer arrived, so a later lost one gets its own retry
                     answerRetried = false;
+                    networkRetries = 0;
                     // read before anything can return: the join was accepted, and a rejoin (the
                     // trickle one below included) presents this token instead of the OTP
                     const issuedToken = resp.headers.get('X-Device-Token');
-                    if (issuedToken) { try { localStorage.setItem(DEVICE_TOKEN_KEY, issuedToken); } catch (_) { noteSuppressed(); } }
+                    if (issuedToken) writeDeviceToken(issuedToken, joinData.sessionId);
                     let trickleResource = null;
                     try { trickleResource = resp.headers.get('Location'); } catch (_) { noteSuppressed(); }
                     // The session's name: `X-Join-Id`, or the same id at the end of the WHEP
@@ -2827,7 +3013,7 @@
                     connectDeadline = setTimeout(function () {
                         connectDeadline = 0;
                         if (stale() || iceEverConnected) return;
-                        linkLost(seT('error.connectionFailed'));
+                        linkLost(connectFailedText());
                     }, CONNECT_DEADLINE_MS);
 
                     try {
@@ -2859,9 +3045,19 @@
                     if (stale()) { noteSuppressed(); return; }
                     const action = setupFailureAction(err, {
                         answerRetried: answerRetried,
+                        networkRetries: networkRetries,
                         webcodecsTier: preferWebCodecs && canWebCodecs && !usingFallback && !forceFullscreen,
                     });
-                    if (action === 'retry') {
+                    if (action === 'retry-network') {
+                        networkRetries++;
+                        console.warn('[join] ' + errorText(err) + ', offering again (' + networkRetries + '/' + NETWORK_RETRIES + ')');
+                        const retryGen = startGen;
+                        setTimeout(function () {
+                            // a teardown, a kick or a newer start in between owns the session now
+                            if (retryGen !== startGen || kicked) return;
+                            start(preferWebCodecs, true);
+                        }, NETWORK_RETRY_STEP_MS * networkRetries);
+                    } else if (action === 'retry') {
                         answerRetried = true;
                         console.warn('[join] ' + errorText(err) + ', offering again on the same video path');
                         start(preferWebCodecs, true);
@@ -2894,18 +3090,86 @@
                 // its own parameter: the plain toggle defaults on, and must never turn force on
                 if (fullscreenOptionKind === 'force') u.searchParams.set('ffs', fullscreenModeInput.checked ? '1' : '0');
                 else u.searchParams.set('fs', fullscreenMode ? '1' : '0');
+                // The https origin has its own storage, so what makes this the same device goes
+                // along: the token, the join this tab holds (the host continues it instead of
+                // building a second display) and the hidden compatibility card. In the fragment,
+                // which no request carries, and stripped from the address bar on arrival.
+                u.hash = handoffFragment(readDeviceToken(id), currentJoinId, compatPrefHidden());
                 return u.toString();
+            }
+            function handoffFragment(token, join, compatHidden) {
+                const parts = [];
+                if (token) parts.push('se-t=' + encodeURIComponent(token));
+                if (join) parts.push('se-j=' + encodeURIComponent(join));
+                if (compatHidden) parts.push('se-c=1');
+                return parts.length ? '#' + parts.join('&') : '';
+            }
+            // the handed-over values, and what is left of the fragment once they are taken out
+            // (`#debug` and `#present=` stay)
+            function parseHandoff(hash) {
+                const out = { token: '', join: '', compatHidden: false, found: false, rest: '' };
+                const keep = [];
+                String(hash || '').replace(/^#/, '').split('&').forEach(function (part) {
+                    if (!part) return;
+                    const eqAt = part.indexOf('=');
+                    const k = eqAt < 0 ? part : part.slice(0, eqAt);
+                    let v = '';
+                    try { v = eqAt < 0 ? '' : decodeURIComponent(part.slice(eqAt + 1)); } catch (_) { noteSuppressed(); }
+                    if (k === 'se-t') { out.found = true; if (/^[A-Za-z0-9_-]{1,128}$/.test(v)) out.token = v; }
+                    else if (k === 'se-j') { out.found = true; if (/^[0-9a-f]{32}$/.test(v)) out.join = v; }
+                    else if (k === 'se-c') { out.found = true; out.compatHidden = v === '1'; }
+                    else keep.push(part);
+                });
+                out.rest = keep.length ? '#' + keep.join('&') : '';
+                return out;
+            }
+            var handoffCompatHidden = false;
+            // Leaving for the https page hands the join over instead of releasing it: `pagehide`
+            // would otherwise tell the host this device left, and the https page would build a
+            // new display for what it takes to be a new device.
+            let handingOff = false;
+            function goToHttps(href) {
+                handingOff = true;
+                // a navigation the user stops never fires `pagehide`: the next real one releases
+                setTimeout(function () { handingOff = false; }, 10000);
+                location.href = href;
+            }
+
+            // "Stay on HTTP" is remembered on this origin: the card does not come back on every
+            // visit, or at every Connect.
+            const HTTPS_DISMISS_KEY = 'se.https.stayOnHttp';
+            function httpsDismissed() {
+                try { return localStorage.getItem(HTTPS_DISMISS_KEY) === '1'; } catch (_) { noteSuppressed(); return false; }
+            }
+            function rememberHttpsDismissed() {
+                httpsUpgradeOffered = true;
+                try { localStorage.setItem(HTTPS_DISMISS_KEY, '1'); } catch (_) { noteSuppressed(); }
+            }
+            // Whether a secure context would give this browser the WebCodecs path. WebCodecs itself
+            // is hidden on plain HTTP, so it cannot be probed here, but handing a canvas to a worker
+            // is not secure-context gated and the path needs it: a browser without it (Safari before
+            // 16.4, Chrome before 69, Firefox before 105) gains nothing from HTTPS but a
+            // certificate warning.
+            function httpsWouldHelp() {
+                return typeof canvas.transferControlToOffscreen === 'function';
+            }
+            function httpsOfferable() {
+                return location.protocol === 'http:' &&
+                    !(typeof window.isSecureContext === 'boolean' && window.isSecureContext) &&
+                    httpsWouldHelp() && !httpsDismissed();
             }
             async function offerHttpsUpgrade() {
                 loadingEl.classList.remove('show');
+                httpsUpgradeOffered = true;
                 const href = await httpsUrl();
                 withModal((close) => {
-                    document.getElementById('goHttps').onclick = () => { close(); location.href = href; };
+                    document.getElementById('goHttps').onclick = () => { close(); goToHttps(href); };
                     document.getElementById('dismiss').onclick = () => {
                         modal.classList.remove('show');
                         close();
+                        rememberHttpsDismissed();
                         loadingEl.classList.add('show');
-                        start(false);
+                        start(false, true);
                     };
                     modal.classList.add('show');
                 });
@@ -2914,21 +3178,22 @@
             // `keepJoin` is true so a reconnect after a lost link presents the join this tab still
             // holds instead of asking for a second display. The id is empty on a first join, after
             // a reload and after a kick; an id the host does not honour is a new join too.
+            // The HTTPS card is offered at most once per page load, and never once declined.
             function beginStreaming() {
-                if (location.protocol === 'http:' && !canWebCodecs) offerHttpsUpgrade();
+                if (!canWebCodecs && !httpsUpgradeOffered && httpsOfferable()) offerHttpsUpgrade();
                 else start(true, true);
             }
 
             let httpsUpgradeOffered = false;
             async function offerHttpsOnLoad() {
                 if (httpsUpgradeOffered) return;
-                if (location.protocol !== 'http:') return;
+                if (!httpsOfferable()) return;
                 if (typeof compatBlocked !== 'undefined' && compatBlocked) return;
                 httpsUpgradeOffered = true;
                 const href = await httpsUrl();
                 withModal((close) => {
-                    document.getElementById('goHttps').onclick = () => { close(); location.href = href; };
-                    document.getElementById('dismiss').onclick = () => { modal.classList.remove('show'); close(); };
+                    document.getElementById('goHttps').onclick = () => { close(); goToHttps(href); };
+                    document.getElementById('dismiss').onclick = () => { modal.classList.remove('show'); close(); rememberHttpsDismissed(); };
                     modal.classList.add('show');
                 });
             }
@@ -2958,9 +3223,55 @@
                 fullscreenModeInput.checked = false;
             }
             if (fullscreenOptionHidden) document.getElementById('fsToggle').style.display = 'none';
+            // The device token is what a rejoin presents instead of the OTP and what the host keys
+            // this device's settings by. Storage only keeps it between visits: this page load holds
+            // it in memory, so a browser that refuses storage (cookies blocked, an old private
+            // window) still continues the same session on a reconnect or a settings change instead
+            // of the host building a new display for a new device each time.
+            //
+            // Kept per session id as well, because every host shares the cloud relay's origin and
+            // each one issues its own token: one slot meant joining host B overwrote host A's.
             const DEVICE_TOKEN_KEY = 'se.deviceToken';
-            function readDeviceToken() {
+            const DEVICE_TOKENS_KEY = 'se.deviceTokens';
+            const DEVICE_TOKENS_MAX = 16;
+            let deviceTokenMem = '';
+            let deviceTokenMemSession = '';
+            function readTokenMap() {
+                try {
+                    const m = JSON.parse(localStorage.getItem(DEVICE_TOKENS_KEY) || '{}');
+                    return (m && typeof m === 'object' && !Array.isArray(m)) ? m : {};
+                } catch (_) { noteSuppressed(); return {}; }
+            }
+            function readDeviceToken(sessionId) {
+                const sid = sessionId || joinSessionId();
+                if (deviceTokenMem && (!sid || !deviceTokenMemSession || deviceTokenMemSession === sid)) return deviceTokenMem;
+                if (sid) {
+                    const m = readTokenMap();
+                    if (m[sid] && typeof m[sid].t === 'string') return m[sid].t;
+                }
                 try { return localStorage.getItem(DEVICE_TOKEN_KEY) || ''; } catch (_) { noteSuppressed(); return ''; }
+            }
+            function writeDeviceToken(token, sessionId) {
+                if (!token) return;
+                deviceTokenMem = token;
+                deviceTokenMemSession = sessionId || '';
+                try {
+                    localStorage.setItem(DEVICE_TOKEN_KEY, token);
+                    if (sessionId) {
+                        const m = readTokenMap();
+                        m[sessionId] = { t: token, at: Date.now() };
+                        const keys = Object.keys(m);
+                        if (keys.length > DEVICE_TOKENS_MAX) {
+                            keys.sort(function (a, b) { return ((m[a] && m[a].at) || 0) - ((m[b] && m[b].at) || 0); });
+                            for (let i = 0; i < keys.length - DEVICE_TOKENS_MAX; i++) delete m[keys[i]];
+                        }
+                        localStorage.setItem(DEVICE_TOKENS_KEY, JSON.stringify(m));
+                    }
+                    undegrade(DEG.DEVICE_TOKEN_NOT_PERSISTED);
+                } catch (_) {
+                    noteSuppressed();
+                    degrade(DEG.DEVICE_TOKEN_NOT_PERSISTED);
+                }
             }
             try {
                 if (fullscreenOptionHidden) fullscreenModeInput.checked = false;
@@ -3072,10 +3383,21 @@
                     try { localStorage.setItem(fullscreenOptionKey, fs); } catch (_) { noteSuppressed(); }
                 }
 
+                // What the http page handed over (`httpsUrl`). A token this origin already holds for
+                // the session wins: it is the one this origin's host settings were saved under.
+                const handoff = parseHandoff(location.hash || '');
+                if (handoff.token && !readDeviceToken(sessionInput.value.trim())) {
+                    writeDeviceToken(handoff.token, sessionInput.value.trim());
+                }
+                if (handoff.join && !currentJoinId) setJoinId(handoff.join);
+                // applied by the compatibility gate, which runs after the key it writes exists
+                handoffCompatHidden = handoff.compatHidden;
+
                 const consumed = ['otp', 'name', 'fs', 'ffs'];
-                if (consumed.some((k) => params.has(k))) {
+                if (consumed.some((k) => params.has(k)) || handoff.found) {
                     const clean = new URL(window.location.href);
                     consumed.forEach((k) => clean.searchParams.delete(k));
+                    clean.hash = handoff.rest;
                     history.replaceState(null, '', clean.toString());
                 }
 
@@ -3157,9 +3479,9 @@
                 }
                 // `httpsFixable`: on an http page the compat gate hides this row and offers HTTPS
                 // instead (a secure context is the precondition for both fast paths). Not on
-                // `http://localhost`, already a secure context: the rows are all the user gets.
-                const httpsFixable = location.protocol === 'http:' &&
-                    !(typeof window.isSecureContext === 'boolean' && window.isSecureContext);
+                // `http://localhost`, already a secure context, not where HTTPS cannot help, and not
+                // once "Stay on HTTP" was chosen: there the rows are all the user gets.
+                const httpsFixable = httpsOfferable();
                 if (!canWebCodecs) {
                     unsupported.push({
                         name: 'WebCodecs video',
@@ -3185,12 +3507,6 @@
                     unsupported.push({
                         name: 'WebRTC data channels',
                         description: seT('compat.api.dataChannels'),
-                        severity: 'optional',
-                    });
-                } else if (!window.PointerEvent) {
-                    unsupported.push({
-                        name: 'Pointer Events',
-                        description: seT('compat.api.pointerEvents'),
                         severity: 'optional',
                     });
                 }
@@ -3237,6 +3553,7 @@
             }
 
             (function compatGate() {
+                if (handoffCompatHidden) setCompatPrefHidden(true);
                 const params = new URL(window.location.href).searchParams;
                 if (params.has('resetprefs')) {
                     setCompatPrefHidden(false);
@@ -3365,6 +3682,7 @@
                 leaveSent = false;
                 usingFallback = false;
                 answerRetried = false;
+                networkRetries = 0;
                 reconfigEpoch = null;
                 kickEpoch = null;
                 connectBtn.disabled = true;
@@ -3407,6 +3725,21 @@
 
                 beginStreaming();
             });
+            window.__seMainReady = true;
+        </script>
+        <script>
+            // ES5 on purpose. The script above needs `async` functions: an engine older than that
+            // (iOS 10.2, old smart-TV and Android WebViews) cannot parse it, runs none of it, and
+            // would leave a form whose Connect button never enables and says nothing.
+            (function () {
+                if (window.__seMainReady) return;
+                var el = document.getElementById('errorMessage');
+                if (!el) return;
+                var text = 'This browser is too old to run ScreenExtend.';
+                try { if (typeof seT === 'function') text = seT('error.browserUnsupported'); } catch (e) {}
+                el.textContent = text;
+                el.className += ' show';
+            })();
         </script>
     </body>
 </html>

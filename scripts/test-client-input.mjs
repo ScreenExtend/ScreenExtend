@@ -553,6 +553,80 @@ if (WRITE) {
   fail('no fixture at ' + FIXTURE + '; run with --write');
 }
 
+// No Pointer Events (iOS 12, Safari 12): mouse and touch events drive the same handlers, so a
+// tap and a click reach the host as the same frames a pointer would send.
+{
+  const out = [];
+  const reg = [];
+  const surfaceEl = {
+    clientWidth: 1280, clientHeight: 720, style: {}, value: '',
+    addEventListener: (...a) => reg.push(a), removeEventListener() {},
+    focus() {}, blur() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+  };
+  const c2 = {
+    console: { log() {}, warn() {}, error() {} },
+    performance: { now: () => 1000, timeOrigin: 1_700_000_000_000 },
+    setInterval: () => 1, clearInterval() {}, setTimeout: () => 0, clearTimeout() {},
+    TextEncoder,
+    MessageChannel: class { constructor() { this.port2 = {}; this.port1 = { postMessage() {} }; } },
+    navigator: { maxTouchPoints: 5, keyboard: { lock() {} } },
+    document: {
+      addEventListener: (...a) => reg.push(a), removeEventListener() {},
+      pointerLockElement: null, visibilityState: 'visible', getElementById: () => surfaceEl,
+    },
+    localStorage: { getItem: () => null, setItem() {} },
+  };
+  c2.window = c2;
+  c2.self = c2;
+  c2.innerWidth = 1280; c2.innerHeight = 720; c2.devicePixelRatio = 2;
+  c2.addEventListener = (...a) => reg.push(a);
+  vm.createContext(c2);
+  vm.runInContext(src, c2, { filename: 'input.js' });
+  const chans = {};
+  c2.RemoteInput.setup({
+    createDataChannel(label) {
+      chans[label] = {
+        label, readyState: 'open', bufferedAmount: 0, binaryType: '', onmessage: null, onopen: null, onclose: null,
+        send(buf) { out.push({ label, bytes: new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength || buf.length).slice() }); },
+        close() {},
+      };
+      return chans[label];
+    },
+  });
+  if (chans.reliable && chans.reliable.onopen) chans.reliable.onopen();
+  if (c2.RemoteInput.setSuspended) c2.RemoteInput.setSuspended(false);
+  const fire2 = (type, ev) => reg.filter((l) => l[0] === type).forEach((l) => l[1](Object.assign({ preventDefault() {}, stopPropagation() {} }, ev)));
+  const frames = (op) => out.filter((f) => f.bytes[0] === op).map((f) => new DataView(f.bytes.buffer, f.bytes.byteOffset, f.bytes.byteLength));
+  eq('no Pointer Events: mouse and touch listeners are installed', ['mousedown', 'mousemove', 'mouseup', 'touchstart', 'touchmove', 'touchend', 'touchcancel'].every((t) => reg.some((l) => l[0] === t)), true);
+
+  out.length = 0;
+  fire2('mousedown', { button: 0, buttons: 1, clientX: 640, clientY: 360 });
+  fire2('mouseup', { button: 0, buttons: 0, clientX: 640, clientY: 360 });
+  const md = frames(OP.POINTER_DOWN);
+  const mu = frames(OP.POINTER_UP);
+  eq('a click: one POINTER_DOWN and one POINTER_UP', md.length + '/' + mu.length, '1/1');
+  if (md.length) {
+    eq('a click: source mouse', md[0].getUint8(1), 0);
+    eq('a click: primary button pressed', md[0].getUint16(38, true), 1);
+    close('a click: x at the centre', md[0].getFloat32(6, true), 0.5);
+  }
+  if (mu.length) eq('a click: released', mu[0].getUint16(38, true), 0);
+
+  out.length = 0;
+  fire2('touchstart', { changedTouches: [{ identifier: 3, clientX: 320, clientY: 180, force: 0.7, radiusX: 4, radiusY: 4 }] });
+  fire2('touchmove', { changedTouches: [{ identifier: 3, clientX: 330, clientY: 190, force: 0.7, radiusX: 4, radiusY: 4 }] });
+  fire2('touchend', { changedTouches: [{ identifier: 3, clientX: 330, clientY: 190 }] });
+  const td = frames(OP.POINTER_DOWN);
+  const tu = frames(OP.POINTER_UP);
+  eq('a tap: one POINTER_DOWN and one POINTER_UP', td.length + '/' + tu.length, '1/1');
+  if (td.length && tu.length) {
+    eq('a tap: source touch', td[0].getUint8(1), 1);
+    eq('a tap: the same contact id down and up', td[0].getUint32(2, true) === tu[0].getUint32(2, true), true);
+    eq('a tap: not the mouse\'s id', td[0].getUint32(2, true) !== 1, true);
+    close('a tap: pressure from the touch', td[0].getFloat32(14, true), 0.7);
+  }
+}
+
 if (failures) {
   console.log('\n' + failures + ' input-protocol assertion(s) failed');
   process.exitCode = 1;

@@ -24,6 +24,10 @@
   },
   "error": {
     "connectionFailed": "Connection failed.",
+    "webrtcBlocked": "This browser blocked the connection. Turn off WebRTC blocking (a privacy setting or extension) and try again.",
+    "noH264": "This browser cannot play the host's video. Open this page in a recent Chrome, Edge, Safari, or Firefox.",
+    "noPicture": "No picture arrived. This browser may not be able to play the host's video.",
+    "browserUnsupported": "This browser is too old to run ScreenExtend. Open this page in a recent Chrome, Edge, Safari, or Firefox.",
     "invalidCredentials": "Invalid session ID or OTP.",
     "answerTimeout": "The host did not answer in time.",
     "whepPostFailed": "The host could not start this session (error {status}).",
@@ -36,7 +40,7 @@
     "displayPending": "The host is still setting up the display. Try again in a moment.",
     "badRequest": "The host could not read the request from this page (error {status}). Reload the page and try again.",
     "joinFailed": "The host could not start this session (error {status}).",
-    "hostOffline": "The host is offline. Make sure ScreenExtend is running on it.",
+    "hostOffline": "No host is sharing this session ID. Check the ID, and make sure ScreenExtend is running on the host.",
     "hostGone": "The host disconnected before it answered. Try again.",
     "hostNotReady": "The host's screen did not become ready.",
     "hostUnreachable": "The host is no longer reachable.",
@@ -62,7 +66,6 @@
       "webcodecsVideo": "Enables the lowest-latency video path.",
       "webcodecsAudio": "Enables the lowest-latency audio path.",
       "dataChannels": "Carries remote control.",
-      "pointerEvents": "Sends your touches and mouse moves to the host.",
       "fullscreen": "Required to fill the entire screen."
     }
   },

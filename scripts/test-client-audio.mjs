@@ -560,6 +560,12 @@ eq('a truncated redundant frame decodes nothing', decoded.length, 0);
     const pick = A.startPicker();
     await A.prepareOutputsForJoin(() => {}, pick);
     eq('and its discovery starts the device watch again', st.intervals.size + '/' + st.dcListeners, '1/1');
+    // WebKit's `interrupted` (a call or Siri took the audio session) is resumable from a tap, and
+    // reported as bit 7 until it is
+    st.ctx.state = 'interrupted';
+    eq('an interrupted context is reported as bit 7', (A.degradeFlags({ AUDIO_CONTEXT_SUSPENDED: 1 << 7 }) & (1 << 7)) !== 0, true);
+    const back = await A.resume();
+    eq('resume() from a tap brings an interrupted context back', back + '/' + st.ctx.state, 'true/running');
     A.endSession();
   }
 

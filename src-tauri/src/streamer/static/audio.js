@@ -715,7 +715,8 @@
             lastPostedOutputs = body;
             // the host attaches the list by join id and will not guess a session from the address
             if (!speakers.joinId) return;
-            fetch('/audio-outputs?join=' + encodeURIComponent(speakers.joinId), {
+            fetch('/audio-outputs?join=' + encodeURIComponent(speakers.joinId) +
+                (speakers.sessionId ? '&sid=' + encodeURIComponent(speakers.sessionId) : ''), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body,
@@ -1111,8 +1112,13 @@
         return beginFromGesture();
     }
 
+    // Anything but running or closed is resumable: WebKit reports `interrupted` after a call or
+    // Siri took the audio session, and `resume()` from a tap is what brings it back.
+    function resumable(ctx) {
+        return !!ctx && ctx.state !== 'running' && ctx.state !== 'closed';
+    }
     async function resume() {
-        if (state.ctx && state.ctx.state === 'suspended') {
+        if (resumable(state.ctx)) {
             try { await state.ctx.resume(); } catch (_) { note(); }
         }
         return !!(state.ctx && state.ctx.state === 'running');
@@ -1484,7 +1490,7 @@
         if (!DEG) return f;
         if (state.decoderFailed || (verified && !verified.webcodecsOpus)) f |= DEG.AUDIO_OPUS_UNSUPPORTED;
         // the track element waiting on a gesture is the same condition on the other path
-        if ((state.ctx && state.ctx.state === 'suspended') || state.playBlocked) f |= DEG.AUDIO_CONTEXT_SUSPENDED;
+        if (resumable(state.ctx) || state.playBlocked) f |= DEG.AUDIO_CONTEXT_SUSPENDED;
         if (state.outputLatencySource !== 'measured') f |= DEG.AUDIO_OUTPUT_LATENCY_ESTIMATED;
         if (speakers.labelsUnavailable) f |= DEG.AUDIO_OUTPUT_LABELS_UNAVAILABLE;
         // latched: preparePromise is cleared on failure so a later attempt can retry

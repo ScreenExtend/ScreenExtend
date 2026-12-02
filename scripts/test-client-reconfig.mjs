@@ -42,7 +42,14 @@ function takeFunction(name) {
 // rather than stubbed away: the assertions are about which of them runs and in what order.
 const prelude = `
   let currentJoinId = '';
+  let joinData = { sessionId: 'ABCDEFGHJKLM' };
+  let joinTouchedAt = 0;
   function setJoinId(id) { currentJoinId = id || ''; }
+  function touchStoredJoin() { calls.push('touchStoredJoin'); joinTouchedAt = clock; }
+  const DEG = { SESSION_UNROUTED: 1 << 28 };
+  let degradeFlags = 0;
+  function degrade(b) { degradeFlags |= b; }
+  function undegrade(b) { degradeFlags &= ~b; }
   let reconfigPoll = null;
   let reconfigEpoch = null;
   let kickEpoch = null;
@@ -74,7 +81,7 @@ const epilogue = `
     clearReconfigWatchdog, withJoin, releaseJoin,
     setJoinId: (v) => { currentJoinId = v || ''; },
     joinId: () => currentJoinId,
-    state: () => ({ reconfigPoll, reconfigEpoch, kickEpoch, reconfiguring, kicked, isLive, refusedStreak, lastOfferedSinkId, appliedSinkId }),
+    state: () => ({ reconfigPoll, reconfigEpoch, kickEpoch, reconfiguring, kicked, isLive, refusedStreak, lastOfferedSinkId, appliedSinkId, degradeFlags }),
     setLive: (v) => { isLive = v; },
     setDegraded: (v) => { degraded = v; },
     setReconfiguring: (v) => { reconfiguring = v; },
@@ -91,7 +98,10 @@ const source = [
   takeConst('REFUSED_MS'),
   takeConst('RECONFIG_DEADLINE_MS'),
   'let reconfigWatchdog = null;',
+  takeFunction('joinSessionId'),
   takeFunction('withJoin'),
+  takeFunction('joinParams'),
+  takeFunction('leaveUrl'),
   takeFunction('sendGoodbye'),
   takeFunction('releaseJoin'),
   takeFunction('clearReconfigWatchdog'),
@@ -164,7 +174,10 @@ function makePoller() {
 const api = makePoller();
 const calls = api.calls;
 
-const json = (body, status) => ({ ok: status === undefined || status === 200, status: status || 200, json: async () => body });
+const json = (body, status) => ({
+  ok: status === undefined || status === 200, status: status || 200,
+  json: async () => body, text: async () => JSON.stringify(body),
+});
 const settle = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
 // fire whichever timer the page armed, as if its deadline had arrived
 function runTimers() {
@@ -369,13 +382,13 @@ sinkResult = true;
   response = { ok: true, status: 200, json: async () => ({ epoch: 1, kick: 0 }) };
   await api.startReconfigPoll();
   eq('/reconfig names this tab\'s session', api.urls[0],
-    '/reconfig?join=0123456789abcdef0123456789abcdef');
+    '/reconfig?join=0123456789abcdef0123456789abcdef&sid=ABCDEFGHJKLM');
 
   api.urls.length = 0;
   clock += api.grace.PROBE_OK_MS;
   await api.probeTick();
   eq('and every later poll names it too', api.urls[0],
-    '/reconfig?join=0123456789abcdef0123456789abcdef');
+    '/reconfig?join=0123456789abcdef0123456789abcdef&sid=ABCDEFGHJKLM');
 }
 {
   const api = makePoller();
@@ -390,7 +403,7 @@ sinkResult = true;
   api.setJoinId('ffffffffffffffffffffffffffffffff');
   api.releaseJoin();
   eq('leaving names the session being left', api.beacons[0],
-    '/leave?join=ffffffffffffffffffffffffffffffff');
+    '/leave?join=ffffffffffffffffffffffffffffffff&sid=ABCDEFGHJKLM');
   eq('and the tab no longer claims it', api.joinId(), '');
   api.releaseJoin();
   eq('releasing twice sends one beacon', api.beacons.length, 1);
@@ -400,7 +413,7 @@ sinkResult = true;
   api.setJoinId('11111111222222223333333344444444');
   api.releaseJoin('99999999888888887777777766666666');
   eq('an explicit id releases that one', api.beacons[0],
-    '/leave?join=99999999888888887777777766666666');
+    '/leave?join=99999999888888887777777766666666&sid=ABCDEFGHJKLM');
   eq('and leaves this tab\'s own session alone', api.joinId(),
     '11111111222222223333333344444444');
 }
@@ -541,6 +554,29 @@ sinkResult = true;
   eq('a GET with a cache-buster', images[0], '/leave?join=ab&t=7');
   const none = run(() => ({ navigator: {} }));
   eq('nothing at all: it says so and throws nothing', none.path, '');
+}
+
+// A relay that took the request and found no session answers 204 with no body. The link is up
+// and the route is not: never a refusal (three of those end the session), and the host hears of
+// it through degraded bit 28. A JSON answer afterwards clears it.
+{
+  const r = makePoller();
+  r.setLive(true);
+  r.setJoinId('0123456789abcdef0123456789abcdef');
+  response = { ok: true, status: 204, text: async () => '', json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } };
+  for (let i = 0; i < 4; i++) {
+    await r.probeTick();
+    await settle();
+  }
+  eq('relay with no route: not counted as refused', r.state().refusedStreak, 0);
+  eq('relay with no route: degraded bit 28', (r.state().degradeFlags >>> 28) & 1, 1);
+  if (!r.calls.some((c) => c.startsWith('linkLost'))) ok('relay with no route: the session is not ended for it');
+  else fail('relay with no route ended the session: ' + r.calls.join(', '));
+  eq('every poll names the session id for the relay', /&sid=ABCDEFGHJKLM$/.test(r.urls[r.urls.length - 1]), true);
+  response = json({ epoch: 1, kick: 1 });
+  await r.probeTick();
+  await settle();
+  eq('a routed answer clears bit 28', (r.state().degradeFlags >>> 28) & 1, 0);
 }
 
 if (failures) {

@@ -45,11 +45,19 @@ function takeFunction(name) {
 
 {
   const ctx = vm.createContext(withI18n({}));
-  vm.runInContext(takeConst('ANSWER_TIMEOUT_TEXT') + '\n' + takeFunction('setupFailureAction') + '\nthis.f = setupFailureAction; this.T = ANSWER_TIMEOUT_TEXT;', ctx);
+  vm.runInContext(takeConst('ANSWER_TIMEOUT_TEXT') + '\n' + takeConst('NETWORK_RETRIES') + '\n' + takeFunction('isNetworkError') + '\n' + takeFunction('setupFailureAction') + '\nthis.f = setupFailureAction; this.T = ANSWER_TIMEOUT_TEXT;', ctx);
   const f = ctx.f;
   const timeout = new Error(ctx.T);
   const base = { answerRetried: false, webcodecsTier: true };
   const refused = new Error('WHEP POST failed: 500 join failed: virtual display 0 did not attach within timeout');
+  // A request that reached nothing (a dead keep-alive socket after a relay restart): a few quick
+  // retries of its own, then the one host-side retry, then the error.
+  const dead = new TypeError('Failed to fetch');
+  eq('a refused connection: retried', f(dead, { ...base, networkRetries: 0 }), 'retry-network');
+  eq('a refused connection, third time: still retried', f(dead, { ...base, networkRetries: 2 }), 'retry-network');
+  eq('a refused connection past its budget: the host-side retry', f(dead, { ...base, networkRetries: 3 }), 'retry');
+  eq('and after that, the error', f(dead, { ...base, networkRetries: 3, answerRetried: true }), 'error');
+  eq('a refusal with a status is never a network retry', f(Object.assign(new Error('Failed to fetch'), { httpStatus: 503 }), { ...base, networkRetries: 0 }), 'retry');
   eq('lost answer on the WebCodecs tier', f(timeout, base), 'retry');
   eq('lost answer on <video>', f(timeout, { ...base, webcodecsTier: false }), 'retry');
   // A host-side failure is retried once and then ends the session. It never demotes to <video>:
@@ -59,8 +67,8 @@ function takeFunction(name) {
   eq('host refused the POST (5xx)', f(refused, base), 'retry');
   eq('host refused the retry too: error, not <video>', f(refused, { ...base, answerRetried: true }), 'error');
   eq('bad OTP never demotes', f(new Error('Invalid session ID or OTP.'), base), 'error');
-  eq('connection dropped', f(new TypeError('Failed to fetch'), base), 'retry');
-  eq('connection dropped twice', f(new TypeError('Failed to fetch'), { ...base, answerRetried: true }), 'error');
+  eq('connection dropped, quick retries spent', f(new TypeError('Failed to fetch'), { ...base, networkRetries: 3 }), 'retry');
+  eq('connection dropped twice after them', f(new TypeError('Failed to fetch'), { ...base, networkRetries: 3, answerRetried: true }), 'error');
   eq('client error from the host still demotes', f(new Error('WHEP POST failed: 400 bad sdp'), base), 'video');
   eq('decoder-side setup error still demotes', f(new Error('createEncodedStreams failed'), base), 'video');
   eq('other setup error on <video>', f(new Error('x'), { ...base, webcodecsTier: false }), 'error');
@@ -151,7 +159,7 @@ function takeFunction(name) {
   const armAt = startSrc.indexOf('connectDeadline = setTimeout(');
   if (answerAt > 0 && armAt > answerAt) ok('the connect deadline is armed once the answer is applied');
   else fail('the connect deadline is not armed after the answer');
-  if (/connectDeadline = setTimeout\(function \(\) \{\s*connectDeadline = 0;\s*if \(stale\(\) \|\| iceEverConnected\) return;\s*linkLost\(seT\('error\.connectionFailed'\)\);/.test(startSrc)) ok('it ends in the connection-failed message, keeping the join');
+  if (/connectDeadline = setTimeout\(function \(\) \{\s*connectDeadline = 0;\s*if \(stale\(\) \|\| iceEverConnected\) return;\s*linkLost\(connectFailedText\(\)\);/.test(startSrc)) ok('it ends in the connection-failed message, keeping the join');
   else fail('the connect deadline does not end in linkLost(connection failed)');
   if (/iceEverConnected = true;\s*clearConnectDeadline\(\);/.test(startSrc)) ok('ICE coming up clears it');
   else fail('ICE coming up does not clear the connect deadline');
@@ -258,7 +266,7 @@ const realFlush = async () => { for (let i = 0; i < 40; i++) await new Promise((
 
 function bootPage(o) {
   o = o || {};
-  const log = { fetches: [], beacons: [], pcs: [], workers: [], sentinels: [], wakeRequests: 0, audio: [], errors: [], transceivers: [] };
+  const log = { fetches: [], beacons: [], pcs: [], workers: [], sentinels: [], wakeRequests: 0, audio: [], errors: [], transceivers: [], replaced: [] };
   let clock = 0;
   let seq = 0;
   const timers = [];
@@ -305,10 +313,12 @@ function bootPage(o) {
       insertBefore(c) { c.parentNode = el; }, removeChild(c) { if (c.parentNode === el) c.parentNode = null; },
       replaceWith(n) { n.parentNode = el.parentNode; el.parentNode = null; },
       transferControlToOffscreen() { return { offscreen: true }; },
-      play() { return Promise.resolve(); }, pause() {},
+      play() { return o.playRejects ? Promise.reject(Object.assign(new Error('blocked'), { name: o.playRejects })) : Promise.resolve(); }, pause() {},
       requestFullscreen() { doc.fullscreenElement = el; return Promise.resolve(); },
       requestPointerLock() { doc.pointerLockElement = el; return Promise.resolve(); },
     };
+    // Safari before 16.4, Chrome before 69: no canvas can be handed to a worker
+    if (o.noOffscreen) delete el.transferControlToOffscreen;
     // an iPhone: no element fullscreen anywhere, only the video element's native player
     if (o.iphone) {
       delete el.requestFullscreen;
@@ -336,13 +346,19 @@ function bootPage(o) {
 
   const store = (init) => {
     const m = new Map(Object.entries(init || {}));
-    return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+    return { _m: m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
+  };
+  // "Block all cookies" in Chrome, an old Safari private window: every access throws
+  const refusing = () => {
+    const no = () => { const e = new Error('The operation is insecure.'); e.name = 'SecurityError'; throw e; };
+    return { getItem: no, setItem: no, removeItem: no };
   };
   // `insecure`: the page as a Chromebook gets it over plain HTTP, no secure context
   const url = new URL(o.insecure
     ? 'http://192.168.1.5:8080/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1'
     : 'https://192.168.1.5:8443/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1');
-  const location = { href: url.href, protocol: url.protocol, search: url.search, hash: '' };
+  if (o.hash) url.hash = o.hash;
+  const location = { href: url.href, protocol: url.protocol, search: url.search, hash: url.hash };
 
   class FakePC {
     constructor(cfg) {
@@ -365,6 +381,7 @@ function bootPage(o) {
   }
   function RTCRtpReceiver() {}
   RTCRtpReceiver.prototype.transform = null;
+  if (o.codecs) RTCRtpReceiver.getCapabilities = () => ({ codecs: o.codecs.map((m) => ({ mimeType: m })) });
   class FakeWorker {
     constructor(u) { this.url = u; this.terminated = false; this.posted = []; log.workers.push(this); }
     postMessage(m) { this.posted.push(m); }
@@ -384,7 +401,7 @@ function bootPage(o) {
     const method = (init && init.method) || 'GET';
     log.fetches.push({ url: u, method, at: clock, body: init && init.body });
     const path = String(u).split('?')[0];
-    if (path === '/net-config') return Promise.resolve(resp(200, JSON.stringify({ trickleIce: false, httpsPort: 8443 })));
+    if (path === '/net-config') return Promise.resolve(resp(200, JSON.stringify(Object.assign({ trickleIce: false, httpsPort: 8443 }, o.netConfig))));
     if (path === '/ice-config') return Promise.resolve(resp(200, JSON.stringify({ iceServers: [], locality: 'same-network' })));
     if (path === '/transform-worker.js') return Promise.resolve(resp(200, '// worker'));
     if (path === '/reconfig') return Promise.resolve(resp(200, JSON.stringify({ epoch: reconfigEpoch, kick: 1, audioSink: '' })));
@@ -453,8 +470,9 @@ function bootPage(o) {
     HTMLMediaElement: Object.assign(function () {}, { prototype: {} }),
     fetch: fetchFake,
     navigator: nav, document: doc, location,
-    history: { replaceState() {} },
-    localStorage: store(Object.assign({ 'se.compat.hideLimited': '1' }, o.storage)), sessionStorage: store(),
+    history: { replaceState(_s, _t, u) { log.replaced.push(String(u)); } },
+    localStorage: o.storageThrows ? refusing() : store(Object.assign({ 'se.compat.hideLimited': '1' }, o.storage)),
+    sessionStorage: o.storageThrows ? refusing() : store(o.session),
     crypto: { getRandomValues: (b) => b },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     screen: Object.assign({ width: 1280, height: 720, refreshRate: 60, orientation: { type: 'landscape-primary', addEventListener() {} } }, o.screen),
@@ -537,7 +555,9 @@ function bootPage(o) {
       workersAlive: log.workers.filter((w) => !w.terminated).length,
     };
   }
-  return { log, read, advance, connect, goLive, state, ctrlCBlocked, winListeners, lastPc, JOIN, els, ctx, bumpEpoch: () => { reconfigEpoch++; } };
+  const fire = (type, e) => { for (const f of (winListeners[type] || []).slice()) f(e || {}); };
+  const whepBodies = () => log.fetches.filter((f) => f.url === '/whep').map((f) => JSON.parse(f.body));
+  return { log, read, advance, connect, goLive, state, ctrlCBlocked, winListeners, lastPc, JOIN, els, ctx, fire, whepBodies, bumpEpoch: () => { reconfigEpoch++; } };
 }
 
 // The pre-join state every failure must land back on, with its message.
@@ -603,7 +623,8 @@ for (const [what, whep, want] of [
   const p = bootPage({ whep });
   await p.advance(10);
   await p.connect();
-  await p.advance(100);
+  // a refused connection is retried a few times, 0.4 s apart and growing, before the form says so
+  await p.advance(5000);
   await assertRestored(p, what, want);
 }
 
@@ -666,7 +687,7 @@ for (const [what, whep, want] of [
   eq('pagehide: the worker canvas left the page for a fresh hidden one',
     (painted.parentNode === null) + '/' + (after !== painted) + '/' + (after.parentNode === p.els.stage) + '/' + after.style.display, 'true/true/true/none');
   eq('pagehide: the <video> is out of the page', p.els.video.parentNode, null);
-  eq('pagehide: one /leave beacon for the join', p.log.beacons.join(','), '/leave?join=' + p.JOIN);
+  eq('pagehide: one /leave beacon for the join', p.log.beacons.join(','), '/leave?join=' + p.JOIN + '&sid=ABCDEFGHJKLM');
   await assertRestored(p, 'pagehide after a live session', /^$/);
 }
 
@@ -678,7 +699,7 @@ for (const [what, whep, want] of [
   await p.advance(50);
   for (const f of (p.winListeners.pagehide || []).slice()) f({ persisted: false });
   await p.advance(10);
-  eq('pagehide answered, no frame yet: one /leave beacon', p.log.beacons.join(','), '/leave?join=' + p.JOIN);
+  eq('pagehide answered, no frame yet: one /leave beacon', p.log.beacons.join(','), '/leave?join=' + p.JOIN + '&sid=ABCDEFGHJKLM');
   eq('and the peer connection is closed', p.state().pcsOpen, 0);
   const q = bootPage({});
   await q.advance(10);
@@ -848,6 +869,272 @@ for (const [what, whep, want] of [
   const forceDesc = withI18n({}).seT('join.forceFullscreenDesc');
   if (/Force fullscreen[\s\S]{0,400}'join\.forceFullscreenDesc'/.test(page) && /remote control \(touch and keyboard\) does not work/.test(forceDesc)) ok('force mode warns that remote control does not work');
   else fail('force mode warns that remote control does not work: warning text missing');
+}
+
+// Private windows and blocked storage. With every storage access throwing, the token the host
+// issued still makes the next offer the same device: a settings change continues the join
+// instead of costing a new display, and the host is told the token will not outlive the page.
+{
+  const p = bootPage({ storageThrows: true });
+  await p.advance(10);
+  await p.connect();
+  await p.goLive();
+  p.bumpEpoch();
+  await p.advance(1500);
+  const bodies = p.whepBodies();
+  eq('storage refused: a settings change offers again', bodies.length >= 2, true);
+  const again = bodies[bodies.length - 1];
+  eq('storage refused: the second offer presents the issued token', again.deviceToken, 'tok');
+  eq('storage refused: and continues the same join', again.joinId, p.JOIN);
+  eq('storage refused: degraded bit 27 (token not persisted)', (p.read('degradeFlags') >>> 27) & 1, 1);
+  eq('storage refused: nothing threw', p.log.errors.length, 0);
+}
+
+// Every host shares the relay's origin and each issues its own token: one per session id, so
+// joining a second host does not overwrite the first one's.
+{
+  const p = bootPage({ storage: { 'se.deviceToken': 'b-token', 'se.deviceTokens': JSON.stringify({ ABCDEFGHJKLM: { t: 'a-token', at: 1 } }) } });
+  await p.advance(10);
+  await p.connect();
+  eq('two hosts: the offer presents the token this session id was issued', p.whepBodies()[0].deviceToken, 'a-token');
+  const map = JSON.parse(p.ctx.localStorage.getItem('se.deviceTokens'));
+  eq('two hosts: the issued token is filed under its session id', map.ABCDEFGHJKLM.t, 'tok');
+}
+
+// A duplicated tab inherits sessionStorage while its original still streams on that join: the
+// copy forgets it without a goodbye. A record nobody has touched for a while (a crash, a
+// discarded tab) is released at once, as is a bare id from an older build.
+{
+  const fresh = bootPage({ session: { 'se.joinId': JSON.stringify({ id: 'f'.repeat(32), at: Date.now(), sid: 'ABCDEFGHJKLM' }) } });
+  await fresh.advance(10);
+  eq('duplicated tab: no /leave for the original tab\'s join', fresh.log.beacons.length, 0);
+  eq('duplicated tab: and the copy holds no join', fresh.read('currentJoinId'), '');
+  const stale = bootPage({ session: { 'se.joinId': JSON.stringify({ id: 'e'.repeat(32), at: Date.now() - 60000, sid: 'ABCDEFGHJKLM' }) } });
+  await stale.advance(10);
+  eq('crashed tab restored: its join is released', stale.log.beacons.join(','), '/leave?join=' + 'e'.repeat(32) + '&sid=ABCDEFGHJKLM');
+  const legacy = bootPage({ session: { 'se.joinId': 'd'.repeat(32) } });
+  await legacy.advance(10);
+  eq('a bare id from an older build: released', legacy.log.beacons.join(','), '/leave?join=' + 'd'.repeat(32));
+}
+
+// A refusal is not a decoder problem: a 429 or 400 ends the join instead of demoting to <video>
+// and offering again into the same limit.
+{
+  const ctx = vm.createContext(withI18n({}));
+  vm.runInContext(takeConst('ANSWER_TIMEOUT_TEXT') + '\n' + takeConst('NETWORK_RETRIES') + '\n' + takeFunction('isNetworkError') + '\n' + takeFunction('setupFailureAction') + '\nthis.f = setupFailureAction;', ctx);
+  const refusal = (status) => Object.assign(new Error('WHEP POST failed: ' + status), { httpStatus: status });
+  eq('429 on the WebCodecs tier', ctx.f(refusal(429), { answerRetried: false, webcodecsTier: true }), 'error');
+  eq('400 on the WebCodecs tier', ctx.f(refusal(400), { answerRetried: false, webcodecsTier: true }), 'error');
+  eq('a thrown setup error on the WebCodecs tier still demotes', ctx.f(new Error('setRemoteDescription failed'), { answerRetried: false, webcodecsTier: true }), 'video');
+  const p = bootPage({ whep: [{ status: 429, body: 'too many requests', headers: { 'X-SE-Error': 'rate_limited' } }] });
+  await p.advance(10);
+  await p.connect();
+  await p.advance(100);
+  eq('rate limited: one offer, no second on <video>', p.whepBodies().length, 1);
+  if (sentence('error.rateLimited').test(p.state().error)) ok('rate limited: the form says so');
+  else fail('rate limited: error text = ' + JSON.stringify(p.state().error));
+}
+
+// No H.264 receiver: told before anything is offered, never a black stage that looks live.
+{
+  const p = bootPage({ codecs: ['video/VP8', 'video/VP9', 'video/rtx'] });
+  await p.advance(10);
+  await p.connect();
+  await p.advance(100);
+  eq('no H.264: nothing offered to the host', p.whepBodies().length, 0);
+  if (sentence('error.noH264').test(p.state().error)) ok('no H.264: the form says the browser cannot play the video');
+  else fail('no H.264: error text = ' + JSON.stringify(p.state().error));
+  const h = bootPage({ codecs: ['video/VP8', 'video/H264'] });
+  await h.advance(10);
+  await h.connect();
+  eq('H.264 listed: the join goes ahead', h.whepBodies().length, 1);
+  eq('the offer pins unified plan for Chrome 69-71', h.lastPc().cfg.sdpSemantics, 'unified-plan');
+}
+
+// HTTP to HTTPS: the same device, the same join. The token, the join and the hidden card ride in
+// the fragment, and the https page takes them and clears them from the address bar.
+{
+  const p = bootPage({ insecure: true, storage: { 'se.deviceToken': 'http-token' } });
+  await p.advance(10);
+  vm.runInContext('setJoinId("' + 'c'.repeat(32) + '")', p.ctx);
+  const href = await vm.runInContext('httpsUrl()', p.ctx);
+  const frag = new URL(href).hash;
+  eq('upgrade link: carries the token', /se-t=http-token/.test(frag), true);
+  eq('upgrade link: carries the join', frag.indexOf('se-j=' + 'c'.repeat(32)) >= 0, true);
+  eq('upgrade link: carries the hidden compatibility card', /se-c=1/.test(frag), true);
+  eq('upgrade link: none of it in the query, which requests carry', /se-t|se-j/.test(new URL(href).search), false);
+  // leaving for it hands the join over: no goodbye
+  vm.runInContext('handingOff = true', p.ctx);
+  p.fire('pagehide');
+  eq('handing over to https: no /leave', p.log.beacons.length, 0);
+
+  const s = bootPage({ hash: frag, storage: { 'se.compat.hideLimited': '' } });
+  await s.advance(10);
+  eq('https page: adopts the token', s.read('readDeviceToken("ABCDEFGHJKLM")'), 'http-token');
+  eq('https page: continues the join', s.read('currentJoinId'), 'c'.repeat(32));
+  eq('https page: the card stays hidden', s.ctx.localStorage.getItem('se.compat.hideLimited'), '1');
+  eq('https page: the fragment is gone from the address bar', s.log.replaced.some((u) => /se-t|se-j/.test(u)), false);
+  await s.connect();
+  const b = s.whepBodies()[0];
+  eq('https page: the first offer presents the carried token and join', b.deviceToken + ' ' + b.joinId, 'http-token ' + 'c'.repeat(32));
+
+  const own = bootPage({ hash: frag, storage: { 'se.deviceToken': 'https-token' } });
+  await own.advance(10);
+  eq('https page with its own token for the host: keeps its own', own.read('readDeviceToken("ABCDEFGHJKLM")'), 'https-token');
+}
+
+// "Stay on HTTP" is remembered, and HTTPS is not offered where it cannot help.
+{
+  const kept = bootPage({ insecure: true, storage: { 'se.https.stayOnHttp': '1' } });
+  await kept.advance(10);
+  eq('declined before: no HTTPS card at load', kept.els.modal.classList.contains('show'), false);
+  await kept.connect();
+  eq('declined before: Connect goes straight to the offer', kept.whepBodies().length, 1);
+  const old = bootPage({ insecure: true, noOffscreen: true });
+  await old.advance(10);
+  eq('no OffscreenCanvas (HTTPS would not help): no card at load', old.els.modal.classList.contains('show'), false);
+  await old.connect();
+  eq('no OffscreenCanvas: Connect goes straight to the offer', old.whepBodies().length, 1);
+  const fresh = bootPage({ insecure: true });
+  await fresh.advance(10);
+  eq('HTTP where HTTPS helps: the card is offered at load', fresh.els.modal.classList.contains('show'), true);
+  fresh.els.dismiss.onclick();
+  eq('Stay on HTTP: remembered on this origin', fresh.ctx.localStorage.getItem('se.https.stayOnHttp'), '1');
+  await fresh.connect();
+  eq('Stay on HTTP: not offered again at Connect', fresh.whepBodies().length, 1);
+}
+
+// The back/forward cache: a page restored after `pagehide` says goodbye again next time.
+{
+  const p = bootPage({});
+  await p.advance(10);
+  await p.connect();
+  await p.goLive();
+  p.fire('pagehide');
+  eq('bfcache: pagehide released the join', p.log.beacons.length, 1);
+  const before = p.read('attemptId');
+  // the harness's crypto hands back zeros; a different draw for the remint
+  p.ctx.crypto = { getRandomValues: (buf) => { buf[0] = 7; return buf; } };
+  p.fire('pageshow', { persisted: true });
+  eq('bfcache restore: the goodbye is armed again', p.read('leaveSent'), false);
+  eq('bfcache restore: a fresh attempt id', p.read('attemptId') !== before, true);
+  await p.connect();
+  await p.goLive();
+  p.fire('pagehide');
+  eq('bfcache restore: the next session says goodbye too', p.log.beacons.length, 2);
+}
+
+// The relayed answer gets past the relay's own 15 s wait for the host.
+{
+  const relayed = /RELAYED_WHEP_TIMEOUT_MS\s*=\s*(\d+)/.exec(page);
+  eq('relayed WHEP deadline exceeds the relay\'s 15 s', relayed && Number(relayed[1]) > 15000, true);
+  if (/netConfig\.relayed === true \? RELAYED_WHEP_TIMEOUT_MS : WHEP_TIMEOUT_MS/.test(page)) ok('and applies only where /net-config says the page is relayed');
+  else fail('the relayed deadline is not chosen from /net-config');
+}
+
+// A <video> refusing to play is reported; a load the next srcObject interrupted is not.
+{
+  const blocked = bootPage({ forceVideo: true, playRejects: 'NotAllowedError' });
+  await blocked.advance(10);
+  vm.runInContext('tryPlay()', blocked.ctx);
+  await blocked.advance(10);
+  eq('play refused: degraded bit 29', (blocked.read('degradeFlags') >>> 29) & 1, 1);
+  eq('play refused: tap to play shown', blocked.els.unmute.style.display, 'block');
+  const aborted = bootPage({ playRejects: 'AbortError' });
+  await aborted.advance(10);
+  vm.runInContext('tryPlay()', aborted.ctx);
+  await aborted.advance(10);
+  eq('play aborted by a new srcObject: no bit, no button', ((aborted.read('degradeFlags') >>> 29) & 1) + ' ' + (aborted.els.unmute.style.display || ''), '0 ');
+}
+
+// A browser that offered no candidate at all and then failed is blocking WebRTC (Brave's
+// shields, an extension, a policy): it says so instead of "Connection failed".
+{
+  const p = bootPage({});
+  await p.advance(10);
+  await p.connect();
+  p.lastPc().iceConnectionState = 'failed';
+  p.lastPc().oniceconnectionstatechange();
+  await p.advance(10);
+  if (sentence('error.webrtcBlocked').test(p.state().error)) ok('no local candidates, then failed: the form says WebRTC is blocked');
+  else fail('no local candidates: error text = ' + JSON.stringify(p.state().error));
+  const q = bootPage({});
+  await q.advance(10);
+  await q.connect();
+  vm.runInContext('localCandidates = 3', q.ctx);
+  q.lastPc().iceConnectionState = 'failed';
+  q.lastPc().oniceconnectionstatechange();
+  await q.advance(10);
+  if (sentence('error.connectionFailed').test(q.state().error)) ok('candidates offered, then failed: the plain connection-failed message');
+  else fail('with candidates: error text = ' + JSON.stringify(q.state().error));
+}
+
+// A live session retries, on every tap, what only a gesture may restart: the audio context and a
+// refused wake lock.
+{
+  const p = bootPage({});
+  await p.advance(10);
+  await p.connect();
+  await p.goLive();
+  let resumes = 0;
+  p.ctx.SEAudio.resume = () => { resumes++; return Promise.resolve(true); };
+  for (const s of p.log.sentinels) s.release();
+  await p.advance(10);
+  const before = p.log.wakeRequests;
+  for (const f of (p.winListeners.pointerdown || []).slice()) f({});
+  await p.advance(10);
+  eq('a tap during the session resumes the audio context', resumes > 0, true);
+  eq('and asks for the wake lock again once it was lost', p.log.wakeRequests > before, true);
+}
+
+// The <video> path is the floor: a stage that goes live there and never shows a frame ends with a
+// message instead of staying black, but not while the page is waiting on a tap to play.
+{
+  const p = bootPage({ noOffscreen: true });
+  await p.advance(10);
+  await p.connect();
+  const pc = p.lastPc();
+  pc.iceConnectionState = 'connected';
+  pc.oniceconnectionstatechange();
+  // past the 1.5 s hold for the first PONG, which never comes here
+  await p.advance(2000);
+  eq('<video> path: the stage went live', p.read('isLive'), true);
+  await p.advance(16000);
+  if (sentence('error.noPicture').test(p.state().error)) ok('<video> path that never paints: ends with "no picture"');
+  else fail('<video> path that never paints: error = ' + JSON.stringify(p.state().error) + ' live=' + p.read('isLive'));
+  const q = bootPage({ noOffscreen: true });
+  await q.advance(10);
+  await q.connect();
+  q.lastPc().iceConnectionState = 'connected';
+  q.lastPc().oniceconnectionstatechange();
+  await q.advance(1000);
+  vm.runInContext('video.videoWidth = 1280; video.srcObject = {};', q.ctx);
+  await q.advance(16000);
+  eq('<video> path with a decoded frame: stays live', q.read('isLive'), true);
+}
+
+// The fallback that speaks when the main script never ran (an engine without async functions).
+{
+  const scripts = [];
+  const re = /<script>([\s\S]*?)<\/script>/g;
+  let m;
+  while ((m = re.exec(page))) scripts.push(m[1]);
+  const guard = scripts[scripts.length - 1];
+  const el = { textContent: '', className: 'err' };
+  const ctx = withI18n({ document: { getElementById: () => el } });
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(guard, ctx);
+  if (sentence('error.browserUnsupported').test(el.textContent) && /\bshow\b/.test(el.className)) ok('main script never ran: the form says the browser is too old');
+  else fail('main script never ran: ' + JSON.stringify(el));
+  const el2 = { textContent: '', className: 'err' };
+  const ctx2 = withI18n({ document: { getElementById: () => el2 }, __seMainReady: true });
+  ctx2.window = ctx2;
+  vm.createContext(ctx2);
+  vm.runInContext(guard, ctx2);
+  eq('main script ran: the fallback stays silent', el2.textContent, '');
+  if (/window\.__seMainReady = true;\s*<\/script>/.test(page)) ok('the flag is the main script\'s last statement');
+  else fail('the main script does not end by setting __seMainReady');
 }
 
 if (failures) { console.log(failures + ' failure(s)'); process.exit(1); }

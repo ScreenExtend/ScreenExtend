@@ -37,6 +37,8 @@
   const TIME_ORIGIN = (typeof performance.timeOrigin === 'number' && isFinite(performance.timeOrigin))
     ? performance.timeOrigin
     : (Date.now() - performance.now());
+  // No control on the page writes `rib.settings`: it is a measurement knob, set by hand in the
+  // console (docs/overhaul-new/INPUT-REPORT.md), and absent it the curve is identity.
   const settings = { sensitivity: 1.0, accel: 0.0 };
   try {
     const saved = JSON.parse(localStorage.getItem('rib.settings') || '{}');
@@ -975,6 +977,53 @@
     return true;
   }
 
+  // A browser with no Pointer Events (iOS 12, Safari 12 on the Mac) still has mouse and touch
+  // events, and every handler above reads only what those carry too. Each is turned into the
+  // pointer-shaped object the handlers expect: without this, taps and clicks did nothing at all.
+  // Touch listeners already cancel the emulated mouse events, so nothing is sent twice.
+  function installPointerEmulation() {
+    let held = 0;
+    function mouseEvent(e, buttons) {
+      return {
+        pointerId: 1, pointerType: 'mouse', clientX: e.clientX, clientY: e.clientY,
+        button: e.button, buttons: buttons, pressure: buttons ? 0.5 : 0,
+        movementX: e.movementX || 0, movementY: e.movementY || 0,
+        tiltX: 0, tiltY: 0, twist: 0, width: 1, height: 1,
+      };
+    }
+    function buttonsOf(e) { return typeof e.buttons === 'number' ? e.buttons : held; }
+    surface.addEventListener('mousedown', function () { downSinceClick = true; }, true);
+    surface.addEventListener('mouseup', function () { lastUpAt = performance.now(); }, true);
+    on(surface, 'mousedown', (e) => {
+      held |= BUTTON_BIT[e.button] || 0;
+      onPointerDown(mouseEvent(e, buttonsOf(e) | (BUTTON_BIT[e.button] || 0)));
+    });
+    on(surface, 'mousemove', (e) => onPointerMove(mouseEvent(e, buttonsOf(e))));
+    on(surface, 'mouseup', (e) => {
+      held &= ~(BUTTON_BIT[e.button] || 0);
+      endPointer(mouseEvent(e, buttonsOf(e) & ~(BUTTON_BIT[e.button] || 0)), OP.POINTER_UP);
+    });
+
+    function touchEvent(t, down) {
+      const w = (t.radiusX || 0) * 2, h = (t.radiusY || 0) * 2;
+      return {
+        // above the mouse's id, and stable for the life of the contact
+        pointerId: 2 + ((t.identifier >>> 0) % 1000000), pointerType: 'touch',
+        clientX: t.clientX, clientY: t.clientY, button: 0, buttons: down ? 1 : 0,
+        pressure: down ? (t.force || 0.5) : 0, tiltX: 0, tiltY: 0, twist: 0,
+        width: w || 1, height: h || 1,
+      };
+    }
+    function eachTouch(e, fn) {
+      const list = e.changedTouches || [];
+      for (let i = 0; i < list.length; i++) fn(list[i]);
+    }
+    on(surface, 'touchstart', (e) => eachTouch(e, (t) => onPointerDown(touchEvent(t, true))), { passive: false });
+    on(surface, 'touchmove', (e) => eachTouch(e, (t) => onPointerMove(touchEvent(t, true))), { passive: false });
+    on(surface, 'touchend', (e) => eachTouch(e, (t) => endPointer(touchEvent(t, false), OP.POINTER_UP)), { passive: false });
+    on(surface, 'touchcancel', (e) => eachTouch(e, (t) => endPointer(touchEvent(t, false), OP.POINTER_CANCEL)), { passive: false });
+  }
+
   function installListeners() {
     if (installed) return;
     installed = true;
@@ -1003,6 +1052,7 @@
     ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach((t) => {
       on(surface, t, e => e.preventDefault(), { passive: false });
     });
+    if (!window.PointerEvent) installPointerEmulation();
 
     on(surface, 'gesturestart', e => { e.preventDefault(); gestureScale = e.scale || 1; });
     on(surface, 'gesturechange', e => {

@@ -22,6 +22,10 @@ import { startLoadSampler, snapshot, waitForQuiet, memSnapshot } from './lib/loa
 import { dist, spread } from './lib/metrics.mjs';
 import { sleep } from './lib/cdp.mjs';
 import { RX_HOOK_SOURCE, RX_ARM, RX_READ, rxRows, analyzeRx } from './lib/rx-hook.mjs';
+
+// The join id a tab holds. The page stores `{ id, at, sid }`; a bare id is an older page.
+const STORED_JOIN_ID = '(() => { try { const v = sessionStorage.getItem("se.joinId") || ""; ' +
+  'if (v.charAt(0) !== "{") return v; const r = JSON.parse(v); return (r && r.id) || ""; } catch (e) { return ""; } })()';
 import { Relay, QUEUE_DISCIPLINE } from './lib/relay.mjs';
 import { probeRemote, startRemoteChrome } from './lib/remote.mjs';
 import { procSample, slope } from './lib/proc.mjs';
@@ -266,7 +270,7 @@ async function deviceKey(name, cl) {
   if (j.joins) {
     const mine = j.joins.filter((x) => x.name === name);
     let held = null;
-    if (cl) held = await cl.page.ev('(() => { try { return sessionStorage.getItem("se.joinId") || ""; } catch (e) { return ""; } })()').catch(() => null);
+    if (cl) held = await cl.page.ev(STORED_JOIN_ID).catch(() => null);
     const live = held ? mine.find((x) => x.joinId === held) : null;
     if (live) return { key: live.token, by: 'token (the join the page holds)', joins: j.joins };
     if (mine.length) return { key: mine[mine.length - 1].token, by: 'token', joins: j.joins };
@@ -784,7 +788,7 @@ async function customHook(cl) {
 // `serve` logs per post. The last line for the join the page holds wins; polled briefly because
 // the post follows the answer by a few ms. A build without the line reports `{ line: null }`.
 async function hostAudioOutputs(cl) {
-  const joinId = await cl.page.ev('(() => { try { return sessionStorage.getItem("se.joinId") || ""; } catch (e) { return ""; } })()').catch(() => '');
+  const joinId = await cl.page.ev(STORED_JOIN_ID).catch(() => '');
   if (!joinId) return { joinId: null, line: null, note: 'the page holds no join id' };
   for (let i = 0; i < 15; i++) {
     // authoritative: `status --json` telemetry.joins[].audioOutputs (builds from

@@ -135,6 +135,7 @@ function harness(withPending) {
     function releaseWakeLock() { calls.push('wakeRelease'); }
     function linkLost(m) { calls.push('linkLost:' + m); }
     function restorePreJoinPage(m) { calls.push('linkLost:' + m); }
+    function armVideoPaintCheck() { calls.push('armVideoPaintCheck'); }
     let rearmPictureWatchdogs = function () { transformWatchdogArmed = false; armTransformWatchdog(); };
   `;
   const names = ['armFrameWatchdog', 'armTransformWatchdog', 'onStreamLive'];

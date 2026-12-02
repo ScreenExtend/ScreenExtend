@@ -566,7 +566,7 @@ pub fn video_late_state_name(code: u8) -> &'static str {
 
 /// Names for the v2 degradation bits, in bit order. Each is a silent fallback on the client: a
 /// swallowed `catch` or an untaken branch.
-pub const CLIENT_DEGRADED_NAMES: [&str; 26] = [
+pub const CLIENT_DEGRADED_NAMES: [&str; 30] = [
     "fullscreen_refused",
     "pointer_lock_refused",
     "no_unadjusted_movement",
@@ -593,6 +593,10 @@ pub const CLIENT_DEGRADED_NAMES: [&str; 26] = [
     "input_suspended_for_modal",
     "join_id_missing",
     "fullscreen_forced_through_video",
+    "pointer_events_emulated",
+    "device_token_not_persisted",
+    "session_unrouted",
+    "video_play_blocked",
 ];
 
 /// The degradation bits that are set, by name.
