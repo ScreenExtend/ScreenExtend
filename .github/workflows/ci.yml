@@ -53,6 +53,16 @@ jobs:
       - name: client page harnesses
         run: pnpm test:client
 
+      # session.screenextend.app serves its own copy of the client page to every relayed device,
+      # and nothing else keeps the two in step. Its one intended difference: no at-capacity.html,
+      # which only the host's macOS AirPlay tier serves.
+      - uses: actions/checkout@v4
+        with:
+          repository: ScreenExtend/session
+          path: relay-repo
+      - name: the relay serves the same client page
+        run: diff -r --strip-trailing-cr --exclude=at-capacity.html src-tauri/src/streamer/static relay-repo/static
+
       # the gate's rules are pure functions over a CompatibilityReport, so they are testable
       # without a machine that lacks the capability
       - name: startup gate rules

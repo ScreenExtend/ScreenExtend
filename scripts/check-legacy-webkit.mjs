@@ -332,6 +332,57 @@ failed += checkFlexGap();
 if (existsSync(CLIENT_DIR)) {
   console.log(`\n--- client page (${CLIENT_DIR}) ---`);
   failed += scanTree(CLIENT_DIR, CLIENT_JS_CHECKS, CLIENT_CSS_CHECKS);
+  failed += await checkClientParseFloor();
+}
+
+// The patterns above catch named constructs; this catches every one, by parsing each script of
+// the client page at the newest edition its floor engine can read. The page is one shared scope,
+// so one token past the floor stops the whole script and the join form with it. ES2017 is the
+// floor (async functions); the scripts that must run where even that fails are ES5: the string
+// table, the wake-lock shim, and the fallback that says the browser is too old. The audio worker
+// and worklet load only after their own APIs were probed, so they need only parse at all.
+async function checkClientParseFloor() {
+  const { Linter } = await import("eslint");
+  const linter = new Linter({ configType: "flat" });
+  const ES5_MARK = "ES5 on purpose";
+  const floors = {
+    "input.js": 2017,
+    "audio.js": 2017,
+    "transform-worker.js": 2017,
+    "i18n.js": 5,
+    "nosleep.js": 5,
+    "audio-worker.js": "latest",
+    "audio-worklet.js": "latest",
+  };
+  const units = [];
+  for (const [file, floor] of Object.entries(floors)) {
+    const path = join(CLIENT_DIR, file);
+    if (existsSync(path)) units.push({ name: file, floor, code: readFileSync(path, "utf8") });
+  }
+  for (const page of ["index.html", "at-capacity.html"]) {
+    const path = join(CLIENT_DIR, page);
+    if (!existsSync(path)) continue;
+    const html = readFileSync(path, "utf8");
+    const re = /<script>([\s\S]*?)<\/script>/g;
+    let m;
+    let n = 0;
+    while ((m = re.exec(html))) {
+      n++;
+      units.push({ name: `${page} inline script ${n}`, floor: m[1].includes(ES5_MARK) ? 5 : 2017, code: m[1] });
+    }
+  }
+  let bad = 0;
+  for (const u of units) {
+    const messages = linter.verify(u.code, [{ languageOptions: { ecmaVersion: u.floor, sourceType: "script" } }]);
+    const fatal = messages.filter(msg => msg.fatal);
+    if (fatal.length) {
+      bad++;
+      const at = fatal[0];
+      console.log(`  ${u.name}: does not parse as ES${u.floor} (line ${at.line}: ${at.message})`);
+    }
+  }
+  console.log(bad ? `${bad} client script(s) past their syntax floor` : `syntax floor: ${units.length} client scripts parse at their edition (ES2017, ES5 where marked)`);
+  return bad;
 }
 
 console.log(failed ? `\n${failed} unpatched API(s)` : `\nno unpatched post-floor APIs in ${dir} or the client page`);
