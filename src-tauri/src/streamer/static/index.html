@@ -3135,28 +3135,21 @@
                 location.href = href;
             }
 
-            // "Stay on HTTP" is remembered on this origin: the card does not come back on every
-            // visit, or at every Connect.
-            const HTTPS_DISMISS_KEY = 'se.https.stayOnHttp';
-            function httpsDismissed() {
-                try { return localStorage.getItem(HTTPS_DISMISS_KEY) === '1'; } catch (_) { noteSuppressed(); return false; }
-            }
-            function rememberHttpsDismissed() {
-                httpsUpgradeOffered = true;
-                try { localStorage.setItem(HTTPS_DISMISS_KEY, '1'); } catch (_) { noteSuppressed(); }
-            }
-            // Whether a secure context would give this browser the WebCodecs path. WebCodecs itself
-            // is hidden on plain HTTP, so it cannot be probed here, but handing a canvas to a worker
-            // is not secure-context gated and the path needs it: a browser without it (Safari before
-            // 16.4, Chrome before 69, Firefox before 105) gains nothing from HTTPS but a
-            // certificate warning.
-            function httpsWouldHelp() {
-                return typeof canvas.transferControlToOffscreen === 'function';
-            }
+            // Every plain-HTTP page offers HTTPS once per load, whatever it chose last time and
+            // whatever this browser supports: `http://localhost` is a secure context on one device
+            // and not the address another device uses, and an HTTPS link is the one to share.
             function httpsOfferable() {
-                return location.protocol === 'http:' &&
+                return location.protocol === 'http:';
+            }
+            // Whether HTTPS would unlock the fast paths here, which is what lets the compat card
+            // hide those rows behind the HTTPS offer. WebCodecs itself is hidden on plain HTTP, so it
+            // cannot be probed, but handing a canvas to a worker is not secure-context gated and the
+            // path needs it (Safari before 16.4, Chrome before 69, Firefox before 105 lack it). A
+            // page that is already a secure context gains nothing either.
+            function httpsFixesCapabilities() {
+                return httpsOfferable() &&
                     !(typeof window.isSecureContext === 'boolean' && window.isSecureContext) &&
-                    httpsWouldHelp() && !httpsDismissed();
+                    typeof canvas.transferControlToOffscreen === 'function';
             }
             async function offerHttpsUpgrade() {
                 loadingEl.classList.remove('show');
@@ -3167,7 +3160,6 @@
                     document.getElementById('dismiss').onclick = () => {
                         modal.classList.remove('show');
                         close();
-                        rememberHttpsDismissed();
                         loadingEl.classList.add('show');
                         start(false, true);
                     };
@@ -3178,9 +3170,9 @@
             // `keepJoin` is true so a reconnect after a lost link presents the join this tab still
             // holds instead of asking for a second display. The id is empty on a first join, after
             // a reload and after a kick; an id the host does not honour is a new join too.
-            // The HTTPS card is offered at most once per page load, and never once declined.
+            // The HTTPS card is offered at most once per page load.
             function beginStreaming() {
-                if (!canWebCodecs && !httpsUpgradeOffered && httpsOfferable()) offerHttpsUpgrade();
+                if (!canWebCodecs && !httpsUpgradeOffered && httpsFixesCapabilities()) offerHttpsUpgrade();
                 else start(true, true);
             }
 
@@ -3193,7 +3185,7 @@
                 const href = await httpsUrl();
                 withModal((close) => {
                     document.getElementById('goHttps').onclick = () => { close(); goToHttps(href); };
-                    document.getElementById('dismiss').onclick = () => { modal.classList.remove('show'); close(); rememberHttpsDismissed(); };
+                    document.getElementById('dismiss').onclick = () => { modal.classList.remove('show'); close(); };
                     modal.classList.add('show');
                 });
             }
@@ -3479,9 +3471,9 @@
                 }
                 // `httpsFixable`: on an http page the compat gate hides this row and offers HTTPS
                 // instead (a secure context is the precondition for both fast paths). Not on
-                // `http://localhost`, already a secure context, not where HTTPS cannot help, and not
-                // once "Stay on HTTP" was chosen: there the rows are all the user gets.
-                const httpsFixable = httpsOfferable();
+                // `http://localhost`, already a secure context, and not where HTTPS cannot help:
+                // there the rows are all the user gets.
+                const httpsFixable = httpsFixesCapabilities();
                 if (!canWebCodecs) {
                     unsupported.push({
                         name: 'WebCodecs video',

@@ -354,9 +354,12 @@ function bootPage(o) {
     return { getItem: no, setItem: no, removeItem: no };
   };
   // `insecure`: the page as a Chromebook gets it over plain HTTP, no secure context
-  const url = new URL(o.insecure
-    ? 'http://192.168.1.5:8080/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1'
-    : 'https://192.168.1.5:8443/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1');
+  // `localhost`: plain HTTP that is still a secure context
+  const url = new URL(o.localhost
+    ? 'http://localhost:8080/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1'
+    : o.insecure
+      ? 'http://192.168.1.5:8080/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1'
+      : 'https://192.168.1.5:8443/?id=ABCDEFGHJKLM&name=Phone&otp=123456&fs=1');
   if (o.hash) url.hash = o.hash;
   const location = { href: url.href, protocol: url.protocol, search: url.search, hash: url.hash };
 
@@ -983,25 +986,36 @@ for (const [what, whep, want] of [
   eq('https page with its own token for the host: keeps its own', own.read('readDeviceToken("ABCDEFGHJKLM")'), 'https-token');
 }
 
-// "Stay on HTTP" is remembered, and HTTPS is not offered where it cannot help.
+// Every plain-HTTP page offers HTTPS once per load, whatever was chosen before and whatever the
+// browser supports; "Stay on HTTP" is not remembered.
 {
   const kept = bootPage({ insecure: true, storage: { 'se.https.stayOnHttp': '1' } });
   await kept.advance(10);
-  eq('declined before: no HTTPS card at load', kept.els.modal.classList.contains('show'), false);
-  await kept.connect();
-  eq('declined before: Connect goes straight to the offer', kept.whepBodies().length, 1);
+  eq('declined on an older build: the card is offered at load anyway', kept.els.modal.classList.contains('show'), true);
   const old = bootPage({ insecure: true, noOffscreen: true });
   await old.advance(10);
-  eq('no OffscreenCanvas (HTTPS would not help): no card at load', old.els.modal.classList.contains('show'), false);
+  eq('no OffscreenCanvas: the card is still offered at load', old.els.modal.classList.contains('show'), true);
+  old.els.dismiss.onclick();
   await old.connect();
-  eq('no OffscreenCanvas: Connect goes straight to the offer', old.whepBodies().length, 1);
+  eq('no OffscreenCanvas, declined: Connect goes straight to the offer', old.whepBodies().length, 1);
+  const local = bootPage({ localhost: true });
+  await local.advance(10);
+  eq('http://localhost (a secure context): the card is offered at load', local.els.modal.classList.contains('show'), true);
+  const href = await vm.runInContext('httpsUrl()', local.ctx);
+  eq('http://localhost: the link is https', new URL(href).protocol, 'https:');
+  local.els.dismiss.onclick();
+  await local.connect();
+  eq('http://localhost, declined: Connect goes straight to the offer', local.whepBodies().length, 1);
   const fresh = bootPage({ insecure: true });
   await fresh.advance(10);
-  eq('HTTP where HTTPS helps: the card is offered at load', fresh.els.modal.classList.contains('show'), true);
+  eq('HTTP: the card is offered at load', fresh.els.modal.classList.contains('show'), true);
   fresh.els.dismiss.onclick();
-  eq('Stay on HTTP: remembered on this origin', fresh.ctx.localStorage.getItem('se.https.stayOnHttp'), '1');
+  eq('Stay on HTTP: nothing is stored', fresh.ctx.localStorage.getItem('se.https.stayOnHttp'), null);
   await fresh.connect();
-  eq('Stay on HTTP: not offered again at Connect', fresh.whepBodies().length, 1);
+  eq('Stay on HTTP: not offered again in this page load', fresh.whepBodies().length, 1);
+  const secure = bootPage({});
+  await secure.advance(10);
+  eq('already HTTPS: no card', secure.els.modal.classList.contains('show'), false);
 }
 
 // The back/forward cache: a page restored after `pagehide` says goodbye again next time.
